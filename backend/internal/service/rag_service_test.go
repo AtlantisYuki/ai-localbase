@@ -2,10 +2,12 @@ package service
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -609,4 +611,175 @@ func TestLLMQueryRewriterParsing(t *testing.T) {
 	assertContains("查询二")
 	assertContains("查询三")
 	assertContains("原始问题")
+}
+
+// TestBuildDocumentChunksAddsDocumentAndSectionContext 验证分块正文不变，文档名与章节只进入向量化文本和提示词行。
+func TestBuildDocumentChunksAddsDocumentAndSectionContext(t *testing.T) {
+	rag := NewRagService()
+	content := "# 组织架构设计\n## 岗位挂载\n" + strings.Repeat("岗位挂载在部门节点下，员工任职记录引用岗位编码。", 70) +
+		"\n## 权限\n" + strings.Repeat("数据权限按门店范围过滤，超级管理员不受限制。", 70)
+	document := model.Document{ID: "doc-1", KnowledgeBaseID: "kb-1", Name: "组织架构-001-设计文档.md"}
+
+	chunks := rag.BuildDocumentChunks(document, content)
+	plain := rag.ChunkText(content)
+	if len(chunks) != len(plain) || len(chunks) < 4 {
+		t.Fatalf("expected chunk count to match plain chunking, got %d vs %d", len(chunks), len(plain))
+	}
+	sections := map[string]int{}
+	for index, chunk := range chunks {
+		if chunk.Text != plain[index] {
+			t.Fatalf("chunk %d text changed: %q", index, chunk.Text)
+		}
+		if chunk.ID != fmt.Sprintf("doc-1-chunk-%d", index) || chunk.Index != index {
+			t.Fatalf("chunk %d identity changed: %#v", index, chunk)
+		}
+		sections[chunk.Section]++
+		embedded := chunk.EmbeddingText()
+		if embedded != "文档：组织架构-001-设计文档.md\n章节："+chunk.Section+"\n\n"+chunk.Text {
+			t.Fatalf("unexpected embedding text: %q", embedded)
+		}
+		if line := chunk.contextLine(); line != fmt.Sprintf("[组织架构-001-设计文档.md#%d]（章节：%s）%s", index+1, chunk.Section, chunk.Text) {
+			t.Fatalf("unexpected context line: %q", line)
+		}
+	}
+	// 第一块以两级标题开头，后续块从正文中间开始，都应落在所属的二级章节下。
+	if chunks[0].Section != "组织架构设计 > 岗位挂载" || chunks[len(chunks)-1].Section != "组织架构设计 > 权限" {
+		t.Fatalf("unexpected first/last sections: %q / %q", chunks[0].Section, chunks[len(chunks)-1].Section)
+	}
+	if len(sections) != 2 || sections["组织架构设计 > 岗位挂载"] < 2 || sections["组织架构设计 > 权限"] < 1 {
+		t.Fatalf("unexpected section distribution: %v", sections)
+	}
+
+	// 没有章节的片段保持原有提示词格式；没有任何位置信息时按原文向量化。
+	legacy := DocumentChunk{DocumentName: "demo.md", Text: "片段。", Index: 2}
+	if legacy.contextLine() != "[demo.md#3] 片段。" || legacy.EmbeddingText() != "文档：demo.md\n\n片段。" {
+		t.Fatalf("unexpected legacy rendering: %q / %q", legacy.contextLine(), legacy.EmbeddingText())
+	}
+	if bare := (DocumentChunk{Text: "片段。"}); bare.EmbeddingText() != "片段。" {
+		t.Fatalf("expected bare chunk to embed raw text, got %q", bare.EmbeddingText())
+	}
+	// 知识页名称与一级标题相同时不重复写文档名；仅前缀相似的不同名称不受影响。
+	page := DocumentChunk{DocumentName: "岗位级别扩展", Section: "岗位级别扩展 > 兼容约束", Text: "片段。"}
+	if page.EmbeddingText() != "章节：岗位级别扩展 > 兼容约束\n\n片段。" {
+		t.Fatalf("expected duplicated page title to be dropped, got %q", page.EmbeddingText())
+	}
+	similar := DocumentChunk{DocumentName: "岗位级别", Section: "岗位级别扩展 > 兼容约束", Text: "片段。"}
+	if similar.EmbeddingText() != "文档：岗位级别\n章节：岗位级别扩展 > 兼容约束\n\n片段。" {
+		t.Fatalf("expected distinct document name to be kept, got %q", similar.EmbeddingText())
+	}
+}
+
+// TestReindexSendsContextualTextToEmbeddingAndStoresSection 验证重建时模型收到带文档名和章节的文本，
+// 而向量库中保存的正文仍是原文片段，章节单独落在载荷里，检索读回后进入提示词和引用来源。
+func TestReindexSendsContextualTextToEmbeddingAndStoresSection(t *testing.T) {
+	var embedded []string
+	embedding := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Input []string `json:"input"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+		}
+		embedded = append(embedded, req.Input...)
+		data := make([]any, 0, len(req.Input))
+		for i := range req.Input {
+			data = append(data, map[string]any{"index": i, "embedding": []float64{1, 0, 0}})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+	}))
+	defer embedding.Close()
+
+	type storedPoint struct {
+		ID     any `json:"id"`
+		Vector struct {
+			Sparse struct {
+				Indices []uint32 `json:"indices"`
+			} `json:"sparse"`
+		} `json:"vector"`
+		Payload map[string]any `json:"payload"`
+	}
+	var stored []storedPoint
+	qdrant := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet:
+			// 具名稠密加稀疏的集合结构，与线上新建集合一致。
+			_, _ = w.Write([]byte(`{"result":{"config":{"params":{"vectors":{"dense":{"size":3,"distance":"Cosine"}},"sparse_vectors":{"sparse":{}}}}}}`))
+		case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/points"):
+			var req struct {
+				Points []storedPoint `json:"points"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Error(err)
+			}
+			stored = append(stored, req.Points...)
+			_, _ = w.Write([]byte(`{"result":{"status":"completed"},"status":"ok"}`))
+		case strings.HasSuffix(r.URL.Path, "/points/query"):
+			points := make([]map[string]any, 0, len(stored))
+			for _, point := range stored {
+				points = append(points, map[string]any{"id": point.ID, "score": 0.9, "payload": point.Payload})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": map[string]any{"points": points}})
+		default:
+			_, _ = w.Write([]byte(`{"result":{"status":"completed"},"status":"ok"}`))
+		}
+	}))
+	defer qdrant.Close()
+
+	service := NewAppService(nil, nil, nil, model.ServerConfig{UploadDir: t.TempDir()})
+	defer service.Close()
+	service.state.Config.Embedding = model.EmbeddingConfig{Provider: "openai-compatible", BaseURL: embedding.URL, Model: "fixture"}
+	service.qdrant = NewQdrantService(model.ServerConfig{QdrantURL: qdrant.URL, QdrantVectorSize: 3})
+	knowledgeBase := service.ListKnowledgeBases()[0]
+	content := "# 组织架构设计\n## 岗位挂载\n" + strings.Repeat("岗位挂载在部门节点下，员工任职记录引用岗位编码。", 40)
+	path := filepath.Join(t.TempDir(), "org.md")
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	service.AddDocument(knowledgeBase.ID, model.Document{ID: "doc-org", KnowledgeBaseID: knowledgeBase.ID, Name: "组织架构设计.md", Path: path, Status: "indexed"})
+
+	indexed, err := service.ReindexDocument(knowledgeBase.ID, "doc-org")
+	if err != nil {
+		t.Fatalf("reindex: %v", err)
+	}
+	if indexed.ChunkCount < 2 || len(embedded) != indexed.ChunkCount || len(stored) != indexed.ChunkCount {
+		t.Fatalf("expected one embedding and one point per chunk, chunks=%d embedded=%d stored=%d", indexed.ChunkCount, len(embedded), len(stored))
+	}
+	for index, input := range embedded {
+		payload := stored[index].Payload
+		text := fmt.Sprint(payload["text"])
+		if payload["section"] != "组织架构设计 > 岗位挂载" {
+			t.Fatalf("point %d: unexpected section payload %#v", index, payload["section"])
+		}
+		if strings.Contains(text, "文档：") || strings.Contains(text, "章节：") {
+			t.Fatalf("point %d: stored text must stay raw, got %q", index, text)
+		}
+		if input != "文档：组织架构设计.md\n章节：组织架构设计 > 岗位挂载\n\n"+text {
+			t.Fatalf("point %d: embedding input lacks context: %q", index, input)
+		}
+		// “架”只出现在文档名和标题里，“岗”出现在正文里；稀疏向量应同时覆盖两者。
+		sparse := stored[index].Vector.Sparse.Indices
+		if !slices.Contains(sparse, BuildSparseVector("架").Indices[0]) || !slices.Contains(sparse, BuildSparseVector("岗").Indices[0]) {
+			t.Fatalf("point %d: sparse vector must cover heading and body terms, got %d indices", index, len(sparse))
+		}
+	}
+
+	chunks, err := service.EvaluateRetrieve(model.ChatCompletionRequest{
+		KnowledgeBaseID: knowledgeBase.ID,
+		Messages:        []model.ChatMessage{{Role: "user", Content: "岗位挂载在哪里"}},
+	})
+	if err != nil || len(chunks) == 0 {
+		t.Fatalf("retrieve: chunks=%d err=%v", len(chunks), err)
+	}
+	contextText, sources := service.rag.BuildContext(chunks)
+	for index, chunk := range chunks {
+		if chunk.Section != "组织架构设计 > 岗位挂载" || sources[index]["section"] != chunk.Section {
+			t.Fatalf("retrieved chunk %d lost its section: %q / %q", index, chunk.Section, sources[index]["section"])
+		}
+		if strings.Contains(chunk.Text, "章节：") || sources[index]["quote"] != chunk.Text {
+			t.Fatalf("retrieved chunk %d: quote must stay raw, got %q", index, sources[index]["quote"])
+		}
+		if !strings.Contains(contextText, fmt.Sprintf("[组织架构设计.md#%d]（章节：组织架构设计 > 岗位挂载）%s", chunk.Index+1, chunk.Text)) {
+			t.Fatalf("context line for chunk %d lacks section: %s", index, contextText)
+		}
+	}
 }

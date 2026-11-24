@@ -264,7 +264,7 @@ func (s *AppService) indexWikiPage(kbID, pageID string) (model.Document, error) 
 		return document, err
 	}
 	chunks := s.rag.BuildDocumentChunks(document, string(body))
-	vectors, err := s.rag.EmbedTextsFresh(context.Background(), s.currentEmbeddingConfig(), chunkTexts(chunks), s.qdrantVectorSize())
+	vectors, err := s.rag.EmbedTextsFresh(context.Background(), s.currentEmbeddingConfig(), chunkEmbeddingTexts(chunks), s.qdrantVectorSize())
 	if err == nil {
 		err = s.upsertDocumentChunks(kbID, chunks, vectors)
 	}

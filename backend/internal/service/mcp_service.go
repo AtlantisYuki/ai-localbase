@@ -239,7 +239,7 @@ func (s *MCPService) ToolsList() []model.MCPTool {
 				{Name: "topK", Type: "integer", Required: false, Description: "返回条数上限；为空时使用服务默认值"},
 			},
 			[]model.MCPToolResponse{
-				{Name: "items", Type: "array<object>", Description: "命中的片段列表，包含 knowledgeBaseId、documentId、documentName、chunkId、text、score、index"},
+				{Name: "items", Type: "array<object>", Description: "命中的片段列表，包含 knowledgeBaseId、documentId、documentName、section（片段所属章节路径，可能为空）、chunkId、text、score、index"},
 			},
 		),
 		newMCPTool(
@@ -675,6 +675,7 @@ func (s *MCPService) CallKnowledgeBaseSearch(arguments map[string]any) (map[stri
 			"knowledgeBaseId": chunk.KnowledgeBaseID,
 			"documentId":      chunk.DocumentID,
 			"documentName":    chunk.DocumentName,
+			"section":         chunk.Section,
 			"chunkId":         chunk.ID,
 			"text":            chunk.Text,
 			"score":           chunk.Score,

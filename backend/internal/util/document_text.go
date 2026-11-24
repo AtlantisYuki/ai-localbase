@@ -438,6 +438,27 @@ func FixedWindowChunk(text string, cfg SemanticChunkConfig) []string {
 // 支持中英文混合文本
 // 返回切分后的 chunk 列表
 func SemanticChunk(text string, cfg SemanticChunkConfig) []string {
+	sectioned := SemanticChunkWithSections(text, cfg)
+	if sectioned == nil {
+		return nil
+	}
+	chunks := make([]string, 0, len(sectioned))
+	for _, chunk := range sectioned {
+		chunks = append(chunks, chunk.Text)
+	}
+	return chunks
+}
+
+// SectionedChunk 是带章节路径的分块；Headings 为分块起始处生效的 Markdown 标题，由外到内排列。
+type SectionedChunk struct {
+	Text     string
+	Headings []string
+}
+
+// SemanticChunkWithSections 与 SemanticChunk 使用同一切分规则，并记录每个分块起始位置所属的标题路径。
+// 分块正文不因标题而改变。分块以标题行开头时，路径取到这些标题为止；
+// 跨多个章节的分块只记录起点所在章节，后续标题仍保留在正文中，向量化时本来就能看到。
+func SemanticChunkWithSections(text string, cfg SemanticChunkConfig) []SectionedChunk {
 	cleaned := normalizeChunkText(text)
 	if cleaned == "" {
 		return nil
@@ -445,70 +466,182 @@ func SemanticChunk(text string, cfg SemanticChunkConfig) []string {
 
 	cfg = normalizeSemanticChunkConfig(cfg)
 	paragraphs := splitParagraphs(cleaned)
-	chunks := make([]string, 0, len(paragraphs))
-	carry := ""
+	chunks := make([]SectionedChunk, 0, len(paragraphs))
+	tracker := &headingTracker{}
 
-	for index, paragraph := range paragraphs {
+	for _, paragraph := range paragraphs {
 		paragraph = strings.TrimSpace(paragraph)
 		if paragraph == "" {
 			continue
 		}
 
-		if carry != "" {
-			paragraph = carry + paragraph
-			carry = ""
-		}
-
+		// 即使整段不需要切分也要走一遍标题跟踪，后续段落才能继承正确的章节。
+		segments := tracker.segments(paragraph)
 		if runeCount(paragraph) <= cfg.MaxChunkSize {
-			chunks = append(chunks, paragraph)
+			var headings []string
+			for _, segment := range segments {
+				headings = segment.headings
+				if !segment.isHeading {
+					break
+				}
+			}
+			chunks = append(chunks, SectionedChunk{Text: paragraph, Headings: headings})
 			continue
 		}
 
-		sentences := splitSentences(paragraph, cfg.PreserveNewline)
 		current := ""
-		for _, sentence := range sentences {
-			trimmed := strings.TrimSpace(sentence)
+		var currentHeadings []string
+		// leadingHeadings 表示当前分块到目前为止只有标题行，章节路径还可以继续向内推进。
+		leadingHeadings := false
+		for _, segment := range segments {
+			trimmed := strings.TrimSpace(segment.text)
 			if trimmed == "" {
 				continue
 			}
 
-			if current == "" {
-				current = trimmed
-				if runeCount(current) > cfg.MaxChunkSize {
-					forced := forceWindowSplit(current, cfg.MaxChunkSize)
-					chunks = append(chunks, forced[:len(forced)-1]...)
-					current = forced[len(forced)-1]
+			if current != "" {
+				candidate := current + " " + trimmed
+				if runeCount(candidate) <= cfg.MaxChunkSize {
+					current = candidate
+					if leadingHeadings {
+						currentHeadings, leadingHeadings = segment.headings, segment.isHeading
+					}
+					continue
 				}
-				continue
+				chunks = append(chunks, SectionedChunk{Text: current, Headings: currentHeadings})
 			}
 
-			candidate := current + " " + trimmed
-			if runeCount(candidate) <= cfg.MaxChunkSize {
-				current = candidate
-				continue
-			}
-
-			chunks = append(chunks, current)
-			current = trimmed
+			current, currentHeadings, leadingHeadings = trimmed, segment.headings, segment.isHeading
 			if runeCount(current) > cfg.MaxChunkSize {
 				forced := forceWindowSplit(current, cfg.MaxChunkSize)
-				chunks = append(chunks, forced[:len(forced)-1]...)
+				for _, piece := range forced[:len(forced)-1] {
+					chunks = append(chunks, SectionedChunk{Text: piece, Headings: currentHeadings})
+				}
 				current = forced[len(forced)-1]
 			}
 		}
 
 		if current != "" {
-			chunks = append(chunks, current)
-		}
-
-		if index == len(paragraphs)-1 {
-			continue
+			chunks = append(chunks, SectionedChunk{Text: current, Headings: currentHeadings})
 		}
 	}
 
-	chunks = applyOverlap(chunks, cfg.OverlapSize)
-	chunks = filterMinChunks(chunks, cfg.MinChunkSize)
-	return chunks
+	texts := make([]string, len(chunks))
+	for i, chunk := range chunks {
+		texts[i] = chunk.Text
+	}
+	// 重叠只改写正文前缀，数量与顺序不变，章节仍按原分块起点计算。
+	texts = applyOverlap(texts, cfg.OverlapSize)
+
+	result := make([]SectionedChunk, 0, len(chunks))
+	for i, chunk := range chunks {
+		trimmed := strings.TrimSpace(texts[i])
+		if trimmed == "" {
+			continue
+		}
+		if cfg.MinChunkSize > 0 && runeCount(trimmed) < cfg.MinChunkSize && i != len(chunks)-1 {
+			continue
+		}
+		result = append(result, SectionedChunk{Text: trimmed, Headings: chunk.Headings})
+	}
+	return result
+}
+
+const maxHeadingRunes = 80
+
+// 结尾的 # 只有在前面有空白时才算闭合标记，避免把 “C#” 这类标题截断。
+var markdownHeadingPattern = regexp.MustCompile(`^(#{1,6})\s+(.*?)(?:\s+#+)?\s*$`)
+
+type headedSegment struct {
+	text      string
+	headings  []string
+	isHeading bool
+}
+
+// headingTracker 按行维护 Markdown 标题栈；围栏代码块内以 # 开头的行是注释，不算标题。
+type headingTracker struct {
+	fenceChar byte
+	fenceLen  int
+	stack     [6]string
+}
+
+// segments 把段落切成句子，并为每个句子附上所在行的标题路径；切句结果与 splitSentences 按换行切分一致。
+func (t *headingTracker) segments(paragraph string) []headedSegment {
+	var out []headedSegment
+	for _, line := range strings.Split(paragraph, "\n") {
+		isHeading := t.observe(line)
+		headings := t.path()
+		for _, sentence := range splitSentences(line, true) {
+			out = append(out, headedSegment{text: sentence, headings: headings, isHeading: isHeading})
+		}
+	}
+	return out
+}
+
+// observe 更新围栏状态和标题栈，并返回该行是否为标题行。
+func (t *headingTracker) observe(line string) bool {
+	line = strings.TrimSpace(line)
+	if char, length, rest := parseFence(line); length > 0 {
+		switch {
+		case t.fenceLen == 0:
+			// 反引号围栏的说明文字里不能再出现反引号，否则这一行是行内代码而不是围栏。
+			if char != '`' || !strings.Contains(rest, "`") {
+				t.fenceChar, t.fenceLen = char, length
+				return false
+			}
+		case char == t.fenceChar && length >= t.fenceLen && strings.TrimSpace(rest) == "":
+			// 只有同种字符、长度不短于开头且不带说明文字的行才能结束围栏。
+			t.fenceLen = 0
+			return false
+		}
+	}
+	if t.fenceLen > 0 {
+		return false
+	}
+
+	match := markdownHeadingPattern.FindStringSubmatch(line)
+	if match == nil {
+		return false
+	}
+	title := strings.TrimSpace(match[2])
+	if title == "" {
+		return false
+	}
+	if runes := []rune(title); len(runes) > maxHeadingRunes {
+		title = string(runes[:maxHeadingRunes])
+	}
+	level := len(match[1])
+	t.stack[level-1] = title
+	for deeper := level; deeper < len(t.stack); deeper++ {
+		t.stack[deeper] = ""
+	}
+	return true
+}
+
+// path 返回当前标题栈的快照；跳级标题（如 # 后直接 ###）中缺失的层级被省略。
+func (t *headingTracker) path() []string {
+	var path []string
+	for _, title := range t.stack {
+		if title != "" {
+			path = append(path, title)
+		}
+	}
+	return path
+}
+
+// parseFence 识别行首连续三个以上的 ` 或 ~，返回围栏字符、长度及其后的内容；不是围栏时长度为 0。
+func parseFence(line string) (byte, int, string) {
+	if line == "" || (line[0] != '`' && line[0] != '~') {
+		return 0, 0, ""
+	}
+	length := 0
+	for length < len(line) && line[length] == line[0] {
+		length++
+	}
+	if length < 3 {
+		return 0, 0, ""
+	}
+	return line[0], length, line[length:]
 }
 
 func normalizeSemanticChunkConfig(cfg SemanticChunkConfig) SemanticChunkConfig {
@@ -660,27 +793,6 @@ func applyOverlap(chunks []string, overlap int) []string {
 			continue
 		}
 		result[i+1] = prefix + " " + next
-	}
-	return result
-}
-
-func filterMinChunks(chunks []string, minSize int) []string {
-	if len(chunks) == 0 {
-		return chunks
-	}
-	if minSize <= 0 {
-		return chunks
-	}
-	result := make([]string, 0, len(chunks))
-	for i, chunk := range chunks {
-		trimmed := strings.TrimSpace(chunk)
-		if trimmed == "" {
-			continue
-		}
-		if runeCount(trimmed) < minSize && i != len(chunks)-1 {
-			continue
-		}
-		result = append(result, trimmed)
 	}
 	return result
 }

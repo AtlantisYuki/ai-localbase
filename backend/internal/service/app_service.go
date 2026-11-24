@@ -1045,7 +1045,7 @@ func (s *AppService) indexDocument(document model.Document, logContext operation
 	}
 
 	stage = "embed"
-	vectors, err := s.rag.EmbedTexts(context.Background(), s.currentEmbeddingConfig(), chunkTexts(chunks), s.qdrantVectorSize())
+	vectors, err := s.rag.EmbedTexts(context.Background(), s.currentEmbeddingConfig(), chunkEmbeddingTexts(chunks), s.qdrantVectorSize())
 	if err != nil {
 		document.IndexErrorCode = classifyIndexErrorCode(err)
 		s.recordIndexDocumentLog(document, logContext, model.OperationStatusFailed, stage, "", startedAt, err, map[string]any{
@@ -1580,7 +1580,7 @@ func (s *AppService) reindexExistingDocument(document model.Document, content st
 		return s.ReplaceDocument(document.KnowledgeBaseID, document)
 	}
 
-	vectors, err := s.rag.EmbedTextsFresh(context.Background(), s.currentEmbeddingConfig(), chunkTexts(chunks), s.qdrantVectorSize())
+	vectors, err := s.rag.EmbedTextsFresh(context.Background(), s.currentEmbeddingConfig(), chunkEmbeddingTexts(chunks), s.qdrantVectorSize())
 	if err != nil {
 		return model.Document{}, err
 	}
@@ -1997,7 +1997,7 @@ func (s *AppService) upsertDocumentChunks(knowledgeBaseID string, chunks []Docum
 		points = append(points, QdrantPoint{
 			ID:           qdrantPointID(pointKey),
 			Vector:       vectors[index],
-			SparseVector: BuildSparseVector(chunk.Text),
+			SparseVector: BuildSparseVector(chunk.EmbeddingText()),
 			Payload: map[string]any{
 				"index_generation":  chunk.IndexGeneration,
 				"document_kind":     chunk.Kind,
@@ -2006,6 +2006,7 @@ func (s *AppService) upsertDocumentChunks(knowledgeBaseID string, chunks []Docum
 				"knowledge_base_id": chunk.KnowledgeBaseID,
 				"document_id":       chunk.DocumentID,
 				"document_name":     chunk.DocumentName,
+				"section":           chunk.Section,
 				"chunk_id":          chunk.ID,
 				"chunk_index":       chunk.Index,
 				"text":              chunk.Text,
@@ -2272,10 +2273,11 @@ func (s *AppService) TrimChatMessages(messages []model.ChatMessage) []model.Chat
 	return trimmed
 }
 
-func chunkTexts(chunks []DocumentChunk) []string {
+// chunkEmbeddingTexts 返回各分块写入向量的文本（原文片段前带文档名与章节），顺序与分块一致。
+func chunkEmbeddingTexts(chunks []DocumentChunk) []string {
 	texts := make([]string, 0, len(chunks))
 	for _, chunk := range chunks {
-		texts = append(texts, chunk.Text)
+		texts = append(texts, chunk.EmbeddingText())
 	}
 	return texts
 }
@@ -2294,7 +2296,7 @@ func buildChunkText(chunks []RetrievedChunk) string {
 	}
 	lines := make([]string, 0, len(chunks))
 	for _, chunk := range chunks {
-		lines = append(lines, fmt.Sprintf("[%s#%d] %s", chunk.DocumentName, chunk.Index+1, chunk.Text))
+		lines = append(lines, chunk.contextLine())
 	}
 	return strings.Join(lines, "\n\n")
 }
@@ -2418,6 +2420,7 @@ func (s *AppService) collectCandidates(knowledgeBaseIDs []string, req model.Chat
 					KnowledgeBaseID: payloadString(item.Payload, "knowledge_base_id", knowledgeBaseID),
 					DocumentID:      payloadString(item.Payload, "document_id", ""),
 					DocumentName:    payloadString(item.Payload, "document_name", "未知文档"),
+					Section:         payloadString(item.Payload, "section", ""),
 					Text:            text,
 					Index:           payloadInt(item.Payload, "chunk_index"),
 				},

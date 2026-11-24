@@ -267,7 +267,7 @@ func (s *AppService) rebuildDocumentFromFile(ctx context.Context, kbID string, s
 		return document, RebuildSkippedFile{}, true
 	}
 
-	vectors, err := s.rag.EmbedTexts(ctx, s.currentEmbeddingConfig(), chunkTexts(chunks), s.qdrantVectorSize())
+	vectors, err := s.rag.EmbedTexts(ctx, s.currentEmbeddingConfig(), chunkEmbeddingTexts(chunks), s.qdrantVectorSize())
 	if err != nil {
 		_ = os.Remove(markdownPath)
 		return model.Document{}, RebuildSkippedFile{Path: path, Reason: "embed chunks: " + err.Error()}, false

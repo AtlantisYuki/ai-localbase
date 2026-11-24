@@ -136,8 +136,43 @@ type DocumentChunk struct {
 	KnowledgeBaseID string
 	DocumentID      string
 	DocumentName    string
-	Text            string
-	Index           int
+	// Section 是分块起始处的标题路径；Text 始终是未加修饰的原文片段，供展示与引用核对。
+	Section string
+	Text    string
+	Index   int
+}
+
+const chunkSectionSeparator = " > "
+
+// EmbeddingText 返回写入向量的文本：在原文片段前补上文档名和章节路径。
+// 分块常从句子中间开始，单独看不出所属主题；补上位置信息后，向量才能反映它在讲什么。
+func (c DocumentChunk) EmbeddingText() string {
+	name, section := strings.TrimSpace(c.DocumentName), strings.TrimSpace(c.Section)
+	// 知识页的一级标题通常就是页面名称，重复写一遍只会稀释正文。
+	if name != "" && (section == name || strings.HasPrefix(section, name+chunkSectionSeparator)) {
+		name = ""
+	}
+	var builder strings.Builder
+	if name != "" {
+		builder.WriteString("文档：" + name + "\n")
+	}
+	if section != "" {
+		builder.WriteString("章节：" + section + "\n")
+	}
+	if builder.Len() == 0 {
+		return c.Text
+	}
+	builder.WriteString("\n" + c.Text)
+	return builder.String()
+}
+
+// contextLine 生成注入提示词的片段行；章节放在引用标签之后，标签格式保持不变。
+func (c DocumentChunk) contextLine() string {
+	label := fmt.Sprintf("[%s#%d]", c.DocumentName, c.Index+1)
+	if section := strings.TrimSpace(c.Section); section != "" {
+		return fmt.Sprintf("%s（章节：%s）%s", label, section, c.Text)
+	}
+	return label + " " + c.Text
 }
 
 // SparseVector 稀疏向量（词项索引 -> 权重）
@@ -206,19 +241,24 @@ func (s *RagService) SetQdrantService(qdrant *QdrantService) {
 	s.qdrant = qdrant
 }
 
-func (s *RagService) ChunkText(text string) []string {
+func (s *RagService) chunkConfig() util.SemanticChunkConfig {
 	cfg := util.DefaultSemanticChunkConfig()
 	cfg.MaxChunkSize = defaultChunkSize
 	cfg.OverlapSize = defaultChunkOverlap
-	return util.ChunkText(text, util.ChunkStrategySemantic, cfg)
+	return cfg
 }
 
+func (s *RagService) ChunkText(text string) []string {
+	return util.ChunkText(text, util.ChunkStrategySemantic, s.chunkConfig())
+}
+
+// BuildDocumentChunks 切分正文并记录每个分块所属的章节路径；分块正文和数量与 ChunkText 一致。
 func (s *RagService) BuildDocumentChunks(document model.Document, text string) []DocumentChunk {
 	revision := 0
 	if document.Wiki != nil {
 		revision = document.Wiki.Revision
 	}
-	parts := s.ChunkText(text)
+	parts := util.SemanticChunkWithSections(text, s.chunkConfig())
 	chunks := make([]DocumentChunk, 0, len(parts))
 	for index, part := range parts {
 		chunks = append(chunks, DocumentChunk{
@@ -227,7 +267,8 @@ func (s *RagService) BuildDocumentChunks(document model.Document, text string) [
 			KnowledgeBaseID: document.KnowledgeBaseID,
 			DocumentID:      document.ID,
 			DocumentName:    document.Name,
-			Text:            part,
+			Section:         strings.Join(part.Headings, chunkSectionSeparator),
+			Text:            part.Text,
 			Index:           index,
 		})
 	}
@@ -299,11 +340,12 @@ func (s *RagService) BuildContext(chunks []RetrievedChunk) (string, []map[string
 	sources := make([]map[string]string, 0, len(chunks))
 	seenRefs := make(map[[7]string]bool)
 	for _, chunk := range chunks {
-		lines = append(lines, fmt.Sprintf("[%s#%d] %s", chunk.DocumentName, chunk.Index+1, chunk.Text))
+		lines = append(lines, chunk.contextLine())
 		sources = append(sources, map[string]string{
 			"knowledgeBaseId": chunk.KnowledgeBaseID,
 			"documentId":      chunk.DocumentID,
 			"documentName":    chunk.DocumentName,
+			"section":         chunk.Section,
 			"chunkId":         chunk.ID,
 			"score":           fmt.Sprintf("%.4f", chunk.Score),
 			"kind":            chunk.Kind,
@@ -466,6 +508,7 @@ func (r *RagService) MultiQuerySearch(
 						KnowledgeBaseID: payloadString(item.Payload, "knowledge_base_id", collectionName),
 						DocumentID:      payloadString(item.Payload, "document_id", ""),
 						DocumentName:    payloadString(item.Payload, "document_name", "未知文档"),
+						Section:         payloadString(item.Payload, "section", ""),
 						Text:            text,
 						Index:           payloadInt(item.Payload, "chunk_index"),
 					},

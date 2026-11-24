@@ -130,3 +130,119 @@ func TestExtractDocumentTextFromXLSX(t *testing.T) {
 		t.Fatalf("expected xlsx row, got %q", text)
 	}
 }
+
+// TestSemanticChunkWithSectionsTracksHeadingPath 验证分块记录起始处的标题路径：
+// 以标题开头的分块取到该标题，从正文中间开始的分块沿用所在章节，代码块里的 # 不算标题。
+func TestSemanticChunkWithSectionsTracksHeadingPath(t *testing.T) {
+	text := strings.Join([]string{
+		"# 对外员工查询接口",
+		"背景说明第一句话写在这里。背景说明第二句话写在这里。",
+		"## 1. 鉴权 ##",
+		"调用方使用签名访问接口。签名包含时间戳。",
+		"```bash",
+		"# 这是代码注释，不是标题",
+		"curl -X POST /api/query",
+		"```",
+		"### 1.1 防重放",
+		"随机串在有效期内只能使用一次。",
+		"## 2. 数据来源",
+		"岗位来自标准岗位表。部门来自组织节点表。",
+	}, "\n")
+	cfg := DefaultSemanticChunkConfig()
+	cfg.MaxChunkSize = 30
+	cfg.MinChunkSize = 1
+	cfg.OverlapSize = 0
+
+	want := []struct{ text, section string }{
+		{"# 对外员工查询接口", "对外员工查询接口"},
+		{"背景说明第一句话写在这里。背景说明第二句话写在这里。", "对外员工查询接口"},
+		{"## 1. 鉴权 ##", "对外员工查询接口 > 1. 鉴权"},
+		{"调用方使用签名访问接口。签名包含时间戳。 ```bash", "对外员工查询接口 > 1. 鉴权"},
+		{"# 这是代码注释，不是标题", "对外员工查询接口 > 1. 鉴权"},
+		{"curl -X POST /api/query ```", "对外员工查询接口 > 1. 鉴权"},
+		{"### 1.1 防重放 随机串在有效期内只能使用一次。", "对外员工查询接口 > 1. 鉴权 > 1.1 防重放"},
+		{"## 2. 数据来源", "对外员工查询接口 > 2. 数据来源"},
+		{"岗位来自标准岗位表。部门来自组织节点表。", "对外员工查询接口 > 2. 数据来源"},
+	}
+	got := SemanticChunkWithSections(text, cfg)
+	if len(got) != len(want) {
+		t.Fatalf("expected %d chunks, got %d: %#v", len(want), len(got), got)
+	}
+	for index, chunk := range got {
+		if chunk.Text != want[index].text || strings.Join(chunk.Headings, " > ") != want[index].section {
+			t.Fatalf("chunk %d: got %q in %q, want %q in %q", index, chunk.Text, strings.Join(chunk.Headings, " > "), want[index].text, want[index].section)
+		}
+	}
+
+	// 开启重叠后正文前缀会带上一块的结尾，但章节仍按分块自身的起点计算，且正文与 SemanticChunk 完全一致。
+	cfg.OverlapSize = 6
+	overlapped := SemanticChunkWithSections(text, cfg)
+	plain := SemanticChunk(text, cfg)
+	if len(overlapped) != len(want) || len(plain) != len(want) {
+		t.Fatalf("overlap changed chunk count: sectioned=%d plain=%d", len(overlapped), len(plain))
+	}
+	for index, chunk := range overlapped {
+		if chunk.Text != plain[index] {
+			t.Fatalf("chunk %d text differs from SemanticChunk: %q vs %q", index, chunk.Text, plain[index])
+		}
+		if !strings.HasSuffix(chunk.Text, want[index].text) || strings.Join(chunk.Headings, " > ") != want[index].section {
+			t.Fatalf("chunk %d with overlap: got %q in %q", index, chunk.Text, strings.Join(chunk.Headings, " > "))
+		}
+	}
+	if overlapped[1].Text != "员工查询接口 "+want[1].text {
+		t.Fatalf("expected overlap prefix on second chunk, got %q", overlapped[1].Text)
+	}
+}
+
+// TestSemanticChunkWithSectionsHeadingEdgeCases 验证跳级标题、同级替换、非标题井号和无标题文本。
+func TestSemanticChunkWithSectionsHeadingEdgeCases(t *testing.T) {
+	cfg := DefaultSemanticChunkConfig()
+	cfg.MaxChunkSize = 30
+	cfg.MinChunkSize = 1
+	cfg.OverlapSize = 0
+	for _, test := range []struct {
+		name, text, marker, section string
+	}{
+		{"skipped level", "# 总览\n### 细节\n这里描述实现细节的内容文字。", "这里描述", "总览 > 细节"},
+		{"sibling replaces deeper", "# 甲\n## 甲一\n甲一的正文内容在这里结束。\n# 乙\n乙的正文内容从这里开始写。", "乙的正文", "乙"},
+		{"hash without space", "#标签不是标题\n正文内容写在这里一共多少字。", "正文内容", ""},
+		{"trailing hash kept", "# C#\n介绍这门语言的基本语法规则。", "介绍这门", "C#"},
+		{"seven hashes", "####### 不是标题\n正文内容写在这里一共多少字。", "正文内容", ""},
+		{"plain text", "没有任何标题的第一句话。没有任何标题的第二句话。没有任何标题的第三句话。", "第三句话", ""},
+		{"tilde fence hides comment", "# 指南\n~~~\n# 代码注释不算标题\n~~~\n## 部署\n部署章节的正文内容写在这里。", "部署章节的正文", "指南 > 部署"},
+		{"longer fence wraps shorter one", "# 指南\n````markdown\n```bash\n## 示例里的标题\n```\n````\n## 真实章节\n真实章节的正文内容写在这里。", "真实章节的正文", "指南 > 真实章节"},
+		{"heading inside nested fence ignored", "# 指南\n````markdown\n```bash\n## 示例里的标题\n```\n````\n## 真实章节\n真实章节的正文内容写在这里。", "示例里的标题", "指南"},
+		{"inline code line is not a fence", "# 指南\n```这是行内代码```\n## 配置\n配置章节的正文内容写在这里。", "配置章节的正文", "指南 > 配置"},
+		// 分块以连续几行标题开头时，章节应推进到最内层标题；整段较短和需要切分两种路径都要覆盖。
+		{"leading headings in short paragraph", "# 手册\n## 安装\n### 前置条件\n需要先装好依赖。", "需要先装好依赖", "手册 > 安装 > 前置条件"},
+		{"leading headings in long paragraph", "# 手册\n## 安装\n先装依赖。然后再准备好全部的运行环境配置。最后检查各项组件的版本是否匹配。", "## 安装", "手册 > 安装"},
+		{"later heading does not move chunk start", "# 手册\n正文从这里开始往下写。\n## 安装\n安装章节的内容。", "正文从这里开始", "手册"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			located := false
+			for _, chunk := range SemanticChunkWithSections(test.text, cfg) {
+				if !strings.Contains(chunk.Text, test.marker) {
+					continue
+				}
+				located = true
+				if got := strings.Join(chunk.Headings, " > "); got != test.section {
+					t.Fatalf("expected section %q, got %q for %q", test.section, got, chunk.Text)
+				}
+			}
+			if !located {
+				t.Fatalf("marker %q not found", test.marker)
+			}
+		})
+	}
+	if chunks := SemanticChunkWithSections("  \n ", cfg); chunks != nil {
+		t.Fatalf("expected nil for blank text, got %#v", chunks)
+	}
+	long := "# " + strings.Repeat("长", 200) + "\n正文内容写在这里一共多少字。"
+	for _, chunk := range SemanticChunkWithSections(long, cfg) {
+		for _, heading := range chunk.Headings {
+			if len([]rune(heading)) > maxHeadingRunes {
+				t.Fatalf("heading not truncated: %d runes", len([]rune(heading)))
+			}
+		}
+	}
+}

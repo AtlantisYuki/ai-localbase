@@ -842,7 +842,7 @@ curl -s "$MCP_API_BASE_URL/tools/chat.ask/call" \
 | 工具名 | 说明 | 必填参数 | 可选参数 | `structuredContent` 响应数据 |
 |--------|------|----------|----------|------------------------------|
 | `chat.ask` | 基于当前知识库上下文执行一次非流式问答 | `message` | `knowledgeBaseId`、`documentId`、`conversationId` | `content`、`sources`、`knowledgeBaseId`、`documentId`、`degraded`、`model` |
-| `knowledge_base.search` | 对知识库执行检索并返回命中的片段 | `query` | `knowledgeBaseId`、`documentId`、`topK` | `items[]`，每项含 `knowledgeBaseId`、`documentId`、`documentName`、`chunkId`、`text`、`score`、`index` |
+| `knowledge_base.search` | 对知识库执行检索并返回命中的片段 | `query` | `knowledgeBaseId`、`documentId`、`topK` | `items[]`，每项含 `knowledgeBaseId`、`documentId`、`documentName`、`section`（片段所属章节路径，可能为空）、`chunkId`、`text`、`score`、`index` |
 | `knowledge_base.create` | 创建一个新的知识库；同名时复用已有知识库 | `name` | `description` | `id`、`knowledgeBaseId`、`name`、`description`、`documents`、`createdAt`、`created` |
 | `knowledge_base.list` | 列出当前系统中的知识库名称和知识库 ID | 无 | 无 | `items[]`，每项含 `id`、`knowledgeBaseId`、`name`、`description`、`createdAt`、`documentCount` |
 | `document.upload` | 向指定知识库上传文本内容文档并建立索引 | `knowledgeBaseId`、`content` | `filename` | `message`、`knowledgeBaseId`、`uploaded` |
