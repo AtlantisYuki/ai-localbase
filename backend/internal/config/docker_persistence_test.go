@@ -66,6 +66,23 @@ func TestDockerDefaultsUseConsistentQdrantVectorSize(t *testing.T) {
 	}
 }
 
+// TestComposeQdrantStorageUsesNamedVolume 防止 Qdrant 数据回到宿主目录挂载：
+// Docker Desktop for Windows 的宿主目录经 9p 挂载，Qdrant 的 mmap 向量文件在重启后会读回全零。
+func TestComposeQdrantStorageUsesNamedVolume(t *testing.T) {
+	for _, name := range []string{"docker-compose.yml", "docker-compose.app.yml", "docker-compose.qdrant.yml", "docker-compose.prod.yml"} {
+		content := readProjectFile(t, name)
+		if !strings.Contains(content, "- qdrant_storage:/qdrant/storage") {
+			t.Fatalf("%s must mount the qdrant_storage named volume at /qdrant/storage", name)
+		}
+		if strings.Contains(content, "./qdrant_storage:/qdrant/storage") {
+			t.Fatalf("%s must not bind-mount a host directory as Qdrant storage", name)
+		}
+		if !strings.Contains(content, "\nvolumes:\n") || !strings.Contains(content, "\n  qdrant_storage:") {
+			t.Fatalf("%s must declare the qdrant_storage named volume", name)
+		}
+	}
+}
+
 func TestComposeIncludesBundledOllamaStack(t *testing.T) {
 	assertComposeHasOllamaStack(t, "docker-compose.yml", []string{
 		"ollama:",

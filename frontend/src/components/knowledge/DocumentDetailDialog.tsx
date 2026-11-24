@@ -83,7 +83,7 @@ const DocumentDetailDialog: React.FC<DocumentDetailDialogProps> = ({
               <div className="document-detail-metrics">
                 <div><span>原文字符</span><strong>{detail.diagnostics.rawContentChars}</strong></div>
                 <div><span>Chunks</span><strong>{detail.diagnostics.chunkCount}</strong></div>
-                <div><span>实际向量</span><strong>{detail.diagnostics.vectorCountSource === 'actual' ? detail.diagnostics.vectorCount : detail.diagnostics.vectorCountSource === 'not_applicable' ? '不适用' : '未知'}</strong><small>{detail.diagnostics.vectorCountStatus && detail.diagnostics.vectorCountStatus !== 'ok' && detail.diagnostics.vectorCountStatus !== 'not_applicable' ? (detail.diagnostics.vectorCountStatus === 'collection_missing' ? '集合不存在' : detail.diagnostics.vectorCountStatus === 'dimension_mismatch' ? '维度不一致' : '查询失败') : ''}</small></div>
+                <div><span>实际向量</span><strong>{detail.diagnostics.vectorCountSource === 'actual' ? detail.diagnostics.vectorCount : detail.diagnostics.vectorCountSource === 'not_applicable' ? '不适用' : '未知'}</strong><small>{detail.diagnostics.vectorCountStatus && detail.diagnostics.vectorCountStatus !== 'ok' && detail.diagnostics.vectorCountStatus !== 'not_applicable' ? (detail.diagnostics.vectorCountStatus === 'collection_missing' ? '集合不存在' : detail.diagnostics.vectorCountStatus === 'dimension_mismatch' ? '维度不一致' : detail.diagnostics.vectorCountStatus === 'zero_vectors' ? '向量为零' : '查询失败') : ''}</small></div>
                 <div><span>结构化行</span><strong>{detail.diagnostics.structuredRowCount}</strong></div>
               </div>
 

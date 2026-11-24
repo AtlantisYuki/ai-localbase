@@ -104,10 +104,11 @@ docker compose exec backend sh -c "apk add --no-cache curl && curl -v http://hos
          QDRANT_VECTOR_SIZE: "1024"  # 或 "768"，取决于 embedding 模型
    ```
 
-3. **清理旧数据并重启**（重要，必须删除旧 collection）：
+3. **清理旧数据并重启**（重要，必须删除旧 collection；Qdrant 数据保存在 Docker 命名卷 `qdrant_storage` 中）：
    ```bash
    docker compose down
-   rm -rf qdrant_storage backend/data/app-state.json
+   docker volume rm ai-localbase_qdrant_storage
+   rm -rf backend/data/app-state.json
    docker compose up -d --build
    ```
 
@@ -218,6 +219,36 @@ docker compose exec backend sh -c "apk add --no-cache curl && curl -v http://hos
 
 ---
 
+### 1.6 重启后检索结果答非所问（已存向量变成零向量）
+
+**症状**：
+- Qdrant 容器重启后，检索分数骤降，返回的片段只是碰巧包含问题里的字词
+- 知识库健康度提示“已存向量为零向量”，文档详情的“实际向量”下显示“向量为零”
+- 向量数量与分块数量一致，原文和分块文本都正常
+
+**原因**：
+- Qdrant 通过 mmap 写向量文件，要求 POSIX 兼容的文件系统
+- Docker Desktop for Windows（WSL2）把宿主目录挂进容器时走 9p 共享挂载，不满足该要求，重启后向量会读回全零
+- 历史版本的 Compose 文件把 `./qdrant_storage` 挂为 Qdrant 数据目录，在 Windows 上会触发此问题
+
+**解决方案**：
+
+1. **确认 Qdrant 数据使用 Docker 命名卷**（当前 Compose 文件默认如此）：
+   ```bash
+   docker inspect <qdrant 容器名> --format '{{range .Mounts}}{{.Type}} {{.Name}} -> {{.Destination}}{{println}}{{end}}'
+   ```
+   应显示 `volume ... -> /qdrant/storage`，不应是 `bind`。
+
+2. **逐个文档重建索引**（原文和知识页仍在 `backend/data` 中，向量可以重新生成）：
+   ```bash
+   curl -X POST -H "Authorization: Bearer <访问令牌>" \
+     http://localhost:8080/api/knowledge-bases/<知识库ID>/documents/<文档ID>/reindex
+   ```
+
+3. **不要用 `/api/admin/rebuild-qdrant-index` 修复此问题**：它会删除全部集合，并把上传目录的文件合并进单个知识库。
+
+---
+
 ## 2. 本地开发模式
 
 ### 2.1 后端启动失败
@@ -317,8 +348,9 @@ export default defineConfig({
 # 1. 停止所有服务
 docker compose down
 
-# 2. 清理旧数据和配置
-rm -rf qdrant_storage backend/data/app-state.json
+# 2. 清理旧数据和配置（Qdrant 数据保存在 Docker 命名卷中）
+docker volume rm ai-localbase_qdrant_storage
+rm -rf backend/data/app-state.json
 
 # 3. 强制重建镜像
 docker compose up -d --build
@@ -405,3 +437,4 @@ curl -s http://localhost:6333/health | jq .
 ## 更新日志
 
 - **2026-03-25**：初版，涵盖 Docker + Ollama 集成、本地开发、常见错误诊断
+- **2026-11-17**：Qdrant 数据改用 Docker 命名卷，新增零向量排查说明

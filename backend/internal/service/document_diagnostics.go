@@ -64,6 +64,7 @@ func (s *AppService) GetKnowledgeBaseHealth(knowledgeBaseID string) (model.Knowl
 	}
 	documents := make([]model.KnowledgeBaseDocumentHealth, 0, len(kb.Documents))
 	needsReindexCount := 0
+	zeroVectorCount := 0
 	for _, document := range kb.Documents {
 		item := s.buildKnowledgeBaseDocumentHealth(document)
 		documents = append(documents, item)
@@ -83,6 +84,9 @@ func (s *AppService) GetKnowledgeBaseHealth(knowledgeBaseID string) (model.Knowl
 		if item.NeedsReindex {
 			needsReindexCount++
 		}
+		if item.VectorCountStatus == vectorStatusZeroVectors {
+			zeroVectorCount++
+		}
 		metrics.ChunkCount += item.ChunkCount
 		metrics.VectorCount += item.VectorCount
 		// 任一文档查询失败，汇总数量只能视为部分结果，不能显示为精确总数。
@@ -100,6 +104,10 @@ func (s *AppService) GetKnowledgeBaseHealth(knowledgeBaseID string) (model.Knowl
 			metrics.LastIndexedAt = item.IndexedAt
 		}
 	}
+	// 数量已确认时，任一文档出现零向量都要在汇总状态中保留，不能被其他正常文档覆盖为 ok。
+	if zeroVectorCount > 0 && metrics.VectorCountSource == "actual" {
+		metrics.VectorCountStatus = vectorStatusZeroVectors
+	}
 
 	score := knowledgeBaseHealthScore(metrics, needsReindexCount)
 	return model.KnowledgeBaseHealthResponse{
@@ -108,7 +116,7 @@ func (s *AppService) GetKnowledgeBaseHealth(knowledgeBaseID string) (model.Knowl
 		Status:          knowledgeBaseHealthStatus(score, metrics, needsReindexCount),
 		Score:           score,
 		Metrics:         metrics,
-		Recommendations: knowledgeBaseHealthRecommendations(metrics, needsReindexCount),
+		Recommendations: knowledgeBaseHealthRecommendations(metrics, needsReindexCount, zeroVectorCount),
 		Documents:       documents,
 	}, nil
 }
@@ -307,9 +315,9 @@ func documentChunkPreviewContains(chunks []model.DocumentChunkPreview, chunkID s
 	return false
 }
 
-// documentNeedsReindex 判断已确认的索引缺失、维度或数量不符，不将连接失败等同于零向量。
+// documentNeedsReindex 判断已确认的索引缺失、维度或数量不符、已存向量内容为零，不将连接失败等同于数量为零。
 func documentNeedsReindex(document model.Document, health model.KnowledgeBaseDocumentHealth) bool {
-	if health.VectorCountStatus == "collection_missing" || health.VectorCountStatus == "dimension_mismatch" || (health.VectorCountSource == "actual" && health.VectorCount != document.ChunkCount) {
+	if health.VectorCountStatus == "collection_missing" || health.VectorCountStatus == "dimension_mismatch" || health.VectorCountStatus == vectorStatusZeroVectors || (health.VectorCountSource == "actual" && health.VectorCount != document.ChunkCount) {
 		return true
 	}
 	if strings.TrimSpace(document.IndexError) != "" || document.Status != "indexed" {
@@ -330,6 +338,8 @@ func documentHealthRecommendation(document model.Document, health model.Knowledg
 		return "Qdrant 集合不存在，请重建索引。"
 	case health.VectorCountStatus == "dimension_mismatch":
 		return "向量维度与当前配置不一致，请核对模型及集合后迁移索引。"
+	case health.VectorCountStatus == vectorStatusZeroVectors:
+		return "已存向量为零向量，无法参与语义检索，请重建索引；若重启后复现，请检查 Qdrant 存储挂载方式。"
 	case health.VectorCountSource == "actual" && health.VectorCount != document.ChunkCount:
 		return "实际向量数量与已记录分块数量不一致，建议重建索引。"
 	case strings.TrimSpace(document.IndexError) != "":
@@ -372,14 +382,14 @@ func knowledgeBaseHealthScore(metrics model.KnowledgeBaseHealthMetrics, needsRei
 	return score
 }
 
-// knowledgeBaseHealthStatus 优先标记远端未知为 attention，避免部分计数显示健康。
+// knowledgeBaseHealthStatus 优先标记远端未知为 attention，避免部分计数显示健康；零向量文档与索引失败同样不可检索。
 func knowledgeBaseHealthStatus(score int, metrics model.KnowledgeBaseHealthMetrics, needsReindexCount int) string {
 	switch {
 	case metrics.VectorCountSource == "unknown":
 		return "attention"
 	case metrics.DocumentCount == 0:
 		return "empty"
-	case metrics.FailedCount > 0 || score < 60:
+	case metrics.FailedCount > 0 || metrics.VectorCountStatus == vectorStatusZeroVectors || score < 60:
 		return "attention"
 	case metrics.ProcessingCount > 0 || needsReindexCount > 0 || score < 85:
 		return "warning"
@@ -388,13 +398,16 @@ func knowledgeBaseHealthStatus(score int, metrics model.KnowledgeBaseHealthMetri
 	}
 }
 
-// knowledgeBaseHealthRecommendations 汇总重建需求与查询限制，明确区分未知数量和实际为零。
-func knowledgeBaseHealthRecommendations(metrics model.KnowledgeBaseHealthMetrics, needsReindexCount int) []string {
+// knowledgeBaseHealthRecommendations 汇总重建需求与查询限制，明确区分未知数量和实际为零；零向量排在最前。
+func knowledgeBaseHealthRecommendations(metrics model.KnowledgeBaseHealthMetrics, needsReindexCount int, zeroVectorCount int) []string {
 	if metrics.DocumentCount == 0 {
 		return []string{"当前知识库暂无文档，上传文档后可生成索引健康度。"}
 	}
 
-	recommendations := make([]string, 0, 4)
+	recommendations := make([]string, 0, 5)
+	if zeroVectorCount > 0 {
+		recommendations = append(recommendations, fmt.Sprintf("%d 份文档的已存向量为零向量，语义检索已失效，请重建索引并检查 Qdrant 存储挂载方式。", zeroVectorCount))
+	}
 	if metrics.FailedCount > 0 {
 		recommendations = append(recommendations, fmt.Sprintf("%d 份文档索引失败，建议查看文档详情并重建索引。", metrics.FailedCount))
 	}

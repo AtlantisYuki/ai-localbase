@@ -175,6 +175,69 @@ func TestGetKnowledgeBaseHealthReportsMissingSourceAndIndexError(t *testing.T) {
 	}
 }
 
+// TestGetKnowledgeBaseHealthFlagsZeroVectors 验证数量一致但内容为零的文档会被标记重建，且不受同库正常文档及遍历顺序影响。
+func TestGetKnowledgeBaseHealthFlagsZeroVectors(t *testing.T) {
+	type fixture struct {
+		id     string
+		vector []float64
+	}
+	zeroDocument := fixture{"doc-zero", []float64{0, 0, 0}}
+	intactDocument := fixture{"doc-intact", []float64{0, 0.6, 0.8}}
+	for name, order := range map[string][]fixture{
+		"zero first": {zeroDocument, intactDocument},
+		"zero last":  {intactDocument, zeroDocument},
+	} {
+		t.Run(name, func(t *testing.T) {
+			service := NewAppService(nil, nil, nil, model.ServerConfig{})
+			knowledgeBase := service.ListKnowledgeBases()[0]
+			content := strings.Repeat("向量数量与分块一致，但内容为零时语义检索已经失效。", 80)
+			vectors := map[string][][]float64{}
+			for _, item := range order {
+				path := filepath.Join(t.TempDir(), item.id+".md")
+				if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+					t.Fatalf("write %s: %v", item.id, err)
+				}
+				document := model.Document{
+					ID:              item.id,
+					KnowledgeBaseID: knowledgeBase.ID,
+					Name:            item.id + ".md",
+					Path:            path,
+					Status:          "indexed",
+					IndexedAt:       util.NowRFC3339(),
+				}
+				document.ChunkCount = len(service.rag.BuildDocumentChunks(document, content))
+				for range document.ChunkCount {
+					vectors[item.id] = append(vectors[item.id], item.vector)
+				}
+				service.AddDocument(knowledgeBase.ID, document)
+			}
+			service.qdrant = fixtureVectorQdrant(t, 3, vectors)
+
+			health, err := service.GetKnowledgeBaseHealth(knowledgeBase.ID)
+			if err != nil {
+				t.Fatalf("get knowledge base health: %v", err)
+			}
+			if health.Status != "attention" || health.Metrics.VectorCountSource != "actual" || health.Metrics.VectorCountStatus != vectorStatusZeroVectors {
+				t.Fatalf("expected zero vectors to raise attention, got status=%q metrics=%#v", health.Status, health.Metrics)
+			}
+			if len(health.Recommendations) == 0 || !strings.Contains(health.Recommendations[0], "1 份文档的已存向量为零向量") {
+				t.Fatalf("expected zero vector recommendation first, got %#v", health.Recommendations)
+			}
+			documents := map[string]model.KnowledgeBaseDocumentHealth{}
+			for _, document := range health.Documents {
+				documents[document.DocumentID] = document
+			}
+			zero, intact := documents[zeroDocument.id], documents[intactDocument.id]
+			if !zero.NeedsReindex || zero.VectorCountStatus != vectorStatusZeroVectors || zero.VectorCount == 0 || zero.VectorCount != zero.ChunkCount || !strings.Contains(zero.Recommendation, "零向量") {
+				t.Fatalf("expected zero vector document to require reindex, got %#v", zero)
+			}
+			if intact.NeedsReindex || intact.VectorCountStatus != "ok" || intact.Recommendation != "" {
+				t.Fatalf("expected intact document to stay healthy, got %#v", intact)
+			}
+		})
+	}
+}
+
 func TestReindexDocumentReplacesMetadataWithoutDuplicatingDocument(t *testing.T) {
 	service := NewAppService(nil, nil, nil, model.ServerConfig{UploadDir: t.TempDir()})
 	configureFixtureEmbedding(t, service)

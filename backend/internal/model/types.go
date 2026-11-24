@@ -296,7 +296,7 @@ type KnowledgeBaseHealthMetrics struct {
 // KnowledgeBaseDocumentHealth 描述单文档健康状态和可执行建议。
 type KnowledgeBaseDocumentHealth struct {
 	VectorCountSource   string `json:"vectorCountSource"` // actual 为远端实测，unknown 为查询未完成。
-	VectorCountStatus   string `json:"vectorCountStatus"` // 集合、维度或连接异常的稳定状态。
+	VectorCountStatus   string `json:"vectorCountStatus"` // 集合、维度、连接异常或已存向量为零（zero_vectors）的稳定状态。
 	DocumentID          string `json:"documentId"`
 	DocumentName        string `json:"documentName"`
 	Status              string `json:"status"`
