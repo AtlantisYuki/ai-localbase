@@ -33,8 +33,22 @@ func NewMCPService(appService *AppService, llmService *LLMService) *MCPService {
 	}
 }
 
-// Handle 根据 JSON-RPC method 分发当前支持的 MCP 方法。
+// normalizeMCPToolName 统一将点号命名归一化为标准下划线命名，兼容历史调用。
+func normalizeMCPToolName(name string) string {
+	return strings.ReplaceAll(strings.TrimSpace(name), ".", "_")
+}
+
+// Handle 根据 JSON-RPC method 分发标准 /mcp 请求，tools/list 严格输出 MCP 协议标准字段。
 func (s *MCPService) Handle(req model.JSONRPCRequest) model.JSONRPCResponse {
+	return s.handle(req, false)
+}
+
+// HandleAPI 处理 /api/mcp 镜像请求，在 tools/list 中保留扩展调用元数据。
+func (s *MCPService) HandleAPI(req model.JSONRPCRequest) model.JSONRPCResponse {
+	return s.handle(req, true)
+}
+
+func (s *MCPService) handle(req model.JSONRPCRequest, extendedTools bool) model.JSONRPCResponse {
 	switch req.Method {
 	case "initialize":
 		return model.JSONRPCResponse{
@@ -43,11 +57,17 @@ func (s *MCPService) Handle(req model.JSONRPCRequest) model.JSONRPCResponse {
 			Result:  s.Initialize(),
 		}
 	case "tools/list":
+		var tools any
+		if extendedTools {
+			tools = s.ToolsList()
+		} else {
+			tools = s.StandardToolsList()
+		}
 		return model.JSONRPCResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
 			Result: map[string]any{
-				"tools": s.ToolsList(),
+				"tools": tools,
 			},
 		}
 	case "resources/list":
@@ -208,11 +228,25 @@ func (s *MCPService) ReadResource(params map[string]any) (map[string]any, error)
 	}
 }
 
-// ToolsList 返回当前阶段已开放的 MCP tools 元数据。
+// StandardToolsList 返回严格遵循 MCP 协议规范的工具清单，仅包含 name、description 和 inputSchema。
+func (s *MCPService) StandardToolsList() []model.MCPStandardTool {
+	tools := s.ToolsList()
+	standard := make([]model.MCPStandardTool, 0, len(tools))
+	for _, tool := range tools {
+		standard = append(standard, model.MCPStandardTool{
+			Name:        tool.Name,
+			Description: tool.Description,
+			InputSchema: tool.InputSchema,
+		})
+	}
+	return standard
+}
+
+// ToolsList 返回当前阶段已开放的 MCP tools 元数据（统一使用标准下划线工具名）。
 func (s *MCPService) ToolsList() []model.MCPTool {
 	return append([]model.MCPTool{
 		newMCPTool(
-			"chat.ask",
+			"chat_ask",
 			"基于当前知识库上下文执行一次非流式问答",
 			[]model.MCPToolParameter{
 				{Name: "message", Type: "string", Required: true, Description: "用户问题或指令"},
@@ -230,7 +264,7 @@ func (s *MCPService) ToolsList() []model.MCPTool {
 			},
 		),
 		newMCPTool(
-			"knowledge_base.search",
+			"knowledge_base_search",
 			"对知识库执行检索并返回命中的片段",
 			[]model.MCPToolParameter{
 				{Name: "query", Type: "string", Required: true, Description: "检索关键词或自然语言问题"},
@@ -243,7 +277,7 @@ func (s *MCPService) ToolsList() []model.MCPTool {
 			},
 		),
 		newMCPTool(
-			"knowledge_base.create",
+			"knowledge_base_create",
 			"创建一个新的知识库；同名时复用已有知识库",
 			[]model.MCPToolParameter{
 				{Name: "name", Type: "string", Required: true, Description: "知识库名称"},
@@ -260,49 +294,64 @@ func (s *MCPService) ToolsList() []model.MCPTool {
 			},
 		),
 		newMCPTool(
-			"document.upload",
-			"向指定知识库上传文本内容文档并建立索引",
+			"document_upload",
+			"向指定知识库上传文本内容文档并建立索引；大文档可传 async=true 走服务端后台任务",
 			[]model.MCPToolParameter{
 				{Name: "knowledgeBaseId", Type: "string", Required: true, Description: "目标知识库 ID"},
 				{Name: "content", Type: "string", Required: true, Description: "要写入并索引的文本内容"},
 				{Name: "filename", Type: "string", Required: false, Description: "文档文件名；为空时自动生成 Markdown 文件名"},
+				{Name: "async", Type: "boolean", Required: false, Description: "设为 true 时转为服务端后台异步索引并立即返回 jobId，可通过 job_get 查询状态"},
 			},
 			[]model.MCPToolResponse{
 				{Name: "message", Type: "string", Description: "上传结果消息"},
 				{Name: "knowledgeBaseId", Type: "string", Description: "实际写入的知识库 ID"},
-				{Name: "uploaded", Type: "object", Description: "上传后的文档元数据"},
+				{Name: "uploaded", Type: "object", Description: "同步上传完成后的文档元数据"},
+				{Name: "async", Type: "boolean", Description: "异步模式时为 true"},
+				{Name: "jobId", Type: "string", Description: "异步模式返回的服务端任务 ID"},
+				{Name: "status", Type: "string", Description: "异步模式返回的任务初始状态"},
+				{Name: "job", Type: "object", Description: "异步模式返回的完整任务快照"},
 			},
 		),
 		newMCPTool(
-			"document.append",
-			"向指定知识库中的文档追加文本内容并重建索引",
+			"document_append",
+			"向指定知识库中的文档追加文本内容并重建索引；大文档可传 async=true 走服务端后台任务",
 			[]model.MCPToolParameter{
 				{Name: "knowledgeBaseId", Type: "string", Required: true, Description: "目标知识库 ID"},
 				{Name: "documentId", Type: "string", Required: true, Description: "目标文档 ID"},
 				{Name: "content", Type: "string", Required: true, Description: "追加到原文末尾的文本内容"},
+				{Name: "async", Type: "boolean", Required: false, Description: "设为 true 时转为服务端后台异步重建并立即返回 jobId，可通过 job_get 查询状态"},
 			},
 			[]model.MCPToolResponse{
 				{Name: "message", Type: "string", Description: "追加结果消息"},
 				{Name: "knowledgeBaseId", Type: "string", Description: "目标知识库 ID"},
-				{Name: "updated", Type: "object", Description: "更新后的文档元数据"},
+				{Name: "updated", Type: "object", Description: "同步更新完成后的文档元数据"},
+				{Name: "async", Type: "boolean", Description: "异步模式时为 true"},
+				{Name: "jobId", Type: "string", Description: "异步模式返回的服务端任务 ID"},
+				{Name: "status", Type: "string", Description: "异步模式返回的任务初始状态"},
+				{Name: "job", Type: "object", Description: "异步模式返回的完整任务快照"},
 			},
 		),
 		newMCPTool(
-			"document.update",
-			"用完整文本覆盖指定知识库中的文档内容并重建索引",
+			"document_update",
+			"用完整文本覆盖指定知识库中的文档内容并重建索引；大文档可传 async=true 走服务端后台任务",
 			[]model.MCPToolParameter{
 				{Name: "knowledgeBaseId", Type: "string", Required: true, Description: "目标知识库 ID"},
 				{Name: "documentId", Type: "string", Required: true, Description: "目标文档 ID"},
 				{Name: "content", Type: "string", Required: true, Description: "覆盖原文的完整文本内容"},
+				{Name: "async", Type: "boolean", Required: false, Description: "设为 true 时转为服务端后台异步重建并立即返回 jobId，可通过 job_get 查询状态"},
 			},
 			[]model.MCPToolResponse{
 				{Name: "message", Type: "string", Description: "更新结果消息"},
 				{Name: "knowledgeBaseId", Type: "string", Description: "目标知识库 ID"},
-				{Name: "updated", Type: "object", Description: "更新后的文档元数据"},
+				{Name: "updated", Type: "object", Description: "同步更新完成后的文档元数据"},
+				{Name: "async", Type: "boolean", Description: "异步模式时为 true"},
+				{Name: "jobId", Type: "string", Description: "异步模式返回的服务端任务 ID"},
+				{Name: "status", Type: "string", Description: "异步模式返回的任务初始状态"},
+				{Name: "job", Type: "object", Description: "异步模式返回的完整任务快照"},
 			},
 		),
 		newMCPTool(
-			"document.delete",
+			"document_delete",
 			"删除指定知识库中的文档",
 			[]model.MCPToolParameter{
 				{Name: "knowledgeBaseId", Type: "string", Required: true, Description: "目标知识库 ID"},
@@ -315,7 +364,7 @@ func (s *MCPService) ToolsList() []model.MCPTool {
 			},
 		),
 		newMCPTool(
-			"knowledge_base.list",
+			"knowledge_base_list",
 			"列出当前系统中的知识库名称和知识库 ID",
 			[]model.MCPToolParameter{},
 			[]model.MCPToolResponse{
@@ -323,7 +372,7 @@ func (s *MCPService) ToolsList() []model.MCPTool {
 			},
 		),
 		newMCPTool(
-			"document.list",
+			"document_list",
 			"列出指定知识库中的文档元数据",
 			[]model.MCPToolParameter{
 				{Name: "knowledgeBaseId", Type: "string", Required: true, Description: "知识库 ID"},
@@ -333,7 +382,7 @@ func (s *MCPService) ToolsList() []model.MCPTool {
 			},
 		),
 		newMCPTool(
-			"document.detail",
+			"document_detail",
 			"读取指定文档的索引诊断、摘要、原文和分块预览",
 			[]model.MCPToolParameter{
 				{Name: "knowledgeBaseId", Type: "string", Required: true, Description: "知识库 ID"},
@@ -345,7 +394,7 @@ func (s *MCPService) ToolsList() []model.MCPTool {
 			},
 		),
 		newMCPTool(
-			"document.summarize",
+			"document_summarize",
 			"读取指定文档的摘要、索引诊断和前 5 个分块预览",
 			[]model.MCPToolParameter{
 				{Name: "knowledgeBaseId", Type: "string", Required: true, Description: "知识库 ID"},
@@ -359,7 +408,7 @@ func (s *MCPService) ToolsList() []model.MCPTool {
 			},
 		),
 		newMCPTool(
-			"structured_data.query",
+			"structured_data_query",
 			"对 CSV/XLSX 文档执行预览、筛选、计数、极值、平均值或分组统计",
 			[]model.MCPToolParameter{
 				{Name: "query", Type: "string", Required: true, Description: "结构化数据问题"},
@@ -373,7 +422,7 @@ func (s *MCPService) ToolsList() []model.MCPTool {
 			},
 		),
 		newMCPTool(
-			"knowledge_base.health",
+			"knowledge_base_health",
 			"读取指定知识库的索引健康评分、指标、建议和逐文档诊断",
 			[]model.MCPToolParameter{
 				{Name: "knowledgeBaseId", Type: "string", Required: true, Description: "知识库 ID"},
@@ -383,7 +432,7 @@ func (s *MCPService) ToolsList() []model.MCPTool {
 			},
 		),
 		newMCPTool(
-			"conversation.list",
+			"conversation_list",
 			"列出已保存的会话",
 			[]model.MCPToolParameter{},
 			[]model.MCPToolResponse{
@@ -391,13 +440,25 @@ func (s *MCPService) ToolsList() []model.MCPTool {
 			},
 		),
 		newMCPTool(
-			"conversation.get",
+			"conversation_get",
 			"按会话 ID 读取完整会话内容",
 			[]model.MCPToolParameter{
 				{Name: "conversationId", Type: "string", Required: true, Description: "会话 ID"},
 			},
 			[]model.MCPToolResponse{
 				{Name: "conversation", Type: "object", Description: "完整会话及消息列表"},
+			},
+		),
+		newMCPTool(
+			"job_get",
+			"按任务 ID 查询服务端异步索引/写入任务的状态、结果与错误信息",
+			[]model.MCPToolParameter{
+				{Name: "jobId", Type: "string", Required: true, Description: "异步索引任务 ID"},
+			},
+			[]model.MCPToolResponse{
+				{Name: "jobId", Type: "string", Description: "任务 ID"},
+				{Name: "status", Type: "string", Description: "任务状态：queued/running/succeeded/failed/canceled/partial-failed"},
+				{Name: "job", Type: "object", Description: "完整任务详情，包含每条文档的处理结果与 documentId"},
 			},
 		),
 	}, wikiMCPTools()...)
@@ -531,106 +592,113 @@ func (s *MCPService) handleToolCall(params map[string]any) (map[string]any, erro
 	return s.CallTool(strings.TrimSpace(callParams.Name), callParams.Arguments)
 }
 
-// CallTool 执行单个 MCP 工具并返回 MCP tool result 格式，供 JSON-RPC 与普通 API 入口复用。
+// CallTool 执行单个 MCP 工具并返回 MCP tool result 格式，同时兼容下划线标准名与旧点号名。
 func (s *MCPService) CallTool(name string, arguments map[string]any) (map[string]any, error) {
-	if strings.HasPrefix(strings.TrimSpace(name), "wiki.") {
-		result, _, err := s.appService.CallWikiTool(strings.TrimSpace(name), arguments)
+	canonical := normalizeMCPToolName(name)
+	if strings.HasPrefix(canonical, "wiki_") {
+		result, _, err := s.appService.CallWikiTool(canonical, arguments)
 		if err != nil {
 			return nil, err
 		}
-		return buildMCPToolResult(name, result)
+		return buildMCPToolResult(canonical, result)
 	}
-	switch strings.TrimSpace(name) {
-	case "chat.ask":
+	switch canonical {
+	case "chat_ask":
 		result, err := s.CallChatAsk(arguments)
 		if err != nil {
 			return nil, err
 		}
-		return buildMCPToolResult("chat.ask", result)
-	case "knowledge_base.search":
+		return buildMCPToolResult("chat_ask", result)
+	case "knowledge_base_search":
 		result, err := s.CallKnowledgeBaseSearch(arguments)
 		if err != nil {
 			return nil, err
 		}
-		return buildMCPToolResult("knowledge_base.search", result)
-	case "knowledge_base.create":
+		return buildMCPToolResult("knowledge_base_search", result)
+	case "knowledge_base_create":
 		result, err := s.CallKnowledgeBaseCreate(arguments)
 		if err != nil {
 			return nil, err
 		}
-		return buildMCPToolResult("knowledge_base.create", result)
-	case "document.upload":
+		return buildMCPToolResult("knowledge_base_create", result)
+	case "document_upload":
 		result, err := s.CallDocumentUpload(arguments)
 		if err != nil {
 			return nil, err
 		}
-		return buildMCPToolResult("document.upload", result)
-	case "document.append":
+		return buildMCPToolResult("document_upload", result)
+	case "document_append":
 		result, err := s.CallDocumentAppend(arguments)
 		if err != nil {
 			return nil, err
 		}
-		return buildMCPToolResult("document.append", result)
-	case "document.update":
+		return buildMCPToolResult("document_append", result)
+	case "document_update":
 		result, err := s.CallDocumentUpdate(arguments)
 		if err != nil {
 			return nil, err
 		}
-		return buildMCPToolResult("document.update", result)
-	case "document.delete":
+		return buildMCPToolResult("document_update", result)
+	case "document_delete":
 		result, err := s.CallDocumentDelete(arguments)
 		if err != nil {
 			return nil, err
 		}
-		return buildMCPToolResult("document.delete", result)
-	case "knowledge_base.list":
+		return buildMCPToolResult("document_delete", result)
+	case "knowledge_base_list":
 		result, err := s.CallKnowledgeBaseList(arguments)
 		if err != nil {
 			return nil, err
 		}
-		return buildMCPToolResult("knowledge_base.list", result)
-	case "document.list":
+		return buildMCPToolResult("knowledge_base_list", result)
+	case "document_list":
 		result, err := s.CallDocumentList(arguments)
 		if err != nil {
 			return nil, err
 		}
-		return buildMCPToolResult("document.list", result)
-	case "document.detail":
+		return buildMCPToolResult("document_list", result)
+	case "document_detail":
 		result, err := s.CallDocumentDetail(arguments)
 		if err != nil {
 			return nil, err
 		}
-		return buildMCPToolResult("document.detail", result)
-	case "document.summarize":
+		return buildMCPToolResult("document_detail", result)
+	case "document_summarize":
 		result, err := s.CallDocumentSummarize(arguments)
 		if err != nil {
 			return nil, err
 		}
-		return buildMCPToolResult("document.summarize", result)
-	case "structured_data.query":
+		return buildMCPToolResult("document_summarize", result)
+	case "structured_data_query":
 		result, err := s.CallStructuredDataQuery(arguments)
 		if err != nil {
 			return nil, err
 		}
-		return buildMCPToolResult("structured_data.query", result)
-	case "knowledge_base.health":
+		return buildMCPToolResult("structured_data_query", result)
+	case "knowledge_base_health":
 		result, err := s.CallKnowledgeBaseHealth(arguments)
 		if err != nil {
 			return nil, err
 		}
-		return buildMCPToolResult("knowledge_base.health", result)
-	case "conversation.list":
+		return buildMCPToolResult("knowledge_base_health", result)
+	case "conversation_list":
 		result, err := s.CallConversationList(arguments)
 		if err != nil {
 			return nil, err
 		}
-		return buildMCPToolResult("conversation.list", result)
-	case "conversation.get":
+		return buildMCPToolResult("conversation_list", result)
+	case "conversation_get":
 		result, err := s.CallConversationGet(arguments)
 		if err != nil {
 			return nil, err
 		}
-		return buildMCPToolResult("conversation.get", result)
+		return buildMCPToolResult("conversation_get", result)
+	case "job_get":
+		result, err := s.CallJobGet(arguments)
+		if err != nil {
+			return nil, err
+		}
+		return buildMCPToolResult("job_get", result)
 	default:
 		return nil, fmt.Errorf("tool not found")
 	}
@@ -893,7 +961,24 @@ func (s *MCPService) CallConversationGet(arguments map[string]any) (map[string]a
 	return map[string]any{"conversation": conversation}, nil
 }
 
-// CallDocumentUpload 执行 document.upload 工具，客户端可通过多次调用实现目录上传。
+// CallJobGet 查询服务端异步索引/写入任务状态。
+func (s *MCPService) CallJobGet(arguments map[string]any) (map[string]any, error) {
+	args, err := decodeMCPArguments[model.MCPJobGetArguments](arguments)
+	if err != nil || strings.TrimSpace(args.JobID) == "" {
+		return nil, fmt.Errorf("invalid params")
+	}
+	job, err := s.appService.GetIndexJob(strings.TrimSpace(args.JobID))
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"jobId":  job.ID,
+		"status": job.Status,
+		"job":    job,
+	}, nil
+}
+
+// CallDocumentUpload 执行 document_upload 工具；async=true 时转为服务端后台异步索引任务。
 func (s *MCPService) CallDocumentUpload(arguments map[string]any) (map[string]any, error) {
 	startedAt := time.Now().UTC()
 	correlationID := util.NextID("op")
@@ -924,13 +1009,35 @@ func (s *MCPService) CallDocumentUpload(arguments map[string]any) (map[string]an
 		return nil, err
 	}
 
+	contentBytes := []byte(content)
+	if args.Async {
+		staged, err := s.appService.StageUploadedBytes(filename, contentBytes)
+		if err != nil {
+			s.recordMCPUploadLog(correlationID, model.OperationStatusFailed, "stage_file", resolvedKnowledgeBaseID, filename, int64(len(contentBytes)), startedAt, err)
+			return nil, err
+		}
+		job, err := s.appService.StartBatchIndexJob(resolvedKnowledgeBaseID, []string{staged.ID})
+		if err != nil {
+			s.recordMCPUploadLog(correlationID, model.OperationStatusFailed, "queue_job", resolvedKnowledgeBaseID, filename, int64(len(contentBytes)), startedAt, err)
+			return nil, err
+		}
+		s.recordMCPUploadLog(correlationID, model.OperationStatusSuccess, "queue_job", resolvedKnowledgeBaseID, filename, int64(len(contentBytes)), startedAt, nil)
+		return map[string]any{
+			"message":         "document upload queued",
+			"knowledgeBaseId": resolvedKnowledgeBaseID,
+			"async":           true,
+			"jobId":           job.ID,
+			"status":          job.Status,
+			"job":             job,
+		}, nil
+	}
+
 	uploadDir := util.KnowledgeBaseUploadDir(s.appService.serverConfig.UploadDir, resolvedKnowledgeBaseID)
 	if err := os.MkdirAll(uploadDir, 0o755); err != nil {
-		s.recordMCPUploadLog(correlationID, model.OperationStatusFailed, "prepare_upload_dir", resolvedKnowledgeBaseID, filename, int64(len([]byte(content))), startedAt, err)
+		s.recordMCPUploadLog(correlationID, model.OperationStatusFailed, "prepare_upload_dir", resolvedKnowledgeBaseID, filename, int64(len(contentBytes)), startedAt, err)
 		return nil, fmt.Errorf("failed to prepare upload directory")
 	}
 
-	contentBytes := []byte(content)
 	storedName := fmt.Sprintf("%d_%s", util.NowUnixNano(), util.SanitizeFilename(filename))
 	destination := util.BuildKnowledgeBaseUploadPath(s.appService.serverConfig.UploadDir, resolvedKnowledgeBaseID, storedName)
 	if err := os.WriteFile(destination, contentBytes, 0o644); err != nil {
@@ -994,7 +1101,7 @@ func (s *MCPService) recordMCPUploadLog(correlationID string, status string, sta
 	})
 }
 
-// CallDocumentAppend 执行 document.append 工具，向现有文档尾部追加文本并重建整篇索引。
+// CallDocumentAppend 执行 document_append 工具；async=true 时转为服务端后台异步重建任务。
 func (s *MCPService) CallDocumentAppend(arguments map[string]any) (map[string]any, error) {
 	args, err := decodeMCPArguments[model.MCPDocumentAppendArguments](arguments)
 	if err != nil {
@@ -1008,6 +1115,22 @@ func (s *MCPService) CallDocumentAppend(arguments map[string]any) (map[string]an
 		return nil, fmt.Errorf("invalid params")
 	}
 
+	if args.Async {
+		job, err := s.appService.StartDocumentWriteJob(knowledgeBaseID, documentID, documentWriteOpAppend, appendContent)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"message":         "document append queued",
+			"knowledgeBaseId": job.KnowledgeBaseID,
+			"documentId":      documentID,
+			"async":           true,
+			"jobId":           job.ID,
+			"status":          job.Status,
+			"job":             job,
+		}, nil
+	}
+
 	updated, err := s.appService.AppendDocumentContent(knowledgeBaseID, documentID, appendContent)
 	if err != nil {
 		return nil, err
@@ -1019,7 +1142,7 @@ func (s *MCPService) CallDocumentAppend(arguments map[string]any) (map[string]an
 	}, nil
 }
 
-// CallDocumentUpdate 执行 document.update 工具，用完整文本覆盖现有文档并重建索引。
+// CallDocumentUpdate 执行 document_update 工具；async=true 时转为服务端后台异步重建任务。
 func (s *MCPService) CallDocumentUpdate(arguments map[string]any) (map[string]any, error) {
 	args, err := decodeMCPArguments[model.MCPDocumentUpdateArguments](arguments)
 	if err != nil {
@@ -1031,6 +1154,22 @@ func (s *MCPService) CallDocumentUpdate(arguments map[string]any) (map[string]an
 	content := args.Content
 	if knowledgeBaseID == "" || documentID == "" || strings.TrimSpace(content) == "" {
 		return nil, fmt.Errorf("invalid params")
+	}
+
+	if args.Async {
+		job, err := s.appService.StartDocumentWriteJob(knowledgeBaseID, documentID, documentWriteOpUpdate, content)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"message":         "document update queued",
+			"knowledgeBaseId": job.KnowledgeBaseID,
+			"documentId":      documentID,
+			"async":           true,
+			"jobId":           job.ID,
+			"status":          job.Status,
+			"job":             job,
+		}, nil
 	}
 
 	updated, err := s.appService.RewriteDocumentContent(knowledgeBaseID, documentID, content)
@@ -1189,9 +1328,17 @@ func marshalMCPResourceText(value any) (string, error) {
 }
 
 func buildMCPToolResult(toolName string, structuredContent map[string]any) (map[string]any, error) {
-	text, err := summarizeMCPToolResult(toolName, structuredContent)
+	summary, err := summarizeMCPToolResult(toolName, structuredContent)
 	if err != nil {
 		return nil, err
+	}
+	payloadJSON, err := json.Marshal(structuredContent)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal tool result")
+	}
+	text := string(payloadJSON)
+	if trimmed := strings.TrimSpace(summary); trimmed != "" && trimmed != text {
+		text = trimmed + "\n" + text
 	}
 	return map[string]any{
 		"content": []map[string]any{{
@@ -1204,16 +1351,16 @@ func buildMCPToolResult(toolName string, structuredContent map[string]any) (map[
 }
 
 func summarizeMCPToolResult(toolName string, structuredContent map[string]any) (string, error) {
-	switch toolName {
-	case "chat.ask":
+	switch normalizeMCPToolName(toolName) {
+	case "chat_ask":
 		if content, ok := structuredContent["content"].(string); ok && strings.TrimSpace(content) != "" {
 			return content, nil
 		}
-	case "knowledge_base.search":
+	case "knowledge_base_search":
 		if items, ok := structuredContent["items"].([]map[string]any); ok {
 			return fmt.Sprintf("共检索到 %d 条结果", len(items)), nil
 		}
-	case "knowledge_base.create":
+	case "knowledge_base_create":
 		name, _ := structuredContent["name"].(string)
 		knowledgeBaseID, _ := structuredContent["knowledgeBaseId"].(string)
 		created, _ := structuredContent["created"].(bool)
@@ -1221,7 +1368,7 @@ func summarizeMCPToolResult(toolName string, structuredContent map[string]any) (
 			return fmt.Sprintf("已创建知识库 %s（%s）", name, knowledgeBaseID), nil
 		}
 		return fmt.Sprintf("已复用已有知识库 %s（%s）", name, knowledgeBaseID), nil
-	case "knowledge_base.list":
+	case "knowledge_base_list":
 		if items, ok := structuredContent["items"].([]map[string]any); ok {
 			names := make([]string, 0, len(items))
 			for _, item := range items {
@@ -1234,19 +1381,19 @@ func summarizeMCPToolResult(toolName string, structuredContent map[string]any) (
 			}
 			return fmt.Sprintf("共 %d 个知识库：%s", len(items), strings.Join(names, "、")), nil
 		}
-	case "document.list":
+	case "document_list":
 		if items, ok := structuredContent["items"].([]map[string]any); ok {
 			return fmt.Sprintf("知识库中共有 %d 份文档", len(items)), nil
 		}
-	case "document.detail":
+	case "document_detail":
 		if detail, ok := structuredContent["detail"].(model.DocumentDetailResponse); ok {
 			return fmt.Sprintf("文档 %s 共有 %d 个分块", detail.Document.Name, detail.Diagnostics.ChunkCount), nil
 		}
-	case "document.summarize":
+	case "document_summarize":
 		if document, ok := structuredContent["document"].(model.Document); ok {
 			return fmt.Sprintf("已生成文档 %s 的摘要和索引诊断", document.Name), nil
 		}
-	case "structured_data.query":
+	case "structured_data_query":
 		matched, _ := structuredContent["matched"].(bool)
 		if !matched {
 			return "当前问题未匹配结构化数据查询能力", nil
@@ -1254,31 +1401,50 @@ func summarizeMCPToolResult(toolName string, structuredContent map[string]any) (
 		if content, ok := structuredContent["content"].(string); ok && strings.TrimSpace(content) != "" {
 			return content, nil
 		}
-	case "knowledge_base.health":
+	case "knowledge_base_health":
 		if health, ok := structuredContent["health"].(model.KnowledgeBaseHealthResponse); ok {
 			return fmt.Sprintf("知识库 %s 健康分为 %d，状态为 %s", health.Name, health.Score, health.Status), nil
 		}
-	case "conversation.list":
+	case "conversation_list":
 		if items, ok := structuredContent["items"].([]model.ConversationListItem); ok {
 			return fmt.Sprintf("共有 %d 个已保存会话", len(items)), nil
 		}
-	case "conversation.get":
+	case "conversation_get":
 		if conversation, ok := structuredContent["conversation"].(*model.Conversation); ok {
 			return fmt.Sprintf("会话 %s 共有 %d 条消息", conversation.Title, len(conversation.Messages)), nil
 		}
-	case "document.upload":
+	case "job_get":
+		if job, ok := structuredContent["job"].(model.IndexJob); ok {
+			return fmt.Sprintf("任务 %s 状态为 %s（已完成 %d/%d，失败 %d）", job.ID, job.Status, job.Completed, job.Total, job.Failed), nil
+		}
+	case "document_upload":
+		if isAsync, _ := structuredContent["async"].(bool); isAsync {
+			jobID, _ := structuredContent["jobId"].(string)
+			status, _ := structuredContent["status"].(string)
+			return fmt.Sprintf("已提交后台上传任务 %s（状态：%s）", jobID, status), nil
+		}
 		if uploaded, ok := structuredContent["uploaded"].(model.Document); ok {
 			return fmt.Sprintf("已上传文档 %s", uploaded.Name), nil
 		}
-	case "document.append":
+	case "document_append":
+		if isAsync, _ := structuredContent["async"].(bool); isAsync {
+			jobID, _ := structuredContent["jobId"].(string)
+			status, _ := structuredContent["status"].(string)
+			return fmt.Sprintf("已提交后台追加任务 %s（状态：%s）", jobID, status), nil
+		}
 		if updated, ok := structuredContent["updated"].(model.Document); ok {
 			return fmt.Sprintf("已向文档 %s 追加内容", updated.Name), nil
 		}
-	case "document.update":
+	case "document_update":
+		if isAsync, _ := structuredContent["async"].(bool); isAsync {
+			jobID, _ := structuredContent["jobId"].(string)
+			status, _ := structuredContent["status"].(string)
+			return fmt.Sprintf("已提交后台覆盖更新任务 %s（状态：%s）", jobID, status), nil
+		}
 		if updated, ok := structuredContent["updated"].(model.Document); ok {
 			return fmt.Sprintf("已更新文档 %s", updated.Name), nil
 		}
-	case "document.delete":
+	case "document_delete":
 		if deleted, ok := structuredContent["deleted"].(model.Document); ok {
 			return fmt.Sprintf("已删除文档 %s", deleted.Name), nil
 		}

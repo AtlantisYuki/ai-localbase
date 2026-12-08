@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -18,7 +19,18 @@ const (
 	indexJobFailed    = "failed"
 	indexJobCanceled  = "canceled"
 	indexJobPartial   = "partial-failed"
+
+	documentWriteOpAppend = "append"
+	documentWriteOpUpdate = "update"
 )
+
+type documentWriteJobSpec struct {
+	Operation          string `json:"operation"`
+	DocumentID         string `json:"documentId"`
+	FileName           string `json:"fileName"`
+	PayloadPath        string `json:"payloadPath"`
+	ExpectedGeneration string `json:"expectedGeneration,omitempty"`
+}
 
 // StartBatchIndexJob 为每个上传预分配稳定文档 ID，先保存任务及上传归属，再启动后台索引。
 // 接受失败返回错误；已保存的取消记录保留供重启核对，不将部分落盘冒充整批接受。
@@ -73,6 +85,82 @@ func (s *AppService) StartBatchIndexJob(knowledgeBaseID string, uploadIDs []stri
 			err = fmt.Errorf("%w; save cancellation: %v", err, saveErr)
 		}
 		s.jobsMu.Unlock()
+		return model.IndexJob{}, err
+	}
+	s.jobs[job.ID] = state
+	s.jobsMu.Unlock()
+
+	state.mu.Lock()
+	snapshot := cloneIndexJob(job)
+	state.mu.Unlock()
+	if err := s.launchIndexJob(state); err != nil {
+		return model.IndexJob{}, err
+	}
+	return snapshot, nil
+}
+
+// StartDocumentWriteJob 将单文档的追加或覆盖重建转为持久化的服务端异步任务。
+func (s *AppService) StartDocumentWriteJob(knowledgeBaseID, documentID, operation, content string) (model.IndexJob, error) {
+	if s == nil {
+		return model.IndexJob{}, fmt.Errorf("app service is nil")
+	}
+	op := strings.TrimSpace(operation)
+	if op != documentWriteOpAppend && op != documentWriteOpUpdate {
+		return model.IndexJob{}, fmt.Errorf("unsupported document write operation: %s", op)
+	}
+	if strings.TrimSpace(content) == "" {
+		return model.IndexJob{}, fmt.Errorf("content cannot be empty")
+	}
+	kbID, err := s.ResolveKnowledgeBaseID(knowledgeBaseID)
+	if err != nil {
+		return model.IndexJob{}, err
+	}
+	doc, err := s.GetDocument(kbID, strings.TrimSpace(documentID))
+	if err != nil {
+		return model.IndexJob{}, err
+	}
+
+	now := util.NowRFC3339()
+	jobID := util.NextID("job")
+	payloadPath := filepath.Join(s.indexJobDir(), jobID+".payload.txt")
+	if err := writeDurableBytes(payloadPath, []byte(content)); err != nil {
+		return model.IndexJob{}, fmt.Errorf("persist write job payload: %w", err)
+	}
+
+	job := &model.IndexJob{
+		ID:              jobID,
+		KnowledgeBaseID: kbID,
+		Status:          indexJobQueued,
+		Total:           1,
+		CurrentFileName: doc.Name,
+		Items:           make([]model.IndexJobItem, 0, 1),
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}
+	state := &indexJobState{
+		job:       job,
+		documents: map[string]model.Document{},
+		writeOp: &documentWriteJobSpec{
+			Operation:          op,
+			DocumentID:         doc.ID,
+			FileName:           doc.Name,
+			PayloadPath:        payloadPath,
+			ExpectedGeneration: doc.IndexGeneration,
+		},
+	}
+
+	s.jobsMu.Lock()
+	if s.jobsClosed {
+		s.jobsMu.Unlock()
+		_ = os.Remove(payloadPath)
+		return model.IndexJob{}, fmt.Errorf("index service is closing")
+	}
+	if s.jobs == nil {
+		s.jobs = map[string]*indexJobState{}
+	}
+	if err := s.saveIndexJobLocked(state); err != nil {
+		s.jobsMu.Unlock()
+		_ = os.Remove(payloadPath)
 		return model.IndexJob{}, err
 	}
 	s.jobs[job.ID] = state
@@ -147,6 +235,7 @@ func (s *AppService) RetryIndexJob(jobID string) (model.IndexJob, error) {
 	}
 	state.job.Items = items
 	state.job.Completed, state.job.Failed = len(items), 0
+	state.job.Error = ""
 	state.job.Status, state.canceled = indexJobQueued, false
 	state.job.UpdatedAt = util.NowRFC3339()
 	if err := s.saveIndexJobLocked(state); err != nil {
@@ -166,6 +255,10 @@ func (s *AppService) RetryIndexJob(jobID string) (model.IndexJob, error) {
 // 检查点错误立即停止；重启通过稳定文档 ID 核对已发布内容，避免重复导入。
 func (s *AppService) runIndexJob(state *indexJobState) {
 	if s == nil || state == nil {
+		return
+	}
+	if state.writeOp != nil {
+		s.runDocumentWriteJob(state)
 		return
 	}
 	state.mu.Lock()
@@ -291,6 +384,7 @@ type indexJobState struct {
 	uploadIDs []string
 	canceled  bool
 	documents map[string]model.Document
+	writeOp   *documentWriteJobSpec
 	running   bool
 }
 

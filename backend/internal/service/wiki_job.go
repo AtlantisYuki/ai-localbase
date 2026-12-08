@@ -435,10 +435,11 @@ func (s *AppService) CallWikiTool(action string, arguments map[string]any) (map[
 	kb := input.KnowledgeBaseID
 	var result map[string]any
 	status := 200
-	switch action {
-	case "wiki.get":
+	normalizedAction := strings.ReplaceAll(strings.TrimSpace(action), ".", "_")
+	switch normalizedAction {
+	case "wiki_get":
 		result, err = s.WikiOverview(kb)
-	case "wiki.configure":
+	case "wiki_configure":
 		if input.Enabled == nil {
 			return nil, 400, &WikiError{400, "invalid_input", "enabled is required"}
 		}
@@ -446,12 +447,12 @@ func (s *AppService) CallWikiTool(action string, arguments map[string]any) (map[
 		if err == nil {
 			result, err = s.WikiOverview(kb)
 		}
-	case "wiki.ingest", "wiki.lint", "wiki.jobs":
+	case "wiki_ingest", "wiki_lint", "wiki_jobs":
 		kind := input.Kind
-		if action == "wiki.ingest" {
+		if normalizedAction == "wiki_ingest" {
 			kind = "ingest"
 		}
-		if action == "wiki.lint" {
+		if normalizedAction == "wiki_lint" {
 			kind = "lint"
 		}
 		if kind != "ingest" && kind != "lint" {
@@ -464,9 +465,9 @@ func (s *AppService) CallWikiTool(action string, arguments map[string]any) (map[
 		if created {
 			status = 202
 		}
-	case "wiki.job.get", "wiki.job.retry":
+	case "wiki_job_get", "wiki_job_retry":
 		var job model.WikiJob
-		if action == "wiki.job.get" {
+		if normalizedAction == "wiki_job_get" {
 			job, err = s.GetWikiJob(kb, input.JobID)
 		} else {
 			job, err = s.RetryWikiJob(kb, input.JobID)
@@ -475,13 +476,13 @@ func (s *AppService) CallWikiTool(action string, arguments map[string]any) (map[
 		job.Extracts = nil
 		job.CaptureText = ""
 		result = map[string]any{"job": job}
-	case "wiki.page.list":
+	case "wiki_page_list":
 		result, err = s.WikiPages(kb, input.PageType, input.Freshness, input.Query, offset, input.Limit)
-	case "wiki.page.get":
+	case "wiki_page_get":
 		result, err = s.WikiPageContent(kb, input.PageID, input.Revision, input.Offset, input.Limit)
-	case "wiki.source.get":
+	case "wiki_source_get":
 		result, err = s.WikiSourceContent(kb, input.DocumentID, input.Checksum, input.Offset, input.Limit)
-	case "wiki.capture":
+	case "wiki_capture":
 		var job model.WikiJob
 		var created bool
 		job, created, err = s.CaptureWikiAnswer(kb, input.ConversationID, input.MessageID, input.TargetPageID, input.RequestKey)
@@ -491,9 +492,9 @@ func (s *AppService) CallWikiTool(action string, arguments map[string]any) (map[
 		if created {
 			status = 202
 		}
-	case "wiki.issue.list":
+	case "wiki_issue_list":
 		result, err = s.WikiIssues(kb, input.Status, offset, input.Limit)
-	case "wiki.issue.update":
+	case "wiki_issue_update":
 		var issue model.WikiIssue
 		issue, err = s.UpdateWikiIssue(kb, input.IssueID, input.Status, input.Reason)
 		result = map[string]any{"issue": issue}
@@ -509,18 +510,18 @@ func wikiMCPTools() []model.MCPTool {
 		name, description  string
 		required, optional []string
 	}{
-		{"wiki.get", "读取知识页开关、数量和近期整理任务", nil, nil},
-		{"wiki.configure", "启停本库自动整理，不自动回填历史资料", []string{"enabled"}, nil},
-		{"wiki.ingest", "整理指定原始资料；复用已配置聊天模型", []string{"documentIds", "requestKey"}, nil},
-		{"wiki.lint", "检查结构及可选语义疑点，返回真实覆盖范围", []string{"requestKey"}, []string{"semantic"}},
-		{"wiki.job.get", "读取持久任务阶段与失败原因", []string{"jobId"}, nil},
-		{"wiki.job.retry", "显式重试失败或暂停任务，保留累计执行记录", []string{"jobId"}, nil},
-		{"wiki.page.list", "分页浏览知识页", nil, []string{"pageType", "freshness", "query", "cursor", "limit"}},
-		{"wiki.page.get", "按修订读取完整知识页的 Unicode 分页片段", []string{"pageId"}, []string{"revision", "offset", "limit"}},
-		{"wiki.source.get", "读取仍存在的原始资料历史版本", []string{"documentId", "checksum"}, []string{"offset", "limit"}},
-		{"wiki.capture", "从服务端保存回答及证据沉淀知识页", []string{"conversationId", "messageId", "requestKey"}, []string{"targetPageId"}},
-		{"wiki.issue.list", "分页查看内容问题", nil, []string{"status", "cursor", "limit"}},
-		{"wiki.issue.update", "保存问题处理状态及理由", []string{"issueId", "status", "reason"}, nil},
+		{"wiki_get", "读取知识页开关、数量和近期整理任务", nil, nil},
+		{"wiki_configure", "启停本库自动整理，不自动回填历史资料", []string{"enabled"}, nil},
+		{"wiki_ingest", "整理指定原始资料；复用已配置聊天模型", []string{"documentIds", "requestKey"}, nil},
+		{"wiki_lint", "检查结构及可选语义疑点，返回真实覆盖范围", []string{"requestKey"}, []string{"semantic"}},
+		{"wiki_job_get", "读取持久任务阶段与失败原因", []string{"jobId"}, nil},
+		{"wiki_job_retry", "显式重试失败或暂停任务，保留累计执行记录", []string{"jobId"}, nil},
+		{"wiki_page_list", "分页浏览知识页", nil, []string{"pageType", "freshness", "query", "cursor", "limit"}},
+		{"wiki_page_get", "按修订读取完整知识页的 Unicode 分页片段", []string{"pageId"}, []string{"revision", "offset", "limit"}},
+		{"wiki_source_get", "读取仍存在的原始资料历史版本", []string{"documentId", "checksum"}, []string{"offset", "limit"}},
+		{"wiki_capture", "从服务端保存回答及证据沉淀知识页", []string{"conversationId", "messageId", "requestKey"}, []string{"targetPageId"}},
+		{"wiki_issue_list", "分页查看内容问题", nil, []string{"status", "cursor", "limit"}},
+		{"wiki_issue_update", "保存问题处理状态及理由", []string{"issueId", "status", "reason"}, nil},
 	}
 	result := []model.MCPTool{}
 	for _, definition := range definitions {

@@ -85,7 +85,7 @@ func NewRouter(appHandler *handler.AppHandler, mcpHandler *handler.MCPHandler, s
 		api.POST("/jobs/:jobId/retry", appHandler.RetryJob)
 		api.GET("/operation-logs", appHandler.ListOperationLogs)
 		api.POST("/admin/rebuild-qdrant-index", appHandler.RebuildQdrantIndex)
-		api.POST("/mcp", mcpHandler.Handle)
+		api.POST("/mcp", mcpHandler.HandleAPI)
 		api.POST("/mcp/tools/:name/call", mcpHandler.CallTool)
 	}
 

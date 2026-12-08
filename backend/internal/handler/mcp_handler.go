@@ -29,6 +29,15 @@ func NewMCPHandler(mcpService *service.MCPService) *MCPHandler {
 // @Success 200 {object} model.JSONRPCResponse
 // @Router /mcp [post]
 func (h *MCPHandler) Handle(c *gin.Context) {
+	h.handleRPC(c, false)
+}
+
+// HandleAPI 处理 /api/mcp 镜像请求，在 tools/list 中保留扩展调用元数据。
+func (h *MCPHandler) HandleAPI(c *gin.Context) {
+	h.handleRPC(c, true)
+}
+
+func (h *MCPHandler) handleRPC(c *gin.Context, extendedTools bool) {
 	var req model.JSONRPCRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusOK, model.JSONRPCResponse{
@@ -48,6 +57,10 @@ func (h *MCPHandler) Handle(c *gin.Context) {
 		return
 	}
 
+	if extendedTools {
+		c.JSON(http.StatusOK, h.mcpService.HandleAPI(req))
+		return
+	}
 	c.JSON(http.StatusOK, h.mcpService.Handle(req))
 }
 

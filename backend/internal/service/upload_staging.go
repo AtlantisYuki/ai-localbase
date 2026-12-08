@@ -43,6 +43,13 @@ func (s *AppService) StageUploadedFile(file *multipart.FileHeader) (model.Staged
 	return s.staging.Stage(file)
 }
 
+func (s *AppService) StageUploadedBytes(filename string, content []byte) (model.StagedUpload, error) {
+	if s == nil || s.staging == nil {
+		return model.StagedUpload{}, fmt.Errorf("upload staging is not configured")
+	}
+	return s.staging.StageBytes(filename, content)
+}
+
 // NewUploadStagingService 恢复暂存清单及 ID 序列；清单损坏保留错误，后续上传不能假装恢复成功。
 func NewUploadStagingService(dir string) *UploadStagingService {
 	trimmed := strings.TrimSpace(dir)
@@ -123,6 +130,57 @@ func (s *UploadStagingService) Stage(file *multipart.FileHeader) (model.StagedUp
 		FileName:  file.Filename,
 		Size:      file.Size,
 		SizeLabel: util.FormatFileSize(file.Size),
+		CreatedAt: now.Format(time.RFC3339),
+	}, nil
+}
+
+// StageBytes 将文本或字节内容同步写入暂存目录并登记清单，供异步导入任务复用。
+func (s *UploadStagingService) StageBytes(filename string, content []byte) (model.StagedUpload, error) {
+	if s == nil {
+		return model.StagedUpload{}, fmt.Errorf("upload staging is not configured")
+	}
+	if s.loadErr != nil {
+		return model.StagedUpload{}, fmt.Errorf("load staged uploads: %w", s.loadErr)
+	}
+	trimmedName := strings.TrimSpace(filename)
+	if trimmedName == "" {
+		return model.StagedUpload{}, fmt.Errorf("filename cannot be empty")
+	}
+	s.cleanupExpired()
+	if err := os.MkdirAll(s.dir, 0o755); err != nil {
+		return model.StagedUpload{}, fmt.Errorf("prepare staging directory: %w", err)
+	}
+
+	id := util.NextID("upl")
+	safeName := util.SanitizeFilename(trimmedName)
+	destination := filepath.Join(s.dir, id+"_"+safeName)
+	if err := saveStagedBytes(content, destination); err != nil {
+		return model.StagedUpload{}, err
+	}
+
+	size := int64(len(content))
+	now := time.Now().UTC()
+	record := &stagedUploadRecord{
+		ID:        id,
+		FileName:  trimmedName,
+		Path:      destination,
+		Size:      size,
+		CreatedAt: now,
+	}
+	s.mu.Lock()
+	if err := writeDurableJSON(filepath.Join(s.dir, id+".json"), record); err != nil {
+		s.mu.Unlock()
+		_ = os.Remove(destination)
+		return model.StagedUpload{}, err
+	}
+	s.items[id] = record
+	s.mu.Unlock()
+
+	return model.StagedUpload{
+		ID:        id,
+		FileName:  trimmedName,
+		Size:      size,
+		SizeLabel: util.FormatFileSize(size),
 		CreatedAt: now.Format(time.RFC3339),
 	}, nil
 }
@@ -217,6 +275,28 @@ func saveMultipartFile(file *multipart.FileHeader, destination string) error {
 		return fmt.Errorf("write staged file: %w", err)
 	}
 	return dst.Sync()
+}
+
+func saveStagedBytes(content []byte, destination string) error {
+	dst, err := os.Create(destination)
+	if err != nil {
+		return fmt.Errorf("create staged file: %w", err)
+	}
+	if _, err := dst.Write(content); err != nil {
+		_ = dst.Close()
+		_ = os.Remove(destination)
+		return fmt.Errorf("write staged file: %w", err)
+	}
+	if err := dst.Sync(); err != nil {
+		_ = dst.Close()
+		_ = os.Remove(destination)
+		return fmt.Errorf("sync staged file: %w", err)
+	}
+	if err := dst.Close(); err != nil {
+		_ = os.Remove(destination)
+		return fmt.Errorf("close staged file: %w", err)
+	}
+	return nil
 }
 
 func copyFile(source, destination string) error {

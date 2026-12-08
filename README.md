@@ -495,18 +495,20 @@ startup_timeout_sec = 120.0
 http_headers = { "Authorization" = "Bearer your-app-access-token" }
 ```
 
-当前 `/mcp` 已支持：
+当前 `/mcp` 已统一使用标准下划线工具名（兼容旧点号名调用），常用核心工具包括：
 
-- `chat.ask`
-- `knowledge_base.search`
-- `knowledge_base.create`
-- `knowledge_base.list`
-- `document.upload`
-- `document.append`
-- `document.update`
-- `document.delete`
+- `chat_ask`
+- `knowledge_base_search`
+- `knowledge_base_create`
+- `knowledge_base_list`
+- `document_upload`（支持 `async: true` 后台索引）
+- `document_append`（支持 `async: true` 后台重建）
+- `document_update`（支持 `async: true` 后台重建）
+- `document_delete`
+- `job_get`（查询异步写入/索引任务状态）
+- 以及 `document_list` / `document_detail` / `document_summarize` / `structured_data_query` / `knowledge_base_health` / `conversation_*` / `wiki_*` 共 28 个工具
 
-`/api/mcp` 是 `/mcp` 的 API 命名空间镜像，仍然使用 MCP JSON-RPC 请求体。`/api/mcp/tools/:name/call` 是普通 HTTP API 调用方式，适合不想手动拼 `tools/call` JSON-RPC 包装的客户端。
+`/mcp` 的 `tools/list` 严格输出标准 MCP 字段（`name`、`description`、`inputSchema`）；`/api/mcp` 作为 API 命名空间镜像保留扩展元数据（`invocation`、`parameters`、`response`）。`/api/mcp/tools/:name/call` 是普通 HTTP API 调用方式，适合不想手动拼 `tools/call` JSON-RPC 包装的客户端。
 
 ### MCP 使用方式
 
@@ -758,15 +760,15 @@ Content-Type: application/json
 }
 ```
 
-响应体格式：
+响应体格式（`content[0].text` 包含摘要与完整 JSON 明细，方便只展示文本内容的 MCP 客户端读取全部字段；`structuredContent` 同步返回结构化对象）：
 
 ```json
 {
-  "name": "knowledge_base.create",
+  "name": "knowledge_base_create",
   "content": [
     {
       "type": "text",
-      "text": "已创建知识库 API 示例知识库（kb_xxx）"
+      "text": "已创建知识库 API 示例知识库（kb_xxx）\n{\"created\":true,\"id\":\"kb_xxx\",\"knowledgeBaseId\":\"kb_xxx\",\"name\":\"API 示例知识库\"}"
     }
   ],
   "structuredContent": {},
@@ -834,21 +836,22 @@ curl -s "$MCP_API_BASE_URL/tools/chat.ask/call" \
 
 #### 3. 工具清单
 
-调用方式统一支持两种：
+调用方式统一支持两种（工具名统一使用标准下划线命名，`tools/call` 与 HTTP 接口同时向后兼容旧点号命名）：
 
 - JSON-RPC：`POST /mcp` 或 `POST /api/mcp`，`method=tools/call`，`params.name=<工具名>`，`params.arguments=<参数对象>`
 - 普通 HTTP：`POST /api/mcp/tools/<工具名>/call`，请求体为 `{"arguments": {...}}`
 
 | 工具名 | 说明 | 必填参数 | 可选参数 | `structuredContent` 响应数据 |
 |--------|------|----------|----------|------------------------------|
-| `chat.ask` | 基于当前知识库上下文执行一次非流式问答 | `message` | `knowledgeBaseId`、`documentId`、`conversationId` | `content`、`sources`、`knowledgeBaseId`、`documentId`、`degraded`、`model` |
-| `knowledge_base.search` | 对知识库执行检索并返回命中的片段 | `query` | `knowledgeBaseId`、`documentId`、`topK` | `items[]`，每项含 `knowledgeBaseId`、`documentId`、`documentName`、`section`（片段所属章节路径，可能为空）、`chunkId`、`text`、`score`、`index` |
-| `knowledge_base.create` | 创建一个新的知识库；同名时复用已有知识库 | `name` | `description` | `id`、`knowledgeBaseId`、`name`、`description`、`documents`、`createdAt`、`created` |
-| `knowledge_base.list` | 列出当前系统中的知识库名称和知识库 ID | 无 | 无 | `items[]`，每项含 `id`、`knowledgeBaseId`、`name`、`description`、`createdAt`、`documentCount` |
-| `document.upload` | 向指定知识库上传文本内容文档并建立索引 | `knowledgeBaseId`、`content` | `filename` | `message`、`knowledgeBaseId`、`uploaded` |
-| `document.append` | 向指定知识库中的文档追加文本内容并重建索引 | `knowledgeBaseId`、`documentId`、`content` | 无 | `message`、`knowledgeBaseId`、`updated` |
-| `document.update` | 用完整文本覆盖指定知识库中的文档内容并重建索引 | `knowledgeBaseId`、`documentId`、`content` | 无 | `message`、`knowledgeBaseId`、`updated` |
-| `document.delete` | 删除指定知识库中的文档 | `knowledgeBaseId`、`documentId` | 无 | `message`、`knowledgeBaseId`、`deleted` |
+| `chat_ask` | 基于当前知识库上下文执行一次非流式问答 | `message` | `knowledgeBaseId`、`documentId`、`conversationId` | `content`、`sources`、`knowledgeBaseId`、`documentId`、`degraded`、`model` |
+| `knowledge_base_search` | 对知识库执行检索并返回命中的片段 | `query` | `knowledgeBaseId`、`documentId`、`topK` | `items[]`，每项含 `knowledgeBaseId`、`documentId`、`documentName`、`section`（片段所属章节路径，可能为空）、`chunkId`、`text`、`score`、`index` |
+| `knowledge_base_create` | 创建一个新的知识库；同名时复用已有知识库 | `name` | `description` | `id`、`knowledgeBaseId`、`name`、`description`、`documents`、`createdAt`、`created` |
+| `knowledge_base_list` | 列出当前系统中的知识库名称和知识库 ID | 无 | 无 | `items[]`，每项含 `id`、`knowledgeBaseId`、`name`、`description`、`createdAt`、`documentCount` |
+| `document_upload` | 向指定知识库上传文本内容文档并建立索引；`async=true` 时走服务端后台任务 | `knowledgeBaseId`、`content` | `filename`、`async` | 同步：`message`、`knowledgeBaseId`、`uploaded`；异步：`message`、`knowledgeBaseId`、`async`、`jobId`、`status`、`job` |
+| `document_append` | 向指定知识库中的文档追加文本内容并重建索引；`async=true` 时走服务端后台任务 | `knowledgeBaseId`、`documentId`、`content` | `async` | 同步：`message`、`knowledgeBaseId`、`updated`；异步：`message`、`knowledgeBaseId`、`documentId`、`async`、`jobId`、`status`、`job` |
+| `document_update` | 用完整文本覆盖指定知识库中的文档内容并重建索引；`async=true` 时走服务端后台任务 | `knowledgeBaseId`、`documentId`、`content` | `async` | 同步：`message`、`knowledgeBaseId`、`updated`；异步：`message`、`knowledgeBaseId`、`documentId`、`async`、`jobId`、`status`、`job` |
+| `document_delete` | 删除指定知识库中的文档 | `knowledgeBaseId`、`documentId` | 无 | `message`、`knowledgeBaseId`、`deleted` |
+| `job_get` | 按任务 ID 查询服务端异步写入/索引任务状态与结果 | `jobId` | 无 | `jobId`、`status`、`job`（含 `items[].documentId` 及错误信息） |
 
 ## 检索流程说明
 

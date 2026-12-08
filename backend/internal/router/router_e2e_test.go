@@ -1297,6 +1297,28 @@ func TestMCPToolsListReturnsExpectedTools(t *testing.T) {
 	engine, _, cleanup := newTestRouterWithAccessToken(t, "app-access-token")
 	defer cleanup()
 
+	expectedTools := []string{
+		"chat_ask",
+		"knowledge_base_search",
+		"knowledge_base_create",
+		"document_upload",
+		"document_append",
+		"document_update",
+		"document_delete",
+		"knowledge_base_list",
+		"document_list",
+		"document_detail",
+		"document_summarize",
+		"structured_data_query",
+		"knowledge_base_health",
+		"conversation_list",
+		"conversation_get",
+		"job_get",
+		"wiki_get", "wiki_configure", "wiki_ingest", "wiki_lint", "wiki_job_get", "wiki_job_retry",
+		"wiki_page_list", "wiki_page_get", "wiki_source_get", "wiki_capture", "wiki_issue_list", "wiki_issue_update",
+	}
+
+	// /mcp 严格返回标准 MCP 字段（name / description / inputSchema）且工具名不含点号。
 	resp := performAuthorizedJSONRequest(t, engine, http.MethodPost, "/mcp", map[string]any{
 		"jsonrpc": "2.0",
 		"id":      2,
@@ -1304,7 +1326,58 @@ func TestMCPToolsListReturnsExpectedTools(t *testing.T) {
 		"params":  map[string]any{},
 	}, "app-access-token")
 	if resp.Code != http.StatusOK {
-		t.Fatalf("expected tools/list to return 200, got %d, body=%s", resp.Code, resp.Body.String())
+		t.Fatalf("expected /mcp tools/list to return 200, got %d, body=%s", resp.Code, resp.Body.String())
+	}
+
+	var standardResp struct {
+		JSONRPC string `json:"jsonrpc"`
+		Result  struct {
+			Tools []map[string]any `json:"tools"`
+		} `json:"result"`
+		Error *model.JSONRPCError `json:"error"`
+	}
+	decodeJSONResponse(t, resp.Body.Bytes(), &standardResp)
+	if standardResp.Error != nil {
+		t.Fatalf("expected /mcp tools/list to return result, got error=%+v", *standardResp.Error)
+	}
+	if standardResp.JSONRPC != "2.0" {
+		t.Fatalf("expected jsonrpc version 2.0, got %q", standardResp.JSONRPC)
+	}
+	if len(standardResp.Result.Tools) != len(expectedTools) {
+		t.Fatalf("expected %d standard tools, got %d", len(expectedTools), len(standardResp.Result.Tools))
+	}
+	for index, expectedName := range expectedTools {
+		tool := standardResp.Result.Tools[index]
+		name, _ := tool["name"].(string)
+		if name != expectedName {
+			t.Fatalf("expected /mcp tool %d to be %s, got %q", index+1, expectedName, name)
+		}
+		if strings.Contains(name, ".") {
+			t.Fatalf("expected /mcp tool name %q not to contain '.'", name)
+		}
+		for _, forbidden := range []string{"parameters", "invocation", "response"} {
+			if _, exists := tool[forbidden]; exists {
+				t.Fatalf("expected /mcp tool %s not to expose non-standard field %q", name, forbidden)
+			}
+		}
+		schema, ok := tool["inputSchema"].(map[string]any)
+		if !ok || schema["type"] != "object" {
+			t.Fatalf("expected /mcp tool %s to expose valid object inputSchema, got %#v", name, tool["inputSchema"])
+		}
+		if _, ok := schema["properties"].(map[string]any); !ok {
+			t.Fatalf("expected /mcp tool %s inputSchema.properties to be object, got %#v", name, schema["properties"])
+		}
+	}
+
+	// /api/mcp 保留扩展调用元数据，便于普通 HTTP 客户端和脚本自省。
+	apiResp := performAuthorizedJSONRequest(t, engine, http.MethodPost, "/api/mcp", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "tools/list",
+		"params":  map[string]any{},
+	}, "app-access-token")
+	if apiResp.Code != http.StatusOK {
+		t.Fatalf("expected /api/mcp tools/list to return 200, got %d, body=%s", apiResp.Code, apiResp.Body.String())
 	}
 
 	var rpcResp struct {
@@ -1314,57 +1387,18 @@ func TestMCPToolsListReturnsExpectedTools(t *testing.T) {
 		} `json:"result"`
 		Error *model.JSONRPCError `json:"error"`
 	}
-	decodeJSONResponse(t, resp.Body.Bytes(), &rpcResp)
+	decodeJSONResponse(t, apiResp.Body.Bytes(), &rpcResp)
 	if rpcResp.Error != nil {
-		t.Fatalf("expected tools/list to return result, got error=%+v", *rpcResp.Error)
+		t.Fatalf("expected /api/mcp tools/list to return result, got error=%+v", *rpcResp.Error)
 	}
-	if rpcResp.JSONRPC != "2.0" {
-		t.Fatalf("expected jsonrpc version 2.0, got %q", rpcResp.JSONRPC)
+	if len(rpcResp.Result.Tools) != len(expectedTools) {
+		t.Fatalf("expected %d extended tools, got %d", len(expectedTools), len(rpcResp.Result.Tools))
 	}
-	if len(rpcResp.Result.Tools) != 27 {
-		t.Fatalf("expected 27 tools, got %d", len(rpcResp.Result.Tools))
-	}
-	if rpcResp.Result.Tools[0].Name != "chat.ask" {
-		t.Fatalf("expected first tool chat.ask, got %q", rpcResp.Result.Tools[0].Name)
-	}
-	if rpcResp.Result.Tools[1].Name != "knowledge_base.search" {
-		t.Fatalf("expected second tool knowledge_base.search, got %q", rpcResp.Result.Tools[1].Name)
-	}
-	if rpcResp.Result.Tools[2].Name != "knowledge_base.create" {
-		t.Fatalf("expected third tool knowledge_base.create, got %q", rpcResp.Result.Tools[2].Name)
-	}
-	if rpcResp.Result.Tools[3].Name != "document.upload" {
-		t.Fatalf("expected fourth tool document.upload, got %q", rpcResp.Result.Tools[3].Name)
-	}
-	if rpcResp.Result.Tools[4].Name != "document.append" {
-		t.Fatalf("expected fifth tool document.append, got %q", rpcResp.Result.Tools[4].Name)
-	}
-	if rpcResp.Result.Tools[5].Name != "document.update" {
-		t.Fatalf("expected sixth tool document.update, got %q", rpcResp.Result.Tools[5].Name)
-	}
-	if rpcResp.Result.Tools[6].Name != "document.delete" {
-		t.Fatalf("expected seventh tool document.delete, got %q", rpcResp.Result.Tools[6].Name)
-	}
-	if rpcResp.Result.Tools[7].Name != "knowledge_base.list" {
-		t.Fatalf("expected eighth tool knowledge_base.list, got %q", rpcResp.Result.Tools[7].Name)
-	}
-	additionalTools := []string{
-		"document.list",
-		"document.detail",
-		"document.summarize",
-		"structured_data.query",
-		"knowledge_base.health",
-		"conversation.list",
-		"conversation.get",
-		"wiki.get", "wiki.configure", "wiki.ingest", "wiki.lint", "wiki.job.get", "wiki.job.retry",
-		"wiki.page.list", "wiki.page.get", "wiki.source.get", "wiki.capture", "wiki.issue.list", "wiki.issue.update",
-	}
-	for index, name := range additionalTools {
-		if rpcResp.Result.Tools[index+8].Name != name {
-			t.Fatalf("expected tool %d to be %s, got %q", index+9, name, rpcResp.Result.Tools[index+8].Name)
+	for index, expectedName := range expectedTools {
+		tool := rpcResp.Result.Tools[index]
+		if tool.Name != expectedName {
+			t.Fatalf("expected /api/mcp tool %d to be %s, got %q", index+1, expectedName, tool.Name)
 		}
-	}
-	for _, tool := range rpcResp.Result.Tools {
 		if tool.Invocation.JSONRPC.Method != "tools/call" {
 			t.Fatalf("expected tool %s to include jsonrpc tools/call invocation, got %#v", tool.Name, tool.Invocation.JSONRPC)
 		}
@@ -1383,16 +1417,208 @@ func TestMCPToolsListReturnsExpectedTools(t *testing.T) {
 	}
 	chatTool := rpcResp.Result.Tools[0]
 	if len(chatTool.Parameters) != 4 {
-		t.Fatalf("expected chat.ask to include 4 parameters, got %#v", chatTool.Parameters)
+		t.Fatalf("expected chat_ask to include 4 parameters, got %#v", chatTool.Parameters)
 	}
 	if chatTool.Parameters[0].Name != "message" || !chatTool.Parameters[0].Required {
-		t.Fatalf("expected chat.ask message to be required, got %#v", chatTool.Parameters[0])
+		t.Fatalf("expected chat_ask message to be required, got %#v", chatTool.Parameters[0])
 	}
 	if chatTool.Parameters[1].Name != "knowledgeBaseId" || chatTool.Parameters[1].Required {
-		t.Fatalf("expected chat.ask knowledgeBaseId to be optional, got %#v", chatTool.Parameters[1])
+		t.Fatalf("expected chat_ask knowledgeBaseId to be optional, got %#v", chatTool.Parameters[1])
 	}
 	if len(chatTool.Response) == 0 || chatTool.Response[0].Name != "content" {
-		t.Fatalf("expected chat.ask response to describe content field, got %#v", chatTool.Response)
+		t.Fatalf("expected chat_ask response to describe content field, got %#v", chatTool.Response)
+	}
+}
+
+func TestMCPAsyncDocumentWritesAndJobGet(t *testing.T) {
+	engine, _, cleanup := newTestRouterWithAccessToken(t, "app-access-token")
+	defer cleanup()
+
+	callMCPWithText := func(id int, toolName string, arguments map[string]any) (string, map[string]any, *model.JSONRPCError) {
+		t.Helper()
+		resp := performAuthorizedJSONRequest(t, engine, http.MethodPost, "/mcp", map[string]any{
+			"jsonrpc": "2.0",
+			"id":      id,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      toolName,
+				"arguments": arguments,
+			},
+		}, "app-access-token")
+		if resp.Code != http.StatusOK {
+			t.Fatalf("expected %s to return 200, got %d, body=%s", toolName, resp.Code, resp.Body.String())
+		}
+		var rpcResp struct {
+			Result struct {
+				Content []struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				} `json:"content"`
+				StructuredContent map[string]any `json:"structuredContent"`
+				IsError           bool           `json:"isError"`
+			} `json:"result"`
+			Error *model.JSONRPCError `json:"error"`
+		}
+		decodeJSONResponse(t, resp.Body.Bytes(), &rpcResp)
+		if rpcResp.Result.IsError {
+			t.Fatalf("unexpected tool isError for %s", toolName)
+		}
+		text := ""
+		if len(rpcResp.Result.Content) > 0 {
+			text = rpcResp.Result.Content[0].Text
+		}
+		return text, rpcResp.Result.StructuredContent, rpcResp.Error
+	}
+	callMCP := func(id int, toolName string, arguments map[string]any) (map[string]any, *model.JSONRPCError) {
+		t.Helper()
+		_, structured, rpcErr := callMCPWithText(id, toolName, arguments)
+		return structured, rpcErr
+	}
+
+	waitJob := func(jobID string) map[string]any {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			res, rpcErr := callMCP(99, "job_get", map[string]any{"jobId": jobID})
+			if rpcErr != nil {
+				t.Fatalf("job_get failed: %+v", *rpcErr)
+			}
+			status, _ := res["status"].(string)
+			if status == "succeeded" || status == "failed" || status == "canceled" || status == "partial-failed" {
+				return res
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for job %s", jobID)
+		return nil
+	}
+
+	// 1. 下划线名创建知识库
+	created, rpcErr := callMCP(1, "knowledge_base_create", map[string]any{
+		"name":        "异步测试库",
+		"description": "验证异步上传与下划线工具名",
+	})
+	if rpcErr != nil {
+		t.Fatalf("knowledge_base_create failed: %+v", *rpcErr)
+	}
+	kbID, _ := created["knowledgeBaseId"].(string)
+	if kbID == "" {
+		t.Fatalf("expected knowledgeBaseId, got %#v", created)
+	}
+
+	// 2. document_upload async=true -> job_get -> document_detail 验证落盘
+	uploadRes, rpcErr := callMCP(2, "document_upload", map[string]any{
+		"knowledgeBaseId": kbID,
+		"filename":        "async-note.md",
+		"content":         "# 第一版\n\n异步上传正文。",
+		"async":           true,
+	})
+	if rpcErr != nil {
+		t.Fatalf("document_upload async failed: %+v", *rpcErr)
+	}
+	if isAsync, _ := uploadRes["async"].(bool); !isAsync {
+		t.Fatalf("expected async=true in upload response, got %#v", uploadRes)
+	}
+	uploadJobID, _ := uploadRes["jobId"].(string)
+	if uploadJobID == "" {
+		t.Fatalf("expected jobId in async upload response, got %#v", uploadRes)
+	}
+	uploadJobDone := waitJob(uploadJobID)
+	if uploadJobDone["status"] != "succeeded" {
+		t.Fatalf("expected upload job succeeded, got %#v", uploadJobDone)
+	}
+	jobObj := uploadJobDone["job"].(map[string]any)
+	items := jobObj["items"].([]any)
+	docID := items[0].(map[string]any)["documentId"].(string)
+	if docID == "" {
+		t.Fatalf("expected documentId in completed upload job item, got %#v", items[0])
+	}
+
+	// 3. document_append async=true -> job_get -> 校验正文已追加
+	appendRes, rpcErr := callMCP(3, "document_append", map[string]any{
+		"knowledgeBaseId": kbID,
+		"documentId":      docID,
+		"content":         "\n\n追加段：异步追加验证通过。",
+		"async":           true,
+	})
+	if rpcErr != nil {
+		t.Fatalf("document_append async failed: %+v", *rpcErr)
+	}
+	appendJobDone := waitJob(appendRes["jobId"].(string))
+	if appendJobDone["status"] != "succeeded" {
+		t.Fatalf("expected append job succeeded, got %#v", appendJobDone)
+	}
+	detailAfterAppend, rpcErr := callMCP(4, "document_detail", map[string]any{
+		"knowledgeBaseId": kbID,
+		"documentId":      docID,
+	})
+	if rpcErr != nil {
+		t.Fatalf("document_detail after append failed: %+v", *rpcErr)
+	}
+	detailObj := detailAfterAppend["detail"].(map[string]any)
+	if content, _ := detailObj["rawContent"].(string); !strings.Contains(content, "异步上传正文") || !strings.Contains(content, "异步追加验证通过") {
+		t.Fatalf("unexpected appended content: %q", content)
+	}
+
+	// 4. document_update async=true -> job_get -> 校验正文已覆盖
+	updateRes, rpcErr := callMCP(5, "document_update", map[string]any{
+		"knowledgeBaseId": kbID,
+		"documentId":      docID,
+		"content":         "# 最终版\n\n异步覆盖后的完整内容。",
+		"async":           true,
+	})
+	if rpcErr != nil {
+		t.Fatalf("document_update async failed: %+v", *rpcErr)
+	}
+	updateJobDone := waitJob(updateRes["jobId"].(string))
+	if updateJobDone["status"] != "succeeded" {
+		t.Fatalf("expected update job succeeded, got %#v", updateJobDone)
+	}
+	detailTextAfterUpdate, detailAfterUpdate, rpcErr := callMCPWithText(6, "document_detail", map[string]any{
+		"knowledgeBaseId": kbID,
+		"documentId":      docID,
+	})
+	if rpcErr != nil {
+		t.Fatalf("document_detail after update failed: %+v", *rpcErr)
+	}
+	updatedContent, _ := detailAfterUpdate["detail"].(map[string]any)["rawContent"].(string)
+	if !strings.Contains(updatedContent, "异步覆盖后的完整内容") || strings.Contains(updatedContent, "异步追加验证通过") {
+		t.Fatalf("unexpected updated content: %q", updatedContent)
+	}
+	if !strings.Contains(detailTextAfterUpdate, docID) || !strings.Contains(detailTextAfterUpdate, "异步覆盖后的完整内容") {
+		t.Fatalf("expected document_detail content[0].text to include structured payload, got %q", detailTextAfterUpdate)
+	}
+
+	listText, _, rpcErr := callMCPWithText(11, "document_list", map[string]any{"knowledgeBaseId": kbID})
+	if rpcErr != nil {
+		t.Fatalf("document_list failed: %+v", *rpcErr)
+	}
+	if !strings.Contains(listText, docID) || !strings.Contains(listText, "async-note.md") {
+		t.Fatalf("expected document_list content[0].text to include document id and name, got %q", listText)
+	}
+
+	jobText, _, rpcErr := callMCPWithText(12, "job_get", map[string]any{"jobId": updateRes["jobId"]})
+	if rpcErr != nil {
+		t.Fatalf("job_get failed: %+v", *rpcErr)
+	}
+	if !strings.Contains(jobText, docID) || !strings.Contains(jobText, `"status":"succeeded"`) {
+		t.Fatalf("expected job_get content[0].text to include structured job payload, got %q", jobText)
+	}
+
+	// 5. 兼容旧点号名调用（knowledge_base.list / wiki.get / job.get）
+	if _, rpcErr := callMCP(7, "knowledge_base.list", map[string]any{}); rpcErr != nil {
+		t.Fatalf("legacy dot call knowledge_base.list failed: %+v", *rpcErr)
+	}
+	if _, rpcErr := callMCP(8, "wiki.get", map[string]any{"knowledgeBaseId": kbID}); rpcErr != nil {
+		t.Fatalf("legacy dot call wiki.get failed: %+v", *rpcErr)
+	}
+	if _, rpcErr := callMCP(9, "job.get", map[string]any{"jobId": updateRes["jobId"]}); rpcErr != nil {
+		t.Fatalf("legacy dot call job.get failed: %+v", *rpcErr)
+	}
+
+	// 6. 不存在的 jobId 返回错误
+	if _, rpcErr := callMCP(10, "job_get", map[string]any{"jobId": "job-not-exist"}); rpcErr == nil {
+		t.Fatal("expected error for unknown jobId")
 	}
 }
 

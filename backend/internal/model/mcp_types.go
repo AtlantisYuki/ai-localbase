@@ -33,7 +33,14 @@ type JSONRPCError struct {
 	Message string `json:"message"`
 }
 
-// MCPTool 描述 MCP tools/list 返回的单个工具元信息。
+// MCPStandardTool 遵循 MCP 协议 tools/list 标准结构，供 /mcp 端点输出。
+type MCPStandardTool struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	InputSchema map[string]any `json:"inputSchema"`
+}
+
+// MCPTool 描述 /api/mcp tools/list 返回的扩展工具元信息。
 type MCPTool struct {
 	Name        string             `json:"name"`
 	Description string             `json:"description"`
@@ -99,25 +106,28 @@ type MCPKnowledgeBaseCreateArguments struct {
 	Description string `json:"description,omitempty"`
 }
 
-// MCPDocumentUploadArguments 描述 document.upload 工具的输入参数。
+// MCPDocumentUploadArguments 描述 document_upload 工具的输入参数。
 type MCPDocumentUploadArguments struct {
 	KnowledgeBaseID string `json:"knowledgeBaseId"`
 	Filename        string `json:"filename,omitempty"`
 	Content         string `json:"content"`
+	Async           bool   `json:"async,omitempty"`
 }
 
-// MCPDocumentAppendArguments 描述 document.append 工具的输入参数。
+// MCPDocumentAppendArguments 描述 document_append 工具的输入参数。
 type MCPDocumentAppendArguments struct {
 	KnowledgeBaseID string `json:"knowledgeBaseId"`
 	DocumentID      string `json:"documentId"`
 	Content         string `json:"content"`
+	Async           bool   `json:"async,omitempty"`
 }
 
-// MCPDocumentUpdateArguments 描述 document.update 工具的输入参数。
+// MCPDocumentUpdateArguments 描述 document_update 工具的输入参数。
 type MCPDocumentUpdateArguments struct {
 	KnowledgeBaseID string `json:"knowledgeBaseId"`
 	DocumentID      string `json:"documentId"`
 	Content         string `json:"content"`
+	Async           bool   `json:"async,omitempty"`
 }
 
 // MCPDocumentDeleteArguments 描述 document.delete 工具的输入参数。
@@ -148,6 +158,11 @@ type MCPStructuredDataQueryArguments struct {
 // MCPConversationGetArguments 描述按会话 ID 读取完整会话的输入参数。
 type MCPConversationGetArguments struct {
 	ConversationID string `json:"conversationId"`
+}
+
+// MCPJobGetArguments 描述 job_get 工具的输入参数。
+type MCPJobGetArguments struct {
+	JobID string `json:"jobId"`
 }
 
 // MCPResourceReadParams 描述 resources/read 的输入参数。

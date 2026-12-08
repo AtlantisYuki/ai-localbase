@@ -186,7 +186,7 @@ func TestWikiLintPartialAndIssueLifecycle(t *testing.T) {
 func TestWikiToolContract(t *testing.T) {
 	s, id, _ := wikiFixture(t, func(model.ChatCompletionRequest) (string, int) { return `{"pages":[]}`, 200 })
 	for _, tool := range wikiMCPTools() {
-		if !strings.HasPrefix(tool.Name, "wiki.") || len(tool.Parameters) == 0 || tool.Parameters[0].Name != "knowledgeBaseId" || !tool.Parameters[0].Required {
+		if !strings.HasPrefix(tool.Name, "wiki_") || strings.Contains(tool.Name, ".") || len(tool.Parameters) == 0 || tool.Parameters[0].Name != "knowledgeBaseId" || !tool.Parameters[0].Required {
 			t.Fatalf("invalid discovery: %+v", tool)
 		}
 	}
@@ -201,6 +201,10 @@ func TestWikiToolContract(t *testing.T) {
 	}
 	result, status, err := s.CallWikiTool("wiki.get", map[string]any{"knowledgeBaseId": id})
 	if err != nil || status != 200 || result["enabled"] != true {
-		t.Fatalf("get: %v %d %v", result, status, err)
+		t.Fatalf("get (legacy dot): %v %d %v", result, status, err)
+	}
+	result2, status2, err2 := s.CallWikiTool("wiki_get", map[string]any{"knowledgeBaseId": id})
+	if err2 != nil || status2 != 200 || result2["enabled"] != true {
+		t.Fatalf("get (underscore): %v %d %v", result2, status2, err2)
 	}
 }
