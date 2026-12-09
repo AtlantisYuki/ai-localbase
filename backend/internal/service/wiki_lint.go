@@ -25,7 +25,7 @@ func (s *AppService) WikiOverview(kbID string) (map[string]any, error) {
 	}
 	state := kb.Wiki
 	if state == nil {
-		state = &model.WikiState{Enabled: true, RulesVersion: "1", PendingSources: map[string]string{}}
+		state = &model.WikiState{Enabled: true, RulesVersion: defaultWikiRulesVersion, PendingSources: map[string]string{}}
 	}
 	counts := map[string]int{"pages": 0, "stale": 0, "issues": 0}
 	for _, doc := range kb.Documents {

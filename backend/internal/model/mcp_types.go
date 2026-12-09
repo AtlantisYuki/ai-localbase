@@ -84,20 +84,22 @@ type MCPToolResponse struct {
 	Description string `json:"description"`
 }
 
-// MCPChatAskArguments 描述 chat.ask 工具的输入参数。
+// MCPChatAskArguments 描述 chat_ask 工具的输入参数。
 type MCPChatAskArguments struct {
 	Message         string `json:"message"`
 	KnowledgeBaseID string `json:"knowledgeBaseId,omitempty"`
 	DocumentID      string `json:"documentId,omitempty"`
 	ConversationID  string `json:"conversationId,omitempty"`
+	Scope           string `json:"scope,omitempty"`
 }
 
-// MCPKnowledgeBaseSearchArguments 描述 knowledge_base.search 工具的输入参数。
+// MCPKnowledgeBaseSearchArguments 描述 knowledge_base_search 工具的输入参数。
 type MCPKnowledgeBaseSearchArguments struct {
 	Query           string `json:"query"`
 	KnowledgeBaseID string `json:"knowledgeBaseId,omitempty"`
 	DocumentID      string `json:"documentId,omitempty"`
 	TopK            int    `json:"topK,omitempty"`
+	Scope           string `json:"scope,omitempty"`
 }
 
 // MCPKnowledgeBaseCreateArguments 描述 knowledge_base.create 工具的输入参数。

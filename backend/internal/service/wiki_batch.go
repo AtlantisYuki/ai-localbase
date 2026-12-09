@@ -32,6 +32,9 @@ func wikiSourceStates(kb model.KnowledgeBase) map[string]string {
 				}
 			}
 		}
+		if status == "pending" && shouldSkipAutoWikiSource(doc) {
+			status = "skipped"
+		}
 		states[doc.ID] = status
 	}
 	return states

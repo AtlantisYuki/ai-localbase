@@ -1416,14 +1416,17 @@ func TestMCPToolsListReturnsExpectedTools(t *testing.T) {
 		}
 	}
 	chatTool := rpcResp.Result.Tools[0]
-	if len(chatTool.Parameters) != 4 {
-		t.Fatalf("expected chat_ask to include 4 parameters, got %#v", chatTool.Parameters)
+	if len(chatTool.Parameters) != 5 {
+		t.Fatalf("expected chat_ask to include 5 parameters, got %#v", chatTool.Parameters)
 	}
 	if chatTool.Parameters[0].Name != "message" || !chatTool.Parameters[0].Required {
 		t.Fatalf("expected chat_ask message to be required, got %#v", chatTool.Parameters[0])
 	}
 	if chatTool.Parameters[1].Name != "knowledgeBaseId" || chatTool.Parameters[1].Required {
 		t.Fatalf("expected chat_ask knowledgeBaseId to be optional, got %#v", chatTool.Parameters[1])
+	}
+	if chatTool.Parameters[4].Name != "scope" || chatTool.Parameters[4].Required {
+		t.Fatalf("expected chat_ask scope to be optional, got %#v", chatTool.Parameters[4])
 	}
 	if len(chatTool.Response) == 0 || chatTool.Response[0].Name != "content" {
 		t.Fatalf("expected chat_ask response to describe content field, got %#v", chatTool.Response)
@@ -1619,6 +1622,43 @@ func TestMCPAsyncDocumentWritesAndJobGet(t *testing.T) {
 	// 6. 不存在的 jobId 返回错误
 	if _, rpcErr := callMCP(10, "job_get", map[string]any{"jobId": "job-not-exist"}); rpcErr == nil {
 		t.Fatal("expected error for unknown jobId")
+	}
+
+	// 7. knowledge_base_search 支持 scope=auto/source/wiki 与日期元数据，非法 scope 报错
+	if _, rpcErr := callMCP(13, "knowledge_base_search", map[string]any{
+		"knowledgeBaseId": kbID,
+		"query":           "异步覆盖",
+		"scope":           "bad-scope",
+	}); rpcErr == nil {
+		t.Fatal("expected error for invalid retrieval scope")
+	}
+	srcSearch, rpcErr := callMCP(14, "knowledge_base_search", map[string]any{
+		"knowledgeBaseId": kbID,
+		"query":           "异步覆盖",
+		"scope":           "source",
+	})
+	if rpcErr != nil {
+		t.Fatalf("source scope search failed: %+v", *rpcErr)
+	}
+	srcItems, _ := srcSearch["items"].([]any)
+	if len(srcItems) == 0 {
+		t.Fatalf("expected source scope search hits, got %#v", srcSearch)
+	}
+	firstHit := srcItems[0].(map[string]any)
+	if firstHit["kind"] != "source" || firstHit["documentDate"] == "" || firstHit["uploadedAt"] == "" {
+		t.Fatalf("expected kind/documentDate/uploadedAt metadata on search item, got %#v", firstHit)
+	}
+	wikiSearch, rpcErr := callMCP(15, "knowledge_base_search", map[string]any{
+		"knowledgeBaseId": kbID,
+		"query":           "异步覆盖",
+		"scope":           "wiki",
+	})
+	if rpcErr != nil {
+		t.Fatalf("wiki scope search failed: %+v", *rpcErr)
+	}
+	wikiItems, _ := wikiSearch["items"].([]any)
+	if len(wikiItems) != 0 {
+		t.Fatalf("expected 0 wiki hits in kb without wiki pages, got %#v", wikiItems)
 	}
 }
 
@@ -2915,29 +2955,37 @@ func (s *qdrantTestServer) handle(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func extractFilterConditions(raw any) []map[string]any {
+	if raw == nil {
+		return nil
+	}
+	if typed, ok := raw.([]map[string]any); ok {
+		return typed
+	}
+	items, ok := raw.([]any)
+	if !ok {
+		return nil
+	}
+	result := make([]map[string]any, 0, len(items))
+	for _, item := range items {
+		if condition, ok := item.(map[string]any); ok {
+			result = append(result, condition)
+		}
+	}
+	return result
+}
+
 func matchesFilter(payload map[string]any, filter map[string]any) bool {
 	if len(filter) == 0 {
 		return true
 	}
-	must, ok := filter["must"].([]any)
-	if !ok {
-		if typed, ok := filter["must"].([]map[string]any); ok {
-			for _, condition := range typed {
-				if !matchCondition(payload, condition) {
-					return false
-				}
-			}
-			return true
-		}
-		return true
-	}
-
-	for _, item := range must {
-		condition, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
+	for _, condition := range extractFilterConditions(filter["must"]) {
 		if !matchCondition(payload, condition) {
+			return false
+		}
+	}
+	for _, condition := range extractFilterConditions(filter["must_not"]) {
+		if matchCondition(payload, condition) {
 			return false
 		}
 	}

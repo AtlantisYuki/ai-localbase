@@ -253,6 +253,7 @@ func (s *MCPService) ToolsList() []model.MCPTool {
 				{Name: "knowledgeBaseId", Type: "string", Required: false, Description: "限定检索的知识库 ID；为空时跨全部知识库"},
 				{Name: "documentId", Type: "string", Required: false, Description: "限定检索的文档 ID"},
 				{Name: "conversationId", Type: "string", Required: false, Description: "用于复用或记录上下文的会话 ID"},
+				{Name: "scope", Type: "string", Required: false, Description: "检索范围：auto（默认双路配额与血缘去重）、source（仅一手原文）、wiki（仅知识页）"},
 			},
 			[]model.MCPToolResponse{
 				{Name: "content", Type: "string", Description: "模型回答正文"},
@@ -265,15 +266,16 @@ func (s *MCPService) ToolsList() []model.MCPTool {
 		),
 		newMCPTool(
 			"knowledge_base_search",
-			"对知识库执行检索并返回命中的片段",
+			"对知识库执行检索并返回命中的片段（默认 auto 双路配额与血缘去重，可指定 source 或 wiki）",
 			[]model.MCPToolParameter{
 				{Name: "query", Type: "string", Required: true, Description: "检索关键词或自然语言问题"},
 				{Name: "knowledgeBaseId", Type: "string", Required: false, Description: "限定检索的知识库 ID；为空时跨全部知识库"},
 				{Name: "documentId", Type: "string", Required: false, Description: "限定检索的文档 ID"},
 				{Name: "topK", Type: "integer", Required: false, Description: "返回条数上限；为空时使用服务默认值"},
+				{Name: "scope", Type: "string", Required: false, Description: "检索范围：auto（默认，Wiki 最多占 2 槽且按来源血缘去重）、source（仅一手原文）、wiki（仅知识页）"},
 			},
 			[]model.MCPToolResponse{
-				{Name: "items", Type: "array<object>", Description: "命中的片段列表，包含 knowledgeBaseId、documentId、documentName、section（片段所属章节路径，可能为空）、chunkId、text、score、index"},
+				{Name: "items", Type: "array<object>", Description: "命中的片段列表，包含 knowledgeBaseId、documentId、documentName、kind、documentDate、uploadedAt、section、chunkId、text、score、index"},
 			},
 		),
 		newMCPTool(
@@ -520,10 +522,16 @@ func (s *MCPService) CallChatAsk(arguments map[string]any) (map[string]any, erro
 		return nil, fmt.Errorf("invalid params")
 	}
 
+	retrievalScope, err := NormalizeRetrievalScope(args.Scope)
+	if err != nil {
+		return nil, err
+	}
+
 	req := model.ChatCompletionRequest{
 		ConversationID:  strings.TrimSpace(args.ConversationID),
 		KnowledgeBaseID: strings.TrimSpace(args.KnowledgeBaseID),
 		DocumentID:      strings.TrimSpace(args.DocumentID),
+		RetrievalScope:  retrievalScope,
 		Messages: []model.ChatMessage{{
 			Role:    "user",
 			Content: strings.TrimSpace(args.Message),
@@ -714,9 +722,16 @@ func (s *MCPService) CallKnowledgeBaseSearch(arguments map[string]any) (map[stri
 		return nil, fmt.Errorf("invalid params")
 	}
 
+	retrievalScope, err := NormalizeRetrievalScope(args.Scope)
+	if err != nil {
+		return nil, err
+	}
+
 	req := model.ChatCompletionRequest{
 		KnowledgeBaseID: strings.TrimSpace(args.KnowledgeBaseID),
 		DocumentID:      strings.TrimSpace(args.DocumentID),
+		RetrievalScope:  retrievalScope,
+		TopK:            args.TopK,
 		Messages: []model.ChatMessage{{
 			Role:    "user",
 			Content: strings.TrimSpace(args.Query),
@@ -739,16 +754,31 @@ func (s *MCPService) CallKnowledgeBaseSearch(arguments map[string]any) (map[stri
 
 	items := make([]map[string]any, 0, len(chunks))
 	for _, chunk := range chunks {
-		items = append(items, map[string]any{
+		kind := strings.TrimSpace(chunk.Kind)
+		if kind == "" {
+			kind = "source"
+		}
+		item := map[string]any{
 			"knowledgeBaseId": chunk.KnowledgeBaseID,
 			"documentId":      chunk.DocumentID,
 			"documentName":    chunk.DocumentName,
+			"kind":            kind,
 			"section":         chunk.Section,
 			"chunkId":         chunk.ID,
 			"text":            chunk.Text,
 			"score":           chunk.Score,
 			"index":           chunk.Index,
-		})
+		}
+		if chunk.DocumentDate != "" {
+			item["documentDate"] = chunk.DocumentDate
+		}
+		if chunk.UploadedAt != "" {
+			item["uploadedAt"] = chunk.UploadedAt
+		}
+		if kind == "wiki" && len(chunk.SourceRefs) > 0 {
+			item["sourceDocumentIds"] = chunkLineageKeys(chunk)
+		}
+		items = append(items, item)
 	}
 
 	return map[string]any{"items": items}, nil

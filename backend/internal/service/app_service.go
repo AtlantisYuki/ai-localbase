@@ -27,6 +27,12 @@ const (
 	ragSearchTopKKnowledgeBase     = 10
 	ragSearchCandidateTopKAllDocs  = 32
 	ragMaxChunksPerDocument        = 2
+	ragMaxWikiChunksInAuto         = 2
+	ragWikiCandidateCapInAuto      = 12
+
+	RetrievalScopeAuto   = "auto"
+	RetrievalScopeSource = "source"
+	RetrievalScopeWiki   = "wiki"
 
 	rerankVectorWeight  = 0.72
 	rerankKeywordWeight = 0.28
@@ -445,7 +451,7 @@ func NewAppService(qdrant *QdrantService, store *AppStateStore, chatHistory Chat
 		// 仅为未设置的旧库补默认值，保留用户显式关闭的状态。
 		kb := service.state.KnowledgeBases[kbID]
 		if kb.Wiki == nil {
-			kb.Wiki = &model.WikiState{Enabled: true, RulesVersion: "1", PendingSources: map[string]string{}}
+			kb.Wiki = &model.WikiState{Enabled: true, RulesVersion: defaultWikiRulesVersion, PendingSources: map[string]string{}}
 			service.state.KnowledgeBases[kbID] = kb
 		}
 		if err := service.ensureKnowledgeBaseCollection(kbID); err != nil {
@@ -800,7 +806,7 @@ func (s *AppService) CreateKnowledgeBase(req model.KnowledgeBaseInput) (model.Kn
 		Description: strings.TrimSpace(req.Description),
 		Documents:   []model.Document{},
 		CreatedAt:   time.Now().UTC().Format(time.RFC3339),
-		Wiki:        &model.WikiState{Enabled: true, RulesVersion: "1", PendingSources: map[string]string{}},
+		Wiki:        &model.WikiState{Enabled: true, RulesVersion: defaultWikiRulesVersion, PendingSources: map[string]string{}},
 	}
 
 	s.state.Mu.Lock()
@@ -1407,6 +1413,11 @@ func (s *AppService) EvaluateRetrieve(req model.ChatCompletionRequest) ([]Retrie
 	if req.KnowledgeScope == KnowledgeScopeNone {
 		return nil, nil
 	}
+	retrievalScope, err := NormalizeRetrievalScope(req.RetrievalScope)
+	if err != nil {
+		return nil, err
+	}
+	req.RetrievalScope = retrievalScope
 
 	query := latestUserMessage(req.Messages)
 	if strings.TrimSpace(query) == "" {
@@ -2033,6 +2044,12 @@ func (s *AppService) retrieveRelevantChunks(req model.ChatCompletionRequest, que
 	}
 
 	query := latestUserMessage(req.Messages)
+	retrievalScope, err := NormalizeRetrievalScope(req.RetrievalScope)
+	if err != nil {
+		return nil, err
+	}
+	req.RetrievalScope = retrievalScope
+	singleDocument := strings.TrimSpace(req.DocumentID) != ""
 	params := resolveRetrievalParams(req)
 	ctx := context.Background()
 
@@ -2051,8 +2068,8 @@ func (s *AppService) retrieveRelevantChunks(req model.ChatCompletionRequest, que
 			}
 		}
 		embeddingConfig := s.resolveEmbeddingConfig(req)
-		cacheScope = fmt.Sprintf("%d|%q|%q|%v|%t|%t|%q|%q|%q|%q",
-			s.retrievalRevision.Load(), knowledgeBaseIDs, req.DocumentID, params, s.shouldUseHybridSearch(req), s.queryRewriter != nil,
+		cacheScope = fmt.Sprintf("%d|%q|%q|%q|%v|%t|%t|%q|%q|%q|%q",
+			s.retrievalRevision.Load(), knowledgeBaseIDs, req.DocumentID, retrievalScope, params, s.shouldUseHybridSearch(req), s.queryRewriter != nil,
 			embeddingConfig.Provider, embeddingConfig.BaseURL, embeddingConfig.Model, cacheHistory)
 		if len(queryVector) == 0 {
 			vectors, err := s.rag.EmbedTexts(ctx, s.resolveEmbeddingConfig(req), []string{query}, s.qdrantVectorSize())
@@ -2105,10 +2122,11 @@ func (s *AppService) retrieveRelevantChunks(req model.ChatCompletionRequest, que
 			}
 		}
 
+		candidates = filterChunksByRetrievalScope(s.filterWikiChunks(candidates, false), retrievalScope)
 		candidates = s.rerankCandidates(ctx, candidates, query)
-		selected := selectWithMMR(candidates, params.finalTopK, params.perDocumentLimit)
+		selected := selectWithRetrievalPolicy(candidates, params.finalTopK, params.perDocumentLimit, retrievalScope, singleDocument)
 
-		if strings.TrimSpace(req.DocumentID) == "" && isLowConfidenceSelection(query, selected) {
+		if !singleDocument && isLowConfidenceSelection(query, selected) {
 			expandedCandidateTopK := params.candidateTopK * 2
 			expandedCandidates := make([]RetrievedChunk, 0)
 			seenChunkIDs = make(map[string]struct{})
@@ -2129,8 +2147,9 @@ func (s *AppService) retrieveRelevantChunks(req model.ChatCompletionRequest, que
 				}
 			}
 			if len(expandedCandidates) > 0 {
+				expandedCandidates = filterChunksByRetrievalScope(s.filterWikiChunks(expandedCandidates, false), retrievalScope)
 				expandedCandidates = s.rerankCandidates(ctx, expandedCandidates, query)
-				expandedSelected := selectWithMMR(expandedCandidates, params.finalTopK, params.perDocumentLimit+1)
+				expandedSelected := selectWithRetrievalPolicy(expandedCandidates, params.finalTopK, params.perDocumentLimit+1, retrievalScope, singleDocument)
 				if selectionQuality(expandedSelected) > selectionQuality(selected) {
 					selected = expandedSelected
 				}
@@ -2161,14 +2180,14 @@ func (s *AppService) retrieveRelevantChunks(req model.ChatCompletionRequest, que
 		return nil, err
 	}
 	candidates = s.rerankCandidates(ctx, candidates, query)
-	selected := selectWithMMR(candidates, params.finalTopK, params.perDocumentLimit)
+	selected := selectWithRetrievalPolicy(candidates, params.finalTopK, params.perDocumentLimit, retrievalScope, singleDocument)
 
-	if strings.TrimSpace(req.DocumentID) == "" && isLowConfidenceSelection(query, selected) {
+	if !singleDocument && isLowConfidenceSelection(query, selected) {
 		expandedCandidateTopK := params.candidateTopK * 2
 		expandedCandidates, err := s.collectCandidates(knowledgeBaseIDs, req, queryVector, expandedCandidateTopK, useHybrid, query)
 		if err == nil {
 			expandedCandidates = s.rerankCandidates(ctx, expandedCandidates, query)
-			expandedSelected := selectWithMMR(expandedCandidates, params.finalTopK, params.perDocumentLimit+1)
+			expandedSelected := selectWithRetrievalPolicy(expandedCandidates, params.finalTopK, params.perDocumentLimit+1, retrievalScope, singleDocument)
 			if selectionQuality(expandedSelected) > selectionQuality(selected) {
 				selected = expandedSelected
 			}
@@ -2351,48 +2370,142 @@ type retrievalParams struct {
 }
 
 func resolveRetrievalParams(req model.ChatCompletionRequest) retrievalParams {
+	var params retrievalParams
 	if strings.TrimSpace(req.DocumentID) != "" {
-		return retrievalParams{
+		params = retrievalParams{
 			candidateTopK:    ragSearchCandidateTopKDocument,
 			finalTopK:        ragSearchTopKDocument,
 			perDocumentLimit: ragSearchTopKDocument,
 		}
+	} else {
+		params = retrievalParams{
+			candidateTopK:    ragSearchCandidateTopKAllDocs,
+			finalTopK:        ragSearchTopKKnowledgeBase,
+			perDocumentLimit: ragMaxChunksPerDocument,
+		}
 	}
+	if req.TopK > 0 {
+		topK := minInt(req.TopK, 32)
+		params.finalTopK = topK
+		if strings.TrimSpace(req.DocumentID) != "" {
+			params.perDocumentLimit = topK
+		}
+		if params.candidateTopK < topK*2 {
+			params.candidateTopK = topK * 2
+		}
+	}
+	return params
+}
 
-	return retrievalParams{
-		candidateTopK:    ragSearchCandidateTopKAllDocs,
-		finalTopK:        ragSearchTopKKnowledgeBase,
-		perDocumentLimit: ragMaxChunksPerDocument,
+// NormalizeRetrievalScope 校验并归一检索范围：auto（双路配额）、source（仅一手原文）、wiki（仅知识页）。
+func NormalizeRetrievalScope(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", RetrievalScopeAuto:
+		return RetrievalScopeAuto, nil
+	case RetrievalScopeSource:
+		return RetrievalScopeSource, nil
+	case RetrievalScopeWiki:
+		return RetrievalScopeWiki, nil
+	default:
+		return "", fmt.Errorf("invalid retrieval scope: %q (expected auto, source, or wiki)", raw)
 	}
 }
 
+func (s *AppService) hasIndexedWikiPages(knowledgeBaseID string) bool {
+	if s == nil {
+		return false
+	}
+	s.state.Mu.RLock()
+	defer s.state.Mu.RUnlock()
+	kb, ok := s.state.KnowledgeBases[knowledgeBaseID]
+	if !ok || kb.Wiki == nil || !kb.Wiki.Enabled {
+		return false
+	}
+	for _, doc := range kb.Documents {
+		if doc.Wiki != nil && doc.Status == "indexed" && doc.Wiki.Freshness == "fresh" {
+			return true
+		}
+	}
+	return false
+}
+
+func buildQdrantFilter(documentID, kindScope string) map[string]any {
+	filter := map[string]any{}
+	must := make([]map[string]any, 0, 2)
+	mustNot := make([]map[string]any, 0, 1)
+	if trimmed := strings.TrimSpace(documentID); trimmed != "" {
+		must = append(must, map[string]any{
+			"key":   "document_id",
+			"match": map[string]any{"value": trimmed},
+		})
+	}
+	switch kindScope {
+	case RetrievalScopeWiki:
+		must = append(must, map[string]any{
+			"key":   "document_kind",
+			"match": map[string]any{"value": "wiki"},
+		})
+	case RetrievalScopeSource:
+		// 使用 must_not 排除 wiki，以兼容历史未写入 document_kind 载荷的原文向量。
+		mustNot = append(mustNot, map[string]any{
+			"key":   "document_kind",
+			"match": map[string]any{"value": "wiki"},
+		})
+	}
+	if len(must) > 0 {
+		filter["must"] = must
+	}
+	if len(mustNot) > 0 {
+		filter["must_not"] = mustNot
+	}
+	return filter
+}
+
+func filterChunksByRetrievalScope(chunks []RetrievedChunk, retrievalScope string) []RetrievedChunk {
+	if retrievalScope == "" || retrievalScope == RetrievalScopeAuto {
+		return chunks
+	}
+	filtered := make([]RetrievedChunk, 0, len(chunks))
+	for _, chunk := range chunks {
+		switch retrievalScope {
+		case RetrievalScopeWiki:
+			if chunk.Kind == "wiki" {
+				filtered = append(filtered, chunk)
+			}
+		case RetrievalScopeSource:
+			if chunk.Kind != "wiki" {
+				filtered = append(filtered, chunk)
+			}
+		default:
+			filtered = append(filtered, chunk)
+		}
+	}
+	return filtered
+}
+
 func (s *AppService) collectCandidates(knowledgeBaseIDs []string, req model.ChatCompletionRequest, queryVector []float64, candidateTopK int, useHybrid bool, query string) ([]RetrievedChunk, error) {
+	retrievalScope, err := NormalizeRetrievalScope(req.RetrievalScope)
+	if err != nil {
+		return nil, err
+	}
 	results := make([]RetrievedChunk, 0)
 	seenChunkIDs := make(map[string]struct{})
-	for _, knowledgeBaseID := range knowledgeBaseIDs {
-		filter := map[string]any{}
-		if strings.TrimSpace(req.DocumentID) != "" {
-			filter = map[string]any{
-				"must": []map[string]any{{
-					"key":   "document_id",
-					"match": map[string]any{"value": req.DocumentID},
-				}},
-			}
-		}
+	docID := strings.TrimSpace(req.DocumentID)
 
+	appendSearchResults := func(knowledgeBaseID string, limit int, filter map[string]any) error {
 		var items []SearchResult
 		if useHybrid {
 			log.Printf("hybrid search enabled for knowledge base %s", knowledgeBaseID)
 			sparseVector := BuildSparseVector(query)
-			searchResults, err := s.rag.SearchHybrid(context.Background(), s.qdrant, knowledgeBaseID, queryVector, sparseVector, candidateTopK, filter)
+			searchResults, err := s.rag.SearchHybrid(context.Background(), s.qdrant, knowledgeBaseID, queryVector, sparseVector, limit, filter)
 			if err != nil {
-				return nil, fmt.Errorf("hybrid search qdrant collection %s: %w", knowledgeBaseID, err)
+				return fmt.Errorf("hybrid search qdrant collection %s: %w", knowledgeBaseID, err)
 			}
 			items = searchResults
 		} else {
-			searchResults, err := s.qdrant.Search(context.Background(), knowledgeBaseID, queryVector, candidateTopK, filter)
+			searchResults, err := s.qdrant.Search(context.Background(), knowledgeBaseID, queryVector, limit, filter)
 			if err != nil {
-				return nil, fmt.Errorf("search qdrant collection %s: %w", knowledgeBaseID, err)
+				return fmt.Errorf("search qdrant collection %s: %w", knowledgeBaseID, err)
 			}
 			items = searchResults
 		}
@@ -2427,8 +2540,30 @@ func (s *AppService) collectCandidates(knowledgeBaseIDs []string, req model.Chat
 				Score: item.Score,
 			})
 		}
+		return nil
 	}
-	return s.filterWikiChunks(results, false), nil
+
+	for _, knowledgeBaseID := range knowledgeBaseIDs {
+		if docID == "" && retrievalScope == RetrievalScopeAuto && s.hasIndexedWikiPages(knowledgeBaseID) {
+			// auto 模式双路召回：原文与 Wiki 分路检索，避免单一类型占满候选窗口。
+			if err := appendSearchResults(knowledgeBaseID, candidateTopK, buildQdrantFilter("", RetrievalScopeSource)); err != nil {
+				return nil, err
+			}
+			wikiLimit := minInt(candidateTopK, ragWikiCandidateCapInAuto)
+			if err := appendSearchResults(knowledgeBaseID, wikiLimit, buildQdrantFilter("", RetrievalScopeWiki)); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		scopeFilter := retrievalScope
+		if docID != "" {
+			scopeFilter = RetrievalScopeAuto
+		}
+		if err := appendSearchResults(knowledgeBaseID, candidateTopK, buildQdrantFilter(docID, scopeFilter)); err != nil {
+			return nil, err
+		}
+	}
+	return filterChunksByRetrievalScope(s.filterWikiChunks(results, false), retrievalScope), nil
 }
 
 // rerankCandidates 按绝对相关度剔除无关候选，混合检索使用保留的原始余弦分数。
@@ -2513,6 +2648,163 @@ func selectWithMMR(candidates []RetrievedChunk, finalTopK, perDocumentLimit int)
 		selected = append(selected, picked)
 		docSelected[picked.DocumentID]++
 		remaining = append(remaining[:bestIndex], remaining[bestIndex+1:]...)
+	}
+
+	sort.Slice(selected, func(i, j int) bool {
+		if selected[i].Score == selected[j].Score {
+			if selected[i].DocumentID == selected[j].DocumentID {
+				return selected[i].Index < selected[j].Index
+			}
+			return selected[i].DocumentID < selected[j].DocumentID
+		}
+		return selected[i].Score > selected[j].Score
+	})
+	return selected
+}
+
+func chunkLineageKeys(chunk RetrievedChunk) []string {
+	if chunk.Kind == "wiki" && len(chunk.SourceRefs) > 0 {
+		seen := make(map[string]struct{}, len(chunk.SourceRefs))
+		keys := make([]string, 0, len(chunk.SourceRefs))
+		for _, ref := range chunk.SourceRefs {
+			id := strings.TrimSpace(ref.DocumentID)
+			if id == "" {
+				continue
+			}
+			if _, ok := seen[id]; ok {
+				continue
+			}
+			seen[id] = struct{}{}
+			keys = append(keys, id)
+		}
+		if len(keys) > 0 {
+			return keys
+		}
+	}
+	if id := strings.TrimSpace(chunk.DocumentID); id != "" {
+		return []string{id}
+	}
+	return nil
+}
+
+// selectWithRetrievalPolicy 在 auto 模式下采用“先定 Wiki 现行配额、再补 Source 一手细节”的双阶段选择，
+// 防止同源原文与多张派生 Wiki 重复占满 Top-K，也避免 Wiki 因引用原文被 MMR 过度惩罚而饿死。
+func selectWithRetrievalPolicy(candidates []RetrievedChunk, finalTopK, perDocumentLimit int, retrievalScope string, singleDocument bool) []RetrievedChunk {
+	if len(candidates) == 0 || finalTopK <= 0 {
+		return nil
+	}
+	if singleDocument || retrievalScope == RetrievalScopeSource || retrievalScope == RetrievalScopeWiki {
+		return selectWithMMR(candidates, finalTopK, perDocumentLimit)
+	}
+
+	maxWiki := minInt(ragMaxWikiChunksInAuto, finalTopK)
+	if finalTopK <= 2 {
+		maxWiki = 1
+	}
+
+	wikiPool := make([]RetrievedChunk, 0)
+	sourcePool := make([]RetrievedChunk, 0, len(candidates))
+	topSourceScore := 0.0
+	for _, candidate := range candidates {
+		if candidate.Kind == "wiki" {
+			wikiPool = append(wikiPool, candidate)
+		} else {
+			if candidate.Score > topSourceScore {
+				topSourceScore = candidate.Score
+			}
+			sourcePool = append(sourcePool, candidate)
+		}
+	}
+	if len(sourcePool) == 0 {
+		return selectWithMMR(candidates, finalTopK, perDocumentLimit)
+	}
+
+	selected := make([]RetrievedChunk, 0, minInt(finalTopK, len(candidates)))
+	docSelected := make(map[string]int)
+	lineageSelected := make(map[string]int)
+	wikiLineageCovered := make(map[string]bool)
+
+	// 阶段 1：优先选入至多 maxWiki 条不同来源血缘的高相关 Wiki 现行事实页。
+	minWikiScore := topSourceScore * 0.65
+	wikiPicked := 0
+	for wikiPicked < maxWiki && len(selected) < finalTopK && len(wikiPool) > 0 {
+		bestIndex := -1
+		bestScore := math.Inf(-1)
+		for i := range wikiPool {
+			candidate := wikiPool[i]
+			if topSourceScore > 0 && candidate.Score < minWikiScore {
+				continue
+			}
+			if perDocumentLimit > 0 && docSelected[candidate.DocumentID] >= perDocumentLimit {
+				continue
+			}
+			blocked := false
+			for _, key := range chunkLineageKeys(candidate) {
+				if wikiLineageCovered[key] {
+					blocked = true
+					break
+				}
+			}
+			if blocked {
+				continue
+			}
+			noveltyPenalty := maxTextSimilarity(candidate.Text, selected)
+			mmrScore := mmrLambda*candidate.Score - (1-mmrLambda)*noveltyPenalty
+			if mmrScore > bestScore {
+				bestScore = mmrScore
+				bestIndex = i
+			}
+		}
+		if bestIndex < 0 {
+			break
+		}
+		picked := wikiPool[bestIndex]
+		selected = append(selected, picked)
+		docSelected[picked.DocumentID]++
+		wikiPicked++
+		for _, key := range chunkLineageKeys(picked) {
+			lineageSelected[key]++
+			wikiLineageCovered[key] = true
+		}
+		wikiPool = append(wikiPool[:bestIndex], wikiPool[bestIndex+1:]...)
+	}
+
+	// 阶段 2：用一手原文填满剩余槽位，并与阶段 1 选中的 Wiki 共享来源血缘配额。
+	for len(selected) < finalTopK && len(sourcePool) > 0 {
+		bestIndex := -1
+		bestScore := math.Inf(-1)
+		for i := range sourcePool {
+			candidate := sourcePool[i]
+			if perDocumentLimit > 0 && docSelected[candidate.DocumentID] >= perDocumentLimit {
+				continue
+			}
+			blocked := false
+			for _, key := range chunkLineageKeys(candidate) {
+				if perDocumentLimit > 0 && lineageSelected[key] >= perDocumentLimit {
+					blocked = true
+					break
+				}
+			}
+			if blocked {
+				continue
+			}
+			noveltyPenalty := maxTextSimilarity(candidate.Text, selected)
+			mmrScore := mmrLambda*candidate.Score - (1-mmrLambda)*noveltyPenalty
+			if mmrScore > bestScore {
+				bestScore = mmrScore
+				bestIndex = i
+			}
+		}
+		if bestIndex < 0 {
+			break
+		}
+		picked := sourcePool[bestIndex]
+		selected = append(selected, picked)
+		docSelected[picked.DocumentID]++
+		for _, key := range chunkLineageKeys(picked) {
+			lineageSelected[key]++
+		}
+		sourcePool = append(sourcePool[:bestIndex], sourcePool[bestIndex+1:]...)
 	}
 
 	sort.Slice(selected, func(i, j int) bool {

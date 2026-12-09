@@ -55,8 +55,8 @@ func (s *AppService) StartWikiJob(kbID string, req model.WikiJobRequest) (model.
 		}
 		versions[id] = document.ContentChecksum
 	}
-	// 输入身份不包含页面生成后的版本，重复处理同来源不会因自身发布变成新任务。
-	input, err := json.Marshal([]any{kbID, req.Kind, versions, req.TargetPageID, req.CaptureText, req.Semantic, "1"})
+	// 输入身份不包含页面生成后的版本，但包含维护规则版本，规则升级后可重编同一原始资料。
+	input, err := json.Marshal([]any{kbID, req.Kind, versions, req.TargetPageID, req.CaptureText, req.Semantic, defaultWikiRulesVersion})
 	if err != nil {
 		return model.WikiJob{}, false, err
 	}
@@ -345,9 +345,9 @@ func (s *AppService) runWikiJob(job model.WikiJob) error {
 	return nil
 }
 
-// enqueueWikiSource 在原始资料成功写入后创建增量任务；未配置第三方模型时跳过自动整理。
+// enqueueWikiSource 在原始资料成功写入后创建增量任务；未配置第三方模型或属于过程稿时跳过自动整理。
 func (s *AppService) enqueueWikiSource(document model.Document) {
-	if document.Wiki != nil || len(document.SourceRevisions) == 0 || !wikiAutoCompileReady(s.GetConfig().Chat) {
+	if shouldSkipAutoWikiSource(document) || len(document.SourceRevisions) == 0 || !wikiAutoCompileReady(s.GetConfig().Chat) {
 		return
 	}
 	_, _, err := s.StartWikiJob(document.KnowledgeBaseID, model.WikiJobRequest{Kind: "ingest", DocumentIDs: []string{document.ID}, RequestKey: "source:" + document.ID + ":" + document.ContentChecksum})

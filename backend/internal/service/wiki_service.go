@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -17,6 +18,8 @@ import (
 //
 //go:embed wiki_rules.md
 var wikiRules string
+
+const defaultWikiRulesVersion = "3"
 
 // WikiError 提供 HTTP/MCP 一致的业务错误码。
 type WikiError struct {
@@ -52,7 +55,7 @@ func (s *AppService) commitWikiChange(kbID string, change func(*model.KnowledgeB
 	candidate := cloneKnowledgeBases(s.state.KnowledgeBases)
 	kb := candidate[kbID]
 	if kb.Wiki == nil {
-		kb.Wiki = &model.WikiState{Enabled: true, RulesVersion: "1", PendingSources: map[string]string{}}
+		kb.Wiki = &model.WikiState{Enabled: true, RulesVersion: defaultWikiRulesVersion, PendingSources: map[string]string{}}
 	}
 	if kb.Wiki.PendingSources == nil {
 		kb.Wiki.PendingSources = map[string]string{}
@@ -197,6 +200,7 @@ func (s *AppService) publishWikiPlan(kbID, jobID string, plan model.WikiPlan) ([
 			}
 		}
 		for _, page := range plan.Pages {
+			page.SourceRefs = dedupeWikiSourceRefs(page.SourceRefs)
 			for _, ref := range page.SourceRefs {
 				source, exists := documents[ref.DocumentID]
 				if !exists || source.Wiki != nil || ref.Checksum != source.ContentChecksum {
@@ -301,6 +305,9 @@ func (s *AppService) publishWikiPlan(kbID, jobID string, plan model.WikiPlan) ([
 				return err
 			}
 			mergeWikiIssue(kb, issue)
+		}
+		if len(changed) > 0 {
+			kb.Wiki.RulesVersion = defaultWikiRulesVersion
 		}
 		return nil
 	})
@@ -462,10 +469,10 @@ func (s *AppService) recordWikiSourceChange(document model.Document) error {
 		if !found {
 			return &WikiError{404, "not_found", "source was deleted"}
 		}
-		if kb.Wiki.Enabled && autoCompileReady {
+		if kb.Wiki.Enabled && autoCompileReady && !shouldSkipAutoWikiSource(document) {
 			kb.Wiki.PendingSources[document.ID] = document.ContentChecksum
 		} else {
-			// 无模型时跳过本次自动整理，避免以后重启时意外补跑。
+			// 无模型或纯过程稿/孤儿旧 Wiki 跳过自动整理，避免误触发或生成过程噪点。
 			delete(kb.Wiki.PendingSources, document.ID)
 		}
 		return nil
@@ -534,6 +541,74 @@ func wikiPageUsable(kb model.KnowledgeBase, page model.Document, revision int) b
 	return true
 }
 
+var (
+	reISOFileDate     = regexp.MustCompile(`(20\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])`)
+	reCompactFileDate = regexp.MustCompile(`(?:^|[^0-9])(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?:[^0-9]|$)`)
+)
+
+// extractDocumentDate 优先从文档标题或文件名提取业务日期（YYYY-MM-DD），缺失时回退到上传或更新时间。
+func extractDocumentDate(documentName, fallbackTimestamp string) string {
+	if matches := reISOFileDate.FindStringSubmatch(documentName); len(matches) == 4 {
+		return matches[1] + "-" + matches[2] + "-" + matches[3]
+	}
+	if matches := reCompactFileDate.FindStringSubmatch(documentName); len(matches) == 4 {
+		return matches[1] + "-" + matches[2] + "-" + matches[3]
+	}
+	trimmed := strings.TrimSpace(fallbackTimestamp)
+	if len(trimmed) >= 10 && reISOFileDate.MatchString(trimmed[:10]) {
+		return trimmed[:10]
+	}
+	return ""
+}
+
+// classifyWikiSourceRole 识别资料在知识提炼中的角色，用于区分定稿事实源与施工/测试过程稿。
+func classifyWikiSourceRole(documentName string) string {
+	lower := strings.ToLower(strings.TrimSpace(documentName))
+	if lower == "" {
+		return "reference"
+	}
+	for _, token := range []string{
+		"002-施工", "施工文档", "003-测试", "测试文档", "测试报告",
+		"验证记录", "排障记录", "onlyai", "status.md",
+	} {
+		if strings.Contains(lower, token) {
+			return "process"
+		}
+	}
+	for _, token := range []string{"knowledge", "知识沉淀"} {
+		if strings.Contains(lower, token) {
+			return "knowledge"
+		}
+	}
+	for _, token := range []string{"summary", "交付总结", "阶段总结", "总结"} {
+		if strings.Contains(lower, token) {
+			return "summary"
+		}
+	}
+	for _, token := range []string{
+		"001-设计", "设计文档", "prd", "adr", "架构",
+		"接口接入说明", "接口说明", "规范", "口径", "契约", "方案",
+	} {
+		if strings.Contains(lower, token) {
+			return "design"
+		}
+	}
+	return "reference"
+}
+
+// shouldSkipAutoWikiSource 判定资料是否应跳过自动入编：
+// 1) 已有 Wiki 页或历史缺失 Wiki 元数据的孤儿 wiki-* 文档（禁止二次套娃编译）；
+// 2) 施工/测试等一次性过程稿（保留在 source 原文供精确溯源，不污染业务事实 Wiki）。
+func shouldSkipAutoWikiSource(doc model.Document) bool {
+	if doc.Wiki != nil {
+		return true
+	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(doc.ID)), "wiki-") {
+		return true
+	}
+	return classifyWikiSourceRole(doc.Name) == "process"
+}
+
 // filterWikiChunks 在候选及最终缓存命中后校验页面；最终返回前核实完整原文与引文。
 func (s *AppService) filterWikiChunks(chunks []RetrievedChunk, evidence bool) []RetrievedChunk {
 	result := make([]RetrievedChunk, 0, len(chunks))
@@ -565,6 +640,10 @@ func (s *AppService) filterWikiChunks(chunks []RetrievedChunk, evidence bool) []
 			if evidence && doc.ID != "" {
 				chunk.SourceChecksum = doc.ContentChecksum
 			}
+			if doc.ID != "" {
+				chunk.UploadedAt = doc.UploadedAt
+				chunk.DocumentDate = extractDocumentDate(doc.Name, doc.UploadedAt)
+			}
 			result = append(result, chunk)
 			continue
 		}
@@ -588,6 +667,12 @@ func (s *AppService) filterWikiChunks(chunks []RetrievedChunk, evidence bool) []
 		if valid {
 			chunk.Kind = "wiki"
 			chunk.SourceRefs = doc.Wiki.SourceRefs
+			wikiTS := doc.Wiki.UpdatedAt
+			if strings.TrimSpace(wikiTS) == "" {
+				wikiTS = doc.UploadedAt
+			}
+			chunk.UploadedAt = wikiTS
+			chunk.DocumentDate = extractDocumentDate(doc.Name, wikiTS)
 			result = append(result, chunk)
 		}
 	}

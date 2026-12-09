@@ -411,6 +411,8 @@ type ChatCompletionRequest struct {
 	Messages        []ChatMessage        `json:"messages"`
 	KnowledgeBaseID string               `json:"knowledgeBaseId"`
 	DocumentID      string               `json:"documentId"`
+	RetrievalScope  string               `json:"retrievalScope,omitempty"` // auto（默认双路配额）、source（仅一手原文）、wiki（仅知识页）。
+	TopK            int                  `json:"topK,omitempty"`           // 可选覆盖最终返回条数上限，便于检索配额按目标窗口生效。
 	Config          ChatModelConfig      `json:"config"`
 	Embedding       EmbeddingModelConfig `json:"embedding"`
 	// SingleAttempt 仅供内部 Wiki 预算控制，外部请求不能覆盖模型重试策略。

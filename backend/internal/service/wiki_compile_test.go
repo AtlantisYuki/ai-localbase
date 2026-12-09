@@ -772,3 +772,109 @@ func TestWikiRecoveryReusesQueuedSources(t *testing.T) {
 		}
 	}
 }
+
+// TestWikiCompileOrdersSourcesChronologicallyAndFiltersProcessAutoIngest 验证时间轴升序输入、重复引文去重与过程稿/孤儿旧 Wiki 自动跳过。
+func TestWikiCompileOrdersSourcesChronologicallyAndFiltersProcessAutoIngest(t *testing.T) {
+	var seenOrder []wikiSourceInput
+	s, kbID, _ := wikiFixture(t, func(req model.ChatCompletionRequest) (string, int) {
+		var payload struct {
+			Sources []wikiSourceInput `json:"sources"`
+		}
+		if err := json.Unmarshal([]byte(req.Messages[len(req.Messages)-1].Content), &payload); err != nil {
+			t.Fatalf("decode compile payload: %v", err)
+		}
+		seenOrder = append([]wikiSourceInput(nil), payload.Sources...)
+		if len(payload.Sources) != 2 {
+			t.Fatalf("expected 2 sources in compile payload, got %d", len(payload.Sources))
+		}
+		// 故意返回重复 sourceRef，验证发布阶段自动去重。
+		ref1 := model.WikiSourceRef{DocumentID: payload.Sources[0].DocumentID, Checksum: payload.Sources[0].Checksum, Quote: payload.Sources[0].Content}
+		ref2 := model.WikiSourceRef{DocumentID: payload.Sources[1].DocumentID, Checksum: payload.Sources[1].Checksum, Quote: payload.Sources[1].Content}
+		plan := model.WikiPlan{
+			Pages: []model.WikiPageChange{{
+				Key:        "open-api",
+				Title:      "对外员工查询接口",
+				PageType:   "topic",
+				Markdown:   "## 现行生效结论\n新增 employee_no 字段 [doc-new, 2026-11-06]。\n\n## 历史变更与已失效口径\n首期未返回工号 [doc-old, 2026-09-22]。",
+				SourceRefs: []model.WikiSourceRef{ref1, ref1, ref2},
+			}},
+		}
+		encoded, _ := json.Marshal(plan)
+		return string(encoded), http.StatusOK
+	})
+
+	dir := t.TempDir()
+	addDoc := func(id, name, uploadedAt, body string) model.Document {
+		p := filepath.Join(dir, id+".md")
+		if err := os.WriteFile(p, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return s.AddDocument(kbID, model.Document{
+			ID:              id,
+			KnowledgeBaseID: kbID,
+			Name:            name,
+			Path:            p,
+			UploadedAt:      uploadedAt,
+			ContentChecksum: hashDocumentContent(body),
+		})
+	}
+	// 故意让新日期文档的 ID 字典序更靠前，验证编译排序以 documentDate 为准而非 documentId。
+	docNew := addDoc("doc-a-new", "20261106-hr-对外接口工号-summary.md", "2026-11-06T08:00:00Z", "2026-11-06 新增 employee_no 字段。")
+	docOld := addDoc("doc-z-old", "20260922-hr-对外员工查询接口-001-设计文档.md", "2026-09-22T08:00:00Z", "2026-09-22 对外员工查询接口首期字段。")
+	docProcess := addDoc("doc-p-impl", "20261106-hr-对外接口工号-002-施工文档.md", "2026-11-06T08:05:00Z", "施工任务看板 T-01。")
+	docTest := addDoc("doc-p-test", "20261106-hr-对外接口工号-003-测试文档.md", "2026-11-06T08:10:00Z", "38 项测试通过。")
+	docOrphan := addDoc("wiki-94", "对外员工查询接口设计总览（2026-09-22）", "2026-10-30T04:10:09Z", "旧版孤儿知识页正文。")
+
+	for _, skipped := range []model.Document{docProcess, docTest, docOrphan} {
+		if err := s.recordWikiSourceChange(skipped); err != nil {
+			t.Fatalf("recordWikiSourceChange(%s): %v", skipped.ID, err)
+		}
+	}
+	kb, err := s.WikiSnapshot(kbID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	states := wikiSourceStates(kb)
+	for _, skippedID := range []string{docProcess.ID, docTest.ID, docOrphan.ID} {
+		if states[skippedID] != "skipped" {
+			t.Fatalf("expected %s state=skipped, got %q", skippedID, states[skippedID])
+		}
+		if kb.Wiki.PendingSources[skippedID] != "" {
+			t.Fatalf("expected %s not queued in PendingSources", skippedID)
+		}
+	}
+	if states[docNew.ID] != "pending" || states[docOld.ID] != "pending" {
+		t.Fatalf("expected summary/design docs to stay pending, got %v", states)
+	}
+
+	// 启动联合编译，验证按业务日期升序送入模型且去重引文。
+	job, created, err := s.StartWikiJob(kbID, model.WikiJobRequest{
+		Kind:        "ingest",
+		DocumentIDs: []string{docNew.ID, docOld.ID},
+		RequestKey:  "chrono-check",
+	})
+	if err != nil || !created {
+		t.Fatalf("StartWikiJob: created=%v err=%v", created, err)
+	}
+	job = waitWikiJob(t, s, kbID, job.ID)
+	if job.Status != "succeeded" || len(job.ChangedPageIDs) != 1 {
+		t.Fatalf("unexpected job result: %+v", job)
+	}
+	if len(seenOrder) != 2 || seenOrder[0].DocumentID != docOld.ID || seenOrder[1].DocumentID != docNew.ID {
+		t.Fatalf("expected chronological order [doc-z-old(2026-09-22), doc-a-new(2026-11-06)], got %+v", seenOrder)
+	}
+	if seenOrder[0].DocumentDate != "2026-09-22" || seenOrder[0].SourceRole != "design" || seenOrder[1].DocumentDate != "2026-11-06" || seenOrder[1].SourceRole != "summary" {
+		t.Fatalf("unexpected source metadata: %+v", seenOrder)
+	}
+	page, err := s.GetDocument(kbID, job.ChangedPageIDs[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Wiki.SourceRefs) != 2 {
+		t.Fatalf("expected duplicate sourceRefs to be deduplicated to 2, got %d", len(page.Wiki.SourceRefs))
+	}
+	kbAfter, _ := s.WikiSnapshot(kbID)
+	if kbAfter.Wiki.RulesVersion != defaultWikiRulesVersion {
+		t.Fatalf("expected rulesVersion=%q after publish, got %q", defaultWikiRulesVersion, kbAfter.Wiki.RulesVersion)
+	}
+}

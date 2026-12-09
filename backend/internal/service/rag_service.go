@@ -137,9 +137,11 @@ type DocumentChunk struct {
 	DocumentID      string
 	DocumentName    string
 	// Section 是分块起始处的标题路径；Text 始终是未加修饰的原文片段，供展示与引用核对。
-	Section string
-	Text    string
-	Index   int
+	Section      string
+	Text         string
+	Index        int
+	UploadedAt   string
+	DocumentDate string
 }
 
 const chunkSectionSeparator = " > "
@@ -166,11 +168,21 @@ func (c DocumentChunk) EmbeddingText() string {
 	return builder.String()
 }
 
-// contextLine 生成注入提示词的片段行；章节放在引用标签之后，标签格式保持不变。
+// contextLine 生成注入提示词的片段行；保留既有标签格式，有日期或 Wiki 标识时补齐元信息。
 func (c DocumentChunk) contextLine() string {
 	label := fmt.Sprintf("[%s#%d]", c.DocumentName, c.Index+1)
+	meta := make([]string, 0, 3)
+	if c.Kind == "wiki" {
+		meta = append(meta, "类型：Wiki 现行知识页")
+	}
+	if date := strings.TrimSpace(c.DocumentDate); date != "" {
+		meta = append(meta, "日期："+date)
+	}
 	if section := strings.TrimSpace(c.Section); section != "" {
-		return fmt.Sprintf("%s（章节：%s）%s", label, section, c.Text)
+		meta = append(meta, "章节："+section)
+	}
+	if len(meta) > 0 {
+		return fmt.Sprintf("%s（%s）%s", label, strings.Join(meta, "；"), c.Text)
 	}
 	return label + " " + c.Text
 }
@@ -341,7 +353,7 @@ func (s *RagService) BuildContext(chunks []RetrievedChunk) (string, []map[string
 	seenRefs := make(map[[7]string]bool)
 	for _, chunk := range chunks {
 		lines = append(lines, chunk.contextLine())
-		sources = append(sources, map[string]string{
+		sourceEntry := map[string]string{
 			"knowledgeBaseId": chunk.KnowledgeBaseID,
 			"documentId":      chunk.DocumentID,
 			"documentName":    chunk.DocumentName,
@@ -353,7 +365,14 @@ func (s *RagService) BuildContext(chunks []RetrievedChunk) (string, []map[string
 			"quote":           chunk.Text,
 			"snippet":         chunk.Text,
 			"chunkIndex":      fmt.Sprint(chunk.Index + 1),
-		})
+		}
+		if chunk.DocumentDate != "" {
+			sourceEntry["documentDate"] = chunk.DocumentDate
+		}
+		if chunk.UploadedAt != "" {
+			sourceEntry["uploadedAt"] = chunk.UploadedAt
+		}
+		sources = append(sources, sourceEntry)
 		if chunk.Kind == "wiki" {
 			source := sources[len(sources)-1]
 			source["pageId"], source["wikiRevision"] = chunk.DocumentID, fmt.Sprint(chunk.WikiRevision)

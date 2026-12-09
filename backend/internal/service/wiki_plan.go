@@ -99,7 +99,15 @@ func (s *AppService) compileWikiBatches(job *model.WikiJob, config model.ChatMod
 				if err != nil {
 					return err
 				}
-				pages = append(pages, map[string]any{"pageId": id, "title": doc.Name, "baseRevision": doc.Wiki.Revision, "markdown": string(body), "sourceRefs": doc.Wiki.SourceRefs, "links": doc.Wiki.Links})
+				pages = append(pages, map[string]any{
+					"pageId":       id,
+					"title":        doc.Name,
+					"baseRevision": doc.Wiki.Revision,
+					"updatedAt":    doc.Wiki.UpdatedAt,
+					"markdown":     string(body),
+					"sourceRefs":   dedupeWikiSourceRefs(doc.Wiki.SourceRefs),
+					"links":        doc.Wiki.Links,
+				})
 				payload["relatedPages"] = pages
 				encoded, err := json.Marshal(payload)
 				if err != nil {
@@ -122,15 +130,44 @@ func (s *AppService) compileWikiBatches(job *model.WikiJob, config model.ChatMod
 				return plan, err
 			}
 		}
+		// 优先加载与本批来源直接共享血缘或标题命中的已有页，防止无关大页抢占容量把目标合并页挤进 protectedPages。
+		batchDocIDs := make(map[string]bool, len(batch))
+		for _, src := range batch {
+			batchDocIDs[src.DocumentID] = true
+		}
+		prioritized := make([]string, 0, len(selected))
+		secondary := make([]string, 0, len(selected))
 		for _, doc := range kb.Documents {
-			if !selected[doc.ID] || read[doc.ID] {
+			if !selected[doc.ID] || read[doc.ID] || doc.Wiki == nil {
 				continue
 			}
-			if err := loadBaseline(doc.ID); err != nil {
+			direct := false
+			for _, ref := range doc.Wiki.SourceRefs {
+				if batchDocIDs[ref.DocumentID] {
+					direct = true
+					break
+				}
+			}
+			if !direct {
+				for _, src := range batch {
+					if strings.Contains(src.Name, doc.Name) || strings.Contains(doc.Name, src.Name) {
+						direct = true
+						break
+					}
+				}
+			}
+			if direct {
+				prioritized = append(prioritized, doc.ID)
+			} else {
+				secondary = append(secondary, doc.ID)
+			}
+		}
+		for _, id := range append(prioritized, secondary...) {
+			if err := loadBaseline(id); err != nil {
 				return plan, err
 			}
 		}
-		instruction := wikiRules + "\n当前按批读取来源。previousPlan 是当前主题组的已校验草稿，输出必须包含其全部页面（保留 key/pageId）并合并本批事实，禁止丢弃有效内容及证据。protectedPages 中的页面完整保存在服务端，本批不可修改，也不要重复返回；请将新增事实按具体主题生成有独立标题的关联专题页，links 引用其 pageId 或 key，禁止沿用其标题和别名。仅 relatedPages 提供了可修改的完整基线。需要其他页面时只返回 {\"readPageIds\":[\"页面ID\"]}，读取后再输出计划。每次最多输出15页，每张新页正文控制在12000字符以内，较长内容按主题分成多页。新页面key须带本批batch编号，避免跨批同键冲突。"
+		instruction := wikiRules + "\n当前按批读取来源（sources 已按 documentDate 升序排列，并附 sourceRole）。previousPlan 是当前主题组的已校验草稿，输出必须包含其全部页面（保留 key/pageId）并合并本批事实，禁止丢弃有效内容及证据。同业务模块必须优先复用 relatedPages 中已有常青主题页原地演化：标题禁止带日期/版本号/阶段名，正文精炼在 1500~3500 字符内，仅用 [doc-xx] 轻脚注（严禁在正文拼贴原文长摘录），彻底剔除 Git/测试/施工看板等过程噪点，并清晰区分「## 现行生效结论」与「## 历史变更与已失效口径」。protectedPages 中的页面完整保存在服务端，本批不可修改，也不要重复返回；仅对确属独立新主题且无法合并的内容创建有独立标题的关联专题页，links 引用其 pageId 或 key，禁止沿用其标题和别名。仅 relatedPages 提供了可修改的完整基线。需要其他页面时只返回 {\"readPageIds\":[\"页面ID\"]}，读取后再输出计划。每次最多输出15页，新页面key须带本批batch编号，避免跨批同键冲突。"
 		corrections, reads := 0, 0
 		for {
 			encoded, err := json.Marshal(payload)
@@ -262,4 +299,22 @@ func (s *AppService) compileWikiBatches(job *model.WikiJob, config model.ChatMod
 	}
 	job.Stage = "validate"
 	return plan, s.saveWikiJob(*job)
+}
+
+// dedupeWikiSourceRefs 去除同一页面内完全重复的来源引文条目，防止重复引文无限滚雪球。
+func dedupeWikiSourceRefs(refs []model.WikiSourceRef) []model.WikiSourceRef {
+	if len(refs) <= 1 {
+		return refs
+	}
+	seen := make(map[string]struct{}, len(refs))
+	result := make([]model.WikiSourceRef, 0, len(refs))
+	for _, ref := range refs {
+		key := ref.DocumentID + "|" + ref.Checksum + "|" + ref.Quote
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		result = append(result, ref)
+	}
+	return result
 }
