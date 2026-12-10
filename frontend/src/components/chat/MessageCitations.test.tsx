@@ -31,4 +31,14 @@ describe('引用证据', () => {
     ] } }))
     expect(html).toBe('')
   })
+
+  it('为权威规则与 AI 要点标注清晰来源，不展示无效的原始文档详情按钮', () => {
+    const html = renderToStaticMarkup(createElement(MessageCitations, { metadata: { sources: [
+      { knowledgeBaseId: 'kb-1', documentId: 'rule-1', documentName: '开放接口 · 编号脱敏', kind: 'explicit_rule', snippet: '编号仅返回后 4 位' },
+      { knowledgeBaseId: 'kb-1', documentId: 'fact-2', documentName: '开放平台接口 · 分页上限', kind: 'fact', snippet: '单页上限 500 条' },
+    ] } }))
+    expect(html).toContain('[权威规则]')
+    expect(html).toContain('[AI 要点]')
+    expect(html).not.toContain('查看原文与分块')
+  })
 })

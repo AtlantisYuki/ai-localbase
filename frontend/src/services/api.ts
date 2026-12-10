@@ -329,18 +329,33 @@ export async function fetchWikiChanges(knowledgeBaseId: string, offset: number, 
 }
 /** 持久整理任务及实际覆盖范围，不包含模型连接信息。 */
 export interface WikiJob {
+  /** 所属知识库 ID，全站进度视图下用于精确展示与单条重试。 */
+  knowledgeBaseId?: string
+  /** 任务关联的原始文档 ID 列表。 */
+  documentIds?: string[]
   /** 任务所选原始资料名称，删除的资料由服务端保留 ID 提示。 */
   sourceNames?: string[]
   /** 已消耗的模型请求次数，拆批与重试时累计保留。 */
   modelCalls?: number
   /** 服务端根据来源分段计算的累计调用预算；历史任务可能尚未计算。 */
   modelCallLimit?: number
-  id: string; kind: string; status: string; stage: string; attempt: number
+  id: string; kind: string; status: string; stage: string; attempt: number; rulesVersion?: string
   error?: string; totalSegments: number; processedSegments: number
+  /** 综合归并阶段的批次总数与已完成批次数（新版后端实时上报）。 */
+  totalBatches?: number; processedBatches?: number
   totalPages: number; checkedPages: number; semanticStatus?: string; updatedAt: string
 }
 /** 内容疑点及处理理由，疑点不代表事实已经判定。 */
-export interface WikiIssue { id: string; type: string; pageIds: string[]; status: string; reason: string }
+export interface WikiIssue {
+  id: string
+  type: string
+  pageIds: string[]
+  factIds?: string[]
+  ruleIds?: string[]
+  severity?: string
+  status: string
+  reason: string
+}
 /** 当前知识库的知识维护概况。 */
 export interface WikiOverview {
   /** 当前版本逐份资料的整理状态；旧服务端未返回时不推断已完成。 */
@@ -349,6 +364,10 @@ export interface WikiOverview {
   enabled: boolean
   /** 第三方聊天配置是否完整；为 true 不代表已探测连接成功。 */
   autoCompileReady: boolean
+  /** 本库最近一次发布的维护规则版本。 */
+  rulesVersion?: string
+  /** 当前服务端生效的目标维护规则版本。 */
+  currentRulesVersion?: string
   /** 知识页、失效页与未处理问题的数量。 */
   counts: Record<string, number>
   /** 尚未完成整理的来源版本数量。 */
@@ -486,4 +505,195 @@ export async function updateWikiQueue(settings: Partial<WikiQueueSettings>): Pro
     body: JSON.stringify(settings),
   }))
   return response.json() as Promise<WikiQueueSettings>
+}
+
+/** 人工确认的 L1 顶层现行硬口径条目，后台模型禁止自动覆盖。 */
+export interface ExplicitRule {
+  id: string
+  module?: string
+  title: string
+  rule: string
+  status: 'active' | 'archived'
+  priority?: number
+  effectiveDate?: string
+  sourceDocIds?: string[]
+  confirmedBy?: string
+  supersedesId?: string
+  archiveReason?: string
+  createdAt: string
+  updatedAt: string
+}
+
+/** 新增或修订 L1 顶层硬口径的提交载荷。 */
+export interface ExplicitRuleUpsertInput {
+  id?: string
+  module?: string
+  title: string
+  rule: string
+  priority?: number
+  effectiveDate?: string
+  sourceDocIds?: string[]
+  confirmedBy?: string
+  supersedesId?: string
+}
+
+export interface ExplicitRuleListResponse {
+  knowledgeBaseId: string
+  items: ExplicitRule[]
+  total: number
+}
+
+export interface ExplicitRuleMutationResponse {
+  knowledgeBaseId: string
+  rule: ExplicitRule
+  created?: boolean
+}
+
+/** 读取指定知识库的 L1 顶层硬口径列表。 */
+export async function fetchExplicitRules(
+  knowledgeBaseId: string,
+  params?: { status?: string; module?: string; query?: string },
+  signal?: AbortSignal,
+): Promise<ExplicitRuleListResponse> {
+  const search = new URLSearchParams()
+  if (params?.status) search.set('status', params.status)
+  if (params?.module) search.set('module', params.module)
+  if (params?.query) search.set('query', params.query)
+  const suffix = search.toString() ? `?${search.toString()}` : ''
+  const response = await ensureOk(
+    await apiFetch(`/api/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/explicit-rules${suffix}`, { signal }),
+  )
+  return response.json() as Promise<ExplicitRuleListResponse>
+}
+
+/** 显式新增、修订或原子替代（supersedesId）单条 L1 顶层硬口径。 */
+export async function upsertExplicitRule(
+  knowledgeBaseId: string,
+  input: ExplicitRuleUpsertInput,
+): Promise<ExplicitRuleMutationResponse> {
+  const isUpdate = Boolean(input.id)
+  const base = `/api/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/explicit-rules`
+  const path = isUpdate ? `${base}/${encodeURIComponent(input.id!)}` : base
+  const response = await ensureOk(
+    await apiFetch(path, {
+      method: isUpdate ? 'PUT' : 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(input),
+    }),
+  )
+  return response.json() as Promise<ExplicitRuleMutationResponse>
+}
+
+/** 显式归档或停用单条 L1 顶层硬口径，保留历史与理由。 */
+export async function archiveExplicitRule(
+  knowledgeBaseId: string,
+  ruleId: string,
+  reason: string,
+): Promise<ExplicitRuleMutationResponse> {
+  const response = await ensureOk(
+    await apiFetch(
+      `/api/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/explicit-rules/${encodeURIComponent(ruleId)}/archive`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason }),
+      },
+    ),
+  )
+  return response.json() as Promise<ExplicitRuleMutationResponse>
+}
+
+/** L2 原子事实条目，支持单条局部替代与冲突挂起。 */
+export interface WikiFact {
+  id: string
+  entity: string
+  attribute: string
+  statement: string
+  status: 'active' | 'superseded' | 'conflict' | 'archived'
+  freshness: string
+  effectiveDate?: string
+  supersedesId?: string
+  supersededBy?: string
+  supersededAt?: string
+  conflictRuleId?: string
+  resolutionNote?: string
+  sourceRefs: WikiSourceRef[]
+  pageId?: string
+  indexGeneration?: string
+  indexedAt?: string
+  createdAt: string
+  updatedAt: string
+}
+
+export interface WikiFactListResponse extends WikiList<WikiFact> {
+  summary: Record<string, number>
+}
+
+export interface WikiFactDetailResponse {
+  fact: WikiFact
+  supersedes?: WikiFact
+  supersededBy?: WikiFact
+  conflictRule?: ExplicitRule
+  missingSources: string[]
+}
+
+/** 分页查询指定知识库的 L2 原子事实列表及状态汇总。 */
+export async function fetchWikiFacts(
+  knowledgeBaseId: string,
+  params?: { status?: string; entity?: string; query?: string; cursor?: string; limit?: number },
+  signal?: AbortSignal,
+): Promise<WikiFactListResponse> {
+  const search = new URLSearchParams()
+  if (params?.status) search.set('status', params.status)
+  if (params?.entity) search.set('entity', params.entity)
+  if (params?.query) search.set('query', params.query)
+  if (params?.cursor) search.set('cursor', params.cursor)
+  if (params?.limit) search.set('limit', String(params.limit))
+  const suffix = search.toString() ? `?${search.toString()}` : ''
+  return wikiRequest<WikiFactListResponse>(knowledgeBaseId, `/facts${suffix}`, 'GET', undefined, signal)
+}
+
+/** 读取单条 L2 原子事实及其覆盖演进链和关联 L1 冲突规则。 */
+export async function fetchWikiFactDetail(
+  knowledgeBaseId: string,
+  factId: string,
+  signal?: AbortSignal,
+): Promise<WikiFactDetailResponse> {
+  return wikiRequest<WikiFactDetailResponse>(knowledgeBaseId, `/facts/${encodeURIComponent(factId)}`, 'GET', undefined, signal)
+}
+
+/** 人工裁决、修正或停用单条 L2 原子事实并同步向量索引。 */
+export async function updateWikiFact(
+  knowledgeBaseId: string,
+  factId: string,
+  payload: {
+    status?: string
+    reason: string
+    statement?: string
+    entity?: string
+    attribute?: string
+    effectiveDate?: string
+  },
+): Promise<{ fact: WikiFact }> {
+  return wikiRequest<{ fact: WikiFact }>(knowledgeBaseId, `/facts/${encodeURIComponent(factId)}`, 'PATCH', payload)
+}
+
+/** 将已验证的活跃 L2 原子事实一键升格为 L1 顶层硬口径。 */
+export async function promoteWikiFact(
+  knowledgeBaseId: string,
+  factId: string,
+  payload?: {
+    module?: string
+    title?: string
+    priority?: number
+    confirmedBy?: string
+    supersedesId?: string
+  },
+): Promise<{ rule: ExplicitRule; fact: WikiFact; created: boolean }> {
+  return wikiRequest<{ rule: ExplicitRule; fact: WikiFact; created: boolean }>(
+    knowledgeBaseId,
+    `/facts/${encodeURIComponent(factId)}/promote`,
+    'POST',
+    payload ?? {},
+  )
 }

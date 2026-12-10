@@ -21,6 +21,7 @@
 @import "./styles/theme-toggle.css";
 @import "./styles/unified-theme.css";
 @import "./styles/workspace-redesign.css";
+@import "./styles/ui-redesign-v2.css";
 
 /* 全页工作区必须覆盖聊天内容，同时保留左侧工作区导航可操作。 */
 .app-workspace {

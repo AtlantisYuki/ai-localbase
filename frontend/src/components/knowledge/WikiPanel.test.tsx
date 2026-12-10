@@ -1,7 +1,20 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
 import WikiPanel, { formatWikiTime, wikiAutomationMessage, wikiFailureMessage, wikiStatusLabel, WikiJobList } from './WikiPanel'
-import { fetchWikiChanges, fetchWikiPageForEdit, setApiAccessToken, wikiRequest } from '../../services/api'
+import ExplicitRulesTab from './ExplicitRulesTab'
+import WikiFactsTab from './WikiFactsTab'
+import {
+  archiveExplicitRule,
+  fetchExplicitRules,
+  fetchWikiChanges,
+  fetchWikiFacts,
+  fetchWikiPageForEdit,
+  promoteWikiFact,
+  setApiAccessToken,
+  updateWikiFact,
+  upsertExplicitRule,
+  wikiRequest,
+} from '../../services/api'
 
 afterEach(() => { vi.unstubAllGlobals(); setApiAccessToken('') })
 
@@ -142,5 +155,80 @@ describe('整理任务恢复入口', () => {
       expect(html).not.toContain('重试失败阶段')
       expect(html).toContain(wikiStatusLabel(status))
     }
+  })
+})
+
+describe('L1 顶层硬口径与 L2 原子事实视图', () => {
+  it('在文库导航中暴露顶层硬口径与原子事实页签并完整翻译新状态', () => {
+    const html = renderToStaticMarkup(<WikiPanel knowledgeBaseId="kb-test" knowledgeBaseName="产品手册" documents={[]} libraryPicker={<select aria-label="当前知识库" />} onUploadFiles={() => {}} />)
+    expect(html).toContain('顶层硬口径')
+    expect(html).toContain('原子事实')
+    expect(wikiStatusLabel('active')).toBe('生效中')
+    expect(wikiStatusLabel('superseded')).toBe('已被替代')
+    expect(wikiStatusLabel('conflict')).toBe('待裁决冲突')
+    expect(wikiStatusLabel('archived')).toBe('已归档')
+    expect(wikiStatusLabel('explicit-rule-conflict')).toBe('与顶层硬口径冲突')
+  })
+
+  it('独立渲染权威规则与 AI 要点清单管理面板', () => {
+    const rulesHtml = renderToStaticMarkup(<ExplicitRulesTab knowledgeBaseId="kb-test" sourceDocuments={[]} formatTime={formatWikiTime} />)
+    expect(rulesHtml).toContain('权威规则')
+    expect(rulesHtml).toContain('新增规则')
+    expect(rulesHtml).toContain('aria-label="规则状态"')
+
+    const factsHtml = renderToStaticMarkup(
+      <WikiFactsTab
+        knowledgeBaseId="kb-test"
+        pendingCount={11}
+        canCompile
+        onCompileAll={() => {}}
+        onOpenSources={() => {}}
+        onOpenJobs={() => {}}
+        statusLabel={wikiStatusLabel}
+        formatTime={formatWikiTime}
+      />,
+    )
+    expect(factsHtml).toContain('AI 要点清单')
+    expect(factsHtml).toContain('有冲突')
+    expect(factsHtml).toContain('已被新版取代')
+    expect(factsHtml).toContain('让 AI 学习待处理文件（11 份）')
+    expect(factsHtml).toContain('去「原始文件」挑选')
+    expect(factsHtml).toContain('查看后台任务')
+    expect(wikiStatusLabel('skipped')).toBe('已跳过')
+  })
+
+  it('L1/L2 API 封装使用正确路径、HTTP 方法与鉴权头', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ knowledgeBaseId: 'kb-4', items: [], total: 0 })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ knowledgeBaseId: 'kb-4', rule: { id: 'rule-1' }, created: true }), { status: 201 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ knowledgeBaseId: 'kb-4', rule: { id: 'rule-1' }, created: false })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ knowledgeBaseId: 'kb-4', rule: { id: 'rule-1', status: 'archived' } })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ items: [], total: 0, nextCursor: '', summary: {} })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ fact: { id: 'fact-1', status: 'active' } })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ rule: { id: 'rule-2' }, fact: { id: 'fact-1' }, created: true }), { status: 201 }))
+    vi.stubGlobal('fetch', fetchMock)
+    setApiAccessToken('tok-123')
+
+    await fetchExplicitRules('kb-4', { status: 'active', module: '对外接口' })
+    await upsertExplicitRule('kb-4', { title: '编号脱敏', rule: '仅返回后 4 位' })
+    await upsertExplicitRule('kb-4', { id: 'rule-1', title: '编号脱敏', rule: '修订正文' })
+    await archiveExplicitRule('kb-4', 'rule-1', '已下线')
+    await fetchWikiFacts('kb-4', { status: 'conflict', entity: '对外接口' })
+    await updateWikiFact('kb-4', 'fact-1', { status: 'active', reason: '人工确认' })
+    await promoteWikiFact('kb-4', 'fact-1', { module: '对外接口', title: '编号脱敏' })
+
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/knowledge-bases/kb-4/explicit-rules?status=active&module=%E5%AF%B9%E5%A4%96%E6%8E%A5%E5%8F%A3')
+    expect(fetchMock.mock.calls[0][1].headers.get('Authorization')).toBe('Bearer tok-123')
+    expect(fetchMock.mock.calls[1][0]).toBe('/api/knowledge-bases/kb-4/explicit-rules')
+    expect(fetchMock.mock.calls[1][1].method).toBe('POST')
+    expect(fetchMock.mock.calls[2][0]).toBe('/api/knowledge-bases/kb-4/explicit-rules/rule-1')
+    expect(fetchMock.mock.calls[2][1].method).toBe('PUT')
+    expect(fetchMock.mock.calls[3][0]).toBe('/api/knowledge-bases/kb-4/explicit-rules/rule-1/archive')
+    expect(fetchMock.mock.calls[3][1].method).toBe('POST')
+    expect(fetchMock.mock.calls[4][0]).toBe('/api/knowledge-bases/kb-4/wiki/facts?status=conflict&entity=%E5%AF%B9%E5%A4%96%E6%8E%A5%E5%8F%A3')
+    expect(fetchMock.mock.calls[5][0]).toBe('/api/knowledge-bases/kb-4/wiki/facts/fact-1')
+    expect(fetchMock.mock.calls[5][1].method).toBe('PATCH')
+    expect(fetchMock.mock.calls[6][0]).toBe('/api/knowledge-bases/kb-4/wiki/facts/fact-1/promote')
+    expect(fetchMock.mock.calls[6][1].method).toBe('POST')
   })
 })

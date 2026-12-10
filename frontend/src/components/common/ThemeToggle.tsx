@@ -16,7 +16,12 @@ export const resolveInitialTheme = (savedTheme: string | null, prefersDark: bool
 export const getNextTheme = (theme: AppTheme): AppTheme =>
   theme === 'light' ? 'dark' : 'light'
 
-const ThemeToggle = () => {
+interface ThemeToggleProps {
+  /** rail 模式渲染与 68px 主导航一致的 54×48 垂直图文按钮，杜绝与旧样式冲突。 */
+  variant?: 'rail' | 'icon'
+}
+
+const ThemeToggle = ({ variant = 'icon' }: ThemeToggleProps) => {
   const [theme, setTheme] = useState<AppTheme>(() => {
     if (typeof window === 'undefined') return 'light'
     return resolveInitialTheme(
@@ -31,6 +36,23 @@ const ThemeToggle = () => {
   }, [theme])
 
   const nextTheme = getNextTheme(theme)
+
+  if (variant === 'rail') {
+    return (
+      <button
+        type="button"
+        className="v2-rail-btn"
+        onClick={() => setTheme(nextTheme)}
+        aria-label={`切换到${nextTheme === 'dark' ? '暗色' : '亮色'}模式`}
+        title={`切换到${nextTheme === 'dark' ? '暗色' : '亮色'}模式`}
+      >
+        <span className="v2-rail-icon-wrap">
+          <AppIcon name={theme === 'light' ? 'moon' : 'sun'} size={18} />
+        </span>
+        <span className="v2-rail-label">{theme === 'light' ? '暗色' : '亮色'}</span>
+      </button>
+    )
+  }
 
   return (
     <button

@@ -3,7 +3,7 @@ import AccessTokenGate from './components/AccessTokenGate'
 import type { AccessTokenGateFeedback } from './components/AccessTokenGate'
 import ChatArea from './components/ChatArea'
 import Sidebar from './components/Sidebar'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   apiFetch,
   cancelIndexJob,
@@ -647,36 +647,64 @@ function App() {
   const [isAccessGateSubmitting, setIsAccessGateSubmitting] = useState(false)
   const [isEntryReady, setIsEntryReady] = useState(false)
 
-  const loadOperationLogs = async (filters = operationLogFilters) => {
+  const operationLogFiltersRef = useRef<OperationLogFilters>(operationLogFilters)
+  const operationLogAbortRef = useRef<AbortController | null>(null)
+  const operationLogSeqRef = useRef(0)
+
+  useEffect(() => {
+    operationLogFiltersRef.current = operationLogFilters
+  }, [operationLogFilters])
+
+  const loadOperationLogs = useCallback(async (filters?: OperationLogFilters) => {
+    const activeFilters = filters ?? operationLogFiltersRef.current
+    operationLogAbortRef.current?.abort()
+    const controller = new AbortController()
+    operationLogAbortRef.current = controller
+    const seq = ++operationLogSeqRef.current
     setIsOperationLogLoading(true)
     setOperationLogError(null)
     try {
       const params = new URLSearchParams()
       params.set('limit', '50')
       params.set('offset', '0')
-      if (filters.knowledgeBaseId) params.set('knowledgeBaseId', filters.knowledgeBaseId)
-      if (filters.operation) params.set('operation', filters.operation)
-      if (filters.status) params.set('status', filters.status)
-      if (filters.source) params.set('source', filters.source)
+      if (activeFilters.knowledgeBaseId) params.set('knowledgeBaseId', activeFilters.knowledgeBaseId)
+      if (activeFilters.operation) params.set('operation', activeFilters.operation)
+      if (activeFilters.status) params.set('status', activeFilters.status)
+      if (activeFilters.source) params.set('source', activeFilters.source)
 
-      const response = await apiFetch(`/api/operation-logs?${params.toString()}`)
+      const response = await apiFetch(`/api/operation-logs?${params.toString()}`, {
+        signal: controller.signal,
+      })
       if (!response.ok) {
         throw new Error(await extractErrorMessage(response))
       }
-      setOperationLogs((await response.json()) as OperationLogListResponse)
+      const nextLogs = (await response.json()) as OperationLogListResponse
+      if (seq === operationLogSeqRef.current && !controller.signal.aborted) {
+        setOperationLogs(nextLogs)
+      }
     } catch (error) {
+      if (controller.signal.aborted || seq !== operationLogSeqRef.current) {
+        return
+      }
       const message =
         error instanceof Error ? error.message : '加载操作日志失败，请稍后重试。'
       setOperationLogError(message)
     } finally {
-      setIsOperationLogLoading(false)
+      if (seq === operationLogSeqRef.current && !controller.signal.aborted) {
+        setIsOperationLogLoading(false)
+      }
     }
-  }
+  }, [])
 
-  const handleOperationLogFiltersChange = (filters: OperationLogFilters) => {
+  const handleOperationLogFiltersChange = useCallback((filters: OperationLogFilters) => {
+    operationLogFiltersRef.current = filters
     setOperationLogFilters(filters)
     void loadOperationLogs(filters)
-  }
+  }, [loadOperationLogs])
+
+  const handleRefreshOperationLogs = useCallback(() => {
+    void loadOperationLogs(operationLogFiltersRef.current)
+  }, [loadOperationLogs])
 
   const loadConversationDetail = async (conversationId: string): Promise<Conversation> => {
     const response = await apiFetch(`/api/conversations/${conversationId}`)
@@ -2341,7 +2369,6 @@ function App() {
       const next = !prev
       if (next) {
         setIsSettingsOpen(false)
-        void loadOperationLogs(operationLogFilters)
       }
       return next
     })
@@ -2416,7 +2443,7 @@ function App() {
         isOperationLogLoading={isOperationLogLoading}
         operationLogError={operationLogError}
         onOperationLogFiltersChange={handleOperationLogFiltersChange}
-        onRefreshOperationLogs={() => loadOperationLogs(operationLogFilters)}
+        onRefreshOperationLogs={handleRefreshOperationLogs}
       />
       <ChatArea
         sidebarOpen={sidebarOpen}

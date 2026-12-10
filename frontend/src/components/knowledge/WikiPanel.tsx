@@ -3,13 +3,15 @@ import type { DocumentItem, KnowledgeBaseFileUploadState } from '../../App'
 import { downloadWiki, wikiRequest, type WikiBatchResult, type WikiChange, type WikiIssue, type WikiJob, type WikiList, type WikiOverview, type WikiPage, type WikiPageContent, type WikiSourceContent, type WikiSourceRef } from '../../services/api'
 import MarkdownRenderer from '../chat/LazyMarkdownRenderer'
 import AppIcon from '../common/AppIcon'
+import ExplicitRulesTab from './ExplicitRulesTab'
+import WikiFactsTab from './WikiFactsTab'
 import WikiPageEditor from './WikiPageEditor'
 import '../../styles/wiki.css'
 
 /** 整理和页面状态的中文说明，保留未知状态便于诊断新版本。 */
 export function wikiStatusLabel(value: string): string {
-  const labels: Record<string, string> = { queued: '排队中', running: '整理中', succeeded: '已完成', failed: '失败', partial: '部分完成', needs_split: '超限待恢复', canceled: '已取消', fresh: '有效', stale: '来源已更新', 'missing-source': '来源已删除', topic: '主题', decision: '决策', 'source-summary': '资料摘要', question: '待核实', open: '待处理', resolved: '已解决', dismissed: '已忽略', completed: '完成', unavailable: '未完成', not_requested: '未请求' }
-  const steps: Record<string, string> = { read_sources: '读取资料', extract: '提取事实', plan: '整理内容', validate: '校验证据', publish: '保存修订', index: '建立索引', finalize: '完成', structure: '结构检查', semantic: '语义检查', 'broken-link': '链接失效', orphan: '缺少入链', 'stale-source': '来源版本过期', 'duplicate-title': '标题重复', 'suspected-contradiction': '疑似矛盾', 'unsupported-claim': '证据不足' }
+  const labels: Record<string, string> = { queued: '排队中', running: '整理中', succeeded: '已完成', failed: '失败', partial: '部分完成', needs_split: '超限待恢复', canceled: '已取消', fresh: '有效', stale: '来源已更新', 'missing-source': '来源已删除', topic: '主题', decision: '决策', 'source-summary': '资料摘要', question: '待核实', open: '待处理', resolved: '已解决', dismissed: '已忽略', completed: '完成', unavailable: '未完成', not_requested: '未请求', active: '生效中', archived: '已归档', superseded: '已被替代', conflict: '待裁决冲突', skipped: '已跳过' }
+  const steps: Record<string, string> = { read_sources: '读取资料', extract: '提取事实', plan: '整理内容', validate: '校验证据', publish: '保存修订', index: '建立索引', finalize: '完成', structure: '结构检查', semantic: '语义检查', 'broken-link': '链接失效', orphan: '缺少入链', 'stale-source': '来源版本过期', 'duplicate-title': '标题重复', 'suspected-contradiction': '疑似矛盾', 'unsupported-claim': '证据不足', 'explicit-rule-conflict': '与顶层硬口径冲突' }
   return labels[value] ?? steps[value] ?? value
 }
 
@@ -165,7 +167,9 @@ export default function WikiPanel({ knowledgeBaseId, knowledgeBaseName, document
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [busy, setBusy] = useState(false)
-  const [view, setView] = useState<'read' | 'sources' | 'jobs' | 'issues'>('read')
+  const [view, setView] = useState<'read' | 'rules' | 'facts' | 'sources' | 'jobs' | 'issues'>('read')
+  const [focusRuleId, setFocusRuleId] = useState<string | null>(null)
+  const [focusFactId, setFocusFactId] = useState<string | null>(null)
   const [sourceQuery, setSourceQuery] = useState('')
   const [directoryOpen, setDirectoryOpen] = useState(false)
   const fileInput = useRef<HTMLInputElement>(null)
@@ -235,6 +239,18 @@ export default function WikiPanel({ knowledgeBaseId, knowledgeBaseName, document
   // 派生知识页不出现在原始资料选择中；搜索不改变已选资料。
   const sourceDocuments = documents.filter((doc) => doc.kind !== 'wiki')
   const visibleSources = sourceDocuments.filter((doc) => doc.name.toLocaleLowerCase().includes(sourceQuery.toLocaleLowerCase()))
+  const rulesTag = overview?.currentRulesVersion ? `v${overview.currentRulesVersion}` : 'v4'
+  const canCompile = Boolean(overview?.enabled && overview?.autoCompileReady)
+  const pendingCount = overview?.pendingCount ?? 0
+  const pendingSourceIds = sourceDocuments
+    .filter((doc) => {
+      const state = overview?.sourceStates?.[doc.id]
+      return state === 'pending' || state === 'failed'
+    })
+    .map((doc) => doc.id)
+  const skippedSourceCount = sourceDocuments.filter((doc) => overview?.sourceStates?.[doc.id] === 'skipped').length
+  const validSourceCount = Math.max(0, sourceDocuments.length - skippedSourceCount)
+  const compileAllPending = () => void act(() => startBatch([]), '已提交全部待编译资料，可在「整理任务」查看实时编译进度。')
 
   const hasFilters = Boolean(query || pageType || freshness)
 
@@ -273,6 +289,16 @@ export default function WikiPanel({ knowledgeBaseId, knowledgeBaseName, document
           setFreshness('')
           setPageCursor('')
         }}><AppIcon name="book" size={17} />文库首页<span>{overview?.counts.pages ?? '—'}</span></button>
+        <button className={view === 'rules' ? 'is-active' : ''} onClick={() => {
+          setFocusRuleId(null)
+          setView('rules')
+          setDirectoryOpen(false)
+        }}><AppIcon name="key" size={17} />顶层硬口径<span>{overview?.counts.explicitRules ?? '—'}</span></button>
+        <button className={view === 'facts' ? 'is-active' : ''} onClick={() => {
+          setFocusFactId(null)
+          setView('facts')
+          setDirectoryOpen(false)
+        }}><AppIcon name="zap" size={17} />原子事实<span>{overview?.counts.factsActive ?? '—'}</span>{(overview?.counts.factsConflict ?? 0) > 0 && <i className="wiki-conflict-dot" aria-label="存在待裁决事实冲突" />}</button>
         <button className={view === 'sources' ? 'is-active' : ''} onClick={() => {
           setView('sources')
           setDirectoryOpen(false)
@@ -339,20 +365,40 @@ export default function WikiPanel({ knowledgeBaseId, knowledgeBaseName, document
       </details>}
       {error && <p className="wiki-error wiki-feedback" role="alert">{error}</p>}
       {notice && <p className="wiki-notice wiki-feedback" role="status">{notice}</p>}
-      {batchResult && <div className="wiki-feedback" role="status"><strong>批量处理结果：{batchResult.items.length} 份资料</strong><ul>{batchResult.items.map((item) => <li key={item.documentId}>{item.name}：{item.error || wikiStatusLabel(item.status)}</li>)}</ul><p>排队中的任务尚未完成，请在整理任务中查看结果。</p></div>}
+      {batchResult && <div className="wiki-feedback" role="status"><div className="wiki-feedback-header"><strong>批量编译回执：共 {batchResult.items.length} 份资料</strong><button type="button" onClick={() => setView('jobs')}>前往「整理任务」查看进度</button></div><ul>{batchResult.items.map((item) => <li key={item.documentId}>{item.name}：{item.error || wikiStatusLabel(item.status)}</li>)}</ul><p>排队中的任务正在后台编译，请点击上方按钮在「整理任务」查看实时进度。</p></div>}
       {uploadState && <p className="wiki-feedback" role="status">正在上传：{uploadState.currentFileName}。{wikiAutomationMessage(overview)}</p>}
 
       <div className="wiki-content">
         {view === 'read' && (pageId ? <WikiPageViewer key={`${pageId}-${pageRevision}`} knowledgeBaseId={knowledgeBaseId} pageId={pageId} initialRevision={pageRevision} showHistory onSaved={() => void act(refresh)} onClose={() => openPage(null)} /> : <>
-          <div className="wiki-home-heading"><span className="wiki-eyebrow">KNOWLEDGE WIKI</span><h2>{knowledgeBaseName} 的知识文库</h2><p>让零散资料成为相互关联、随时可查的知识。</p></div>
-          <div className="wiki-overview-strip"><span><strong>{overview?.counts.pages ?? '—'}</strong> 知识页</span><span><strong>{sourceDocuments.length}</strong> 原始资料</span><span><strong>{overview?.pendingCount ?? '—'}</strong> 待整理</span><span><strong>{overview?.counts.stale ?? '—'}</strong> 来源失效</span></div>
+          <div className="wiki-home-heading"><span className="wiki-eyebrow">KNOWLEDGE WIKI</span><h2>{knowledgeBaseName} 的知识文库</h2><p>以 L1 顶层硬口径锁死零幻觉底线，以 L2 原子事实追踪局部演进，以 L3 原始资料留存完整证据。</p></div>
+          <div className="wiki-overview-strip"><span><strong>{overview?.counts.explicitRules ?? '—'}</strong> 顶层硬口径</span><span><strong>{overview?.counts.factsActive ?? '—'}</strong> 活跃事实{(overview?.counts.factsConflict ?? 0) > 0 ? `（${overview?.counts.factsConflict} 待裁决）` : ''}</span><span><strong>{overview?.counts.pages ?? '—'}</strong> 知识页</span><span><strong>{sourceDocuments.length}</strong> 原始资料</span><span><strong>{overview?.pendingCount ?? '—'}</strong> 待编译</span><span><strong>{overview?.counts.stale ?? '—'}</strong> 来源失效</span></div>
+          {overview && sourceDocuments.length > 0 && <section className="wiki-compile-bar" aria-label="快捷编译入口">
+            <div className="wiki-compile-bar-copy">
+              <strong>{pendingCount > 0 ? `有 ${pendingCount} 份有效资料待按 ${rulesTag} 规则编译` : running ? '后台编译任务执行中' : `当前 ${validSourceCount} 份有效资料已按 ${rulesTag} 编译完成`}</strong>
+              <span>{pendingCount > 0
+                ? `一键编译将自动提炼知识页与 L2 原子事实${skippedSourceCount > 0 ? `，${skippedSourceCount} 份施工/测试过程稿将自动跳过` : ''}。`
+                : running
+                  ? '页面正在自动轮询任务状态，编译完成后知识页与原子事实会自动刷新。'
+                  : '如需补充或重编指定文档，可点击右侧按钮进入「原始资料」勾选编译。'}</span>
+            </div>
+            <div className="wiki-compile-bar-actions">
+              {pendingCount > 0 && <button type="button" className="wiki-primary" disabled={busy || !canCompile} onClick={compileAllPending}><AppIcon name="sparkles" size={16} />一键编译待处理资料（{pendingCount} 份）</button>}
+              <button type="button" onClick={() => setView('sources')}><AppIcon name="file" size={15} />选择资料编译</button>
+              {(running || overview.jobs.length > 0) && <button type="button" onClick={() => setView('jobs')}><AppIcon name="clock" size={15} />查看编译进度</button>}
+            </div>
+          </section>}
           {!overview && !error && <p className="wiki-loading" role="status">正在读取知识文库…</p>}
           {overview && !overview.counts.pages && !hasFilters ? <section className="wiki-welcome">
             <div className="wiki-book-mark"><AppIcon name="book" size={42} /></div>
-            <span className="wiki-eyebrow">从第一份资料开始</span>
+            <span className="wiki-eyebrow">{pendingCount > 0 ? `已有 ${pendingCount} 份待编译资料` : '从第一份资料开始'}</span>
             <h3>资料放进来，知识串起来。</h3>
-            <p>上传文档，或选择库中已有的资料。整理后，主题、决策与资料摘要会出现在左侧目录中。</p>
-            <div className="wiki-welcome-actions"><button className="wiki-primary" disabled={Boolean(uploadState)} onClick={() => fileInput.current?.click()}><AppIcon name="upload" size={16} />上传第一份资料</button><button onClick={() => setView('sources')}>从已有资料开始 <AppIcon name="chevronRight" size={16} /></button></div>
+            <p>上传文档，或直接编译库中已有的原始资料。编译完成后，主题知识页与 L2 原子事实会自动沉淀到对应页签中。</p>
+            <div className="wiki-welcome-actions">
+              {pendingCount > 0 && <button type="button" className="wiki-primary" disabled={busy || !canCompile} onClick={compileAllPending}><AppIcon name="sparkles" size={16} />一键编译待处理资料（{pendingCount} 份）</button>}
+              <button type="button" className={pendingCount > 0 ? '' : 'wiki-primary'} disabled={Boolean(uploadState)} onClick={() => fileInput.current?.click()}><AppIcon name="upload" size={16} />{sourceDocuments.length > 0 ? '继续上传资料' : '上传第一份资料'}</button>
+              <button type="button" onClick={() => setView('sources')}>选择资料编译 <AppIcon name="chevronRight" size={16} /></button>
+              <button type="button" onClick={() => setView('rules')}><AppIcon name="key" size={16} />管理顶层硬口径</button>
+            </div>
             <p className="wiki-welcome-hint">{wikiAutomationMessage(overview)}</p>
           </section> : overview && <section className="wiki-page-index">
             <div className="wiki-section-heading"><h3>{hasFilters ? '筛选结果' : '浏览知识页'}</h3><span>{pages.total} 页</span></div>
@@ -362,22 +408,56 @@ export default function WikiPanel({ knowledgeBaseId, knowledgeBaseName, document
           <div className="wiki-guide"><div><span>01 / 收集</span><h3>上传原始资料</h3><p>支持 TXT、Markdown、PDF、CSV 和 XLSX，也可通过 MCP 上传文本资料。</p></div><div><span>02 / 整理</span><h3>形成关联知识</h3><p>默认开启自动整理，未配置第三方模型则跳过；已有资料可批量选择补整理，每份资料独立排队。</p></div><div><span>03 / 使用</span><h3>阅读与追溯</h3><p>查看知识页、历史修订和原始出处；通过内容体检发现过期来源与疑点。</p></div></div>
         </>)}
 
+        {view === 'rules' && (
+          <ExplicitRulesTab
+            knowledgeBaseId={knowledgeBaseId}
+            sourceDocuments={sourceDocuments}
+            focusRuleId={focusRuleId}
+            onChanged={() => void refresh()}
+            formatTime={formatWikiTime}
+          />
+        )}
+
+        {view === 'facts' && (
+          <WikiFactsTab
+            knowledgeBaseId={knowledgeBaseId}
+            focusFactId={focusFactId}
+            pendingCount={pendingCount}
+            canCompile={canCompile}
+            compileBusy={busy}
+            onCompileAll={compileAllPending}
+            onOpenSources={() => setView('sources')}
+            onOpenJobs={() => setView('jobs')}
+            onChanged={() => void refresh()}
+            onOpenRule={(ruleId) => {
+              setFocusRuleId(ruleId)
+              setView('rules')
+            }}
+            statusLabel={wikiStatusLabel}
+            formatTime={formatWikiTime}
+          />
+        )}
+
         {view === 'sources' && <>
-          <div className="wiki-section-heading"><div><span className="wiki-eyebrow">SOURCES</span><h2>原始资料</h2><p>知识的出处都保留在这里。选择已有资料，开始整理成知识页。</p></div><span>{sourceDocuments.length} 份</span></div>
-          <div className="wiki-source-help"><AppIcon name="info" size={20} /><div><strong>{wikiAutomationMessage(overview)}</strong><p>选择资料后点击“整理所选资料”，完成情况可在“整理任务”查看。</p><details><summary>上传与接入说明</summary><p>历史资料需手动补整理；上传成功不代表整理完成。通过 MCP 上传文本时指定知识库 ID：<code>{knowledgeBaseId}</code>。</p></details></div></div>
-          <div className="wiki-toolbar wiki-source-actions"><label className="wiki-search"><AppIcon name="search" size={16} /><input aria-label="搜索原始资料" placeholder="搜索资料名称…" value={sourceQuery} onChange={(event) => setSourceQuery(event.target.value)} /></label><span>已选 {selected.length} 份</span><button disabled={busy || !visibleSources.length} onClick={() => {
+          <div className="wiki-section-heading"><div><span className="wiki-eyebrow">SOURCES &amp; COMPILE</span><h2>原始资料与编译入口</h2><p>勾选需要编译的资料，按 {rulesTag} 规则提炼知识页与 L2 原子事实；施工与测试过程稿默认自动跳过，避免污染业务事实。</p></div><span>有效事实源 {validSourceCount} 份{skippedSourceCount > 0 ? ` · 过程稿跳过 ${skippedSourceCount} 份` : ''}</span></div>
+          <div className="wiki-source-help"><AppIcon name="info" size={20} /><div><strong>{wikiAutomationMessage(overview)}</strong><p>点击“一键编译全部待处理资料”将按每份资料独立排队执行；也可手动勾选单份或多份资料后点击“编译所选资料”，进度请在“整理任务”查看。</p><details><summary>上传与接入说明</summary><p>规则升级或历史资料补编译均可通过此处一键触发；上传成功不代表编译完成。通过 MCP 上传文本时指定知识库 ID：<code>{knowledgeBaseId}</code>。</p></details></div></div>
+          <div className="wiki-toolbar wiki-source-actions"><label className="wiki-search"><AppIcon name="search" size={16} /><input aria-label="搜索原始资料" placeholder="搜索资料名称…" value={sourceQuery} onChange={(event) => setSourceQuery(event.target.value)} /></label><span>已选 {selected.length} 份</span><button type="button" disabled={busy || !pendingSourceIds.length} onClick={() => setSelected(pendingSourceIds)}>全选待编译（{pendingSourceIds.length}）</button><button type="button" disabled={busy || !visibleSources.length} onClick={() => {
             // 全选只补充当前筛选结果，不丢弃用户在其他筛选下已选的资料。
             setSelected((current) => [...new Set([...current, ...visibleSources.map((doc) => doc.id)])])
-          }}>全选筛选结果</button><button disabled={busy || !selected.length} onClick={() => setSelected([])}>取消选择</button><button className="wiki-primary" disabled={busy || !overview?.enabled || !overview.autoCompileReady || selected.length === 0} onClick={() => void act(() => startBatch(selected))}><AppIcon name="sparkles" size={16} />整理所选资料</button><button disabled={busy || !overview?.enabled || !overview.autoCompileReady || !overview.pendingCount} onClick={() => void act(() => startBatch([]))}>一键整理本库待处理资料</button></div>
+          }}>全选筛选结果</button><button type="button" disabled={busy || !selected.length} onClick={() => setSelected([])}>取消选择</button><button type="button" className="wiki-primary" disabled={busy || !canCompile || selected.length === 0} onClick={() => void act(() => startBatch(selected), '已提交所选资料的编译任务，可在「整理任务」查看进度。')}><AppIcon name="sparkles" size={16} />编译所选资料</button><button type="button" className={selected.length === 0 && pendingCount > 0 ? 'wiki-primary' : ''} disabled={busy || !canCompile || !pendingCount} onClick={compileAllPending}><AppIcon name="zap" size={15} />一键编译全部待处理资料（{pendingCount} 份）</button></div>
           <div className="wiki-source-list">{visibleSources.map((doc) => {
             const status = overview?.sourceStates?.[doc.id]
             let label = '状态读取中'
             if (status === 'succeeded') {
-              label = '已整理'
+              label = `已按 ${rulesTag} 编译`
             } else if (status === 'failed') {
-              label = '待整理 · 上次失败'
+              label = '待编译 · 上次失败'
             } else if (status === 'pending') {
-              label = '待整理'
+              label = '待编译'
+            } else if (status === 'skipped') {
+              label = '过程稿自动跳过'
+            } else if (status === 'running') {
+              label = '编译中'
             } else if (status) {
               label = wikiStatusLabel(status)
             }
@@ -400,9 +480,19 @@ export default function WikiPanel({ knowledgeBaseId, knowledgeBaseName, document
           setIssueCursor('')
         }}>{['open', 'resolved', 'dismissed', ''].map((value) => <option key={value} value={value}>{value ? wikiStatusLabel(value) : '全部问题'}</option>)}</select></div>
           {!overview?.enabled && <p className="wiki-muted">请先开启自动整理，再运行内容体检。</p>}
-          {issues.items.map((issue) => <article className="wiki-issue" key={issue.id}><strong>{wikiStatusLabel(issue.type)} · {wikiStatusLabel(issue.status)}</strong><p>{issue.reason}</p><div className="wiki-toolbar">{issue.pageIds.map((id) => <button key={id} onClick={() => {
-          openPage(id)
-        }}>查看关联页</button>)}{issue.status === 'open' ? <><button disabled={busy} onClick={() => handleIssue(issue, 'resolved')}>标记解决</button><button disabled={busy} onClick={() => handleIssue(issue, 'dismissed')}>忽略</button></> : <button disabled={busy} onClick={() => handleIssue(issue, 'open')}>重新打开</button>}</div></article>)}
+          {issues.items.map((issue) => <article className="wiki-issue" key={issue.id}>
+            <div className="wiki-memory-card-title">
+              <span className="wiki-status-pill" data-status={issue.severity === 'high' || issue.type === 'explicit-rule-conflict' ? 'conflict' : issue.status}>{wikiStatusLabel(issue.type)}</span>
+              <strong>{wikiStatusLabel(issue.status)}</strong>
+            </div>
+            <p>{issue.reason}</p>
+            <div className="wiki-toolbar">
+              {(issue.pageIds ?? []).map((id) => <button key={id} onClick={() => { openPage(id) }}>查看关联页 {id}</button>)}
+              {(issue.factIds ?? []).map((id) => <button key={id} onClick={() => { setFocusFactId(id); setView('facts') }}>查看关联事实 {id}</button>)}
+              {(issue.ruleIds ?? []).map((id) => <button key={id} onClick={() => { setFocusRuleId(id); setView('rules') }}>查看关联硬口径 {id}</button>)}
+              {issue.status === 'open' ? <><button disabled={busy} onClick={() => handleIssue(issue, 'resolved')}>标记解决</button><button disabled={busy} onClick={() => handleIssue(issue, 'dismissed')}>忽略</button></> : <button disabled={busy} onClick={() => handleIssue(issue, 'open')}>重新打开</button>}
+            </div>
+          </article>)}
           {issues.items.length === 0 && <div className="wiki-simple-empty"><AppIcon name="check" size={32} /><h3>暂无符合条件的问题</h3><p>体检覆盖范围以任务结果为准，尚未检查不代表没有问题。</p></div>}
           <div className="wiki-pagination">{issueCursor && <button onClick={() => setIssueCursor('')}>问题首页</button>}{issues.nextCursor && <button onClick={() => setIssueCursor(issues.nextCursor)}>下一页问题</button>}</div>
         </>}

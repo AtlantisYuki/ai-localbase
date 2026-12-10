@@ -11,10 +11,12 @@ const attentionStatuses = ['failed', 'partial', 'needs_split'] as const
  * 全库整理工作台：全量统计、按库钻取、状态筛选与分页，复用已有失败重试接口。
  * 轮询串行执行，离开页面或变更筛选时取消旧读取；读取失败停止轮询，保留上次快照并明确标记。
  */
-export default function WikiProgressPage({ initialKnowledgeBaseId = '', onClose }: {
-  /** 从文库进入时定位该库，从主导航进入时显示全部库。 */
+export default function WikiProgressPage({ initialKnowledgeBaseId = '', backLabel = '返回知识库', onClose }: {
+  /** 从单库工作台进入时定位该库，从全站入口进入时显示全部库。 */
   initialKnowledgeBaseId?: string
-  /** 返回会话工作区。 */
+  /** 返回按钮文案与无障碍标签。 */
+  backLabel?: string
+  /** 返回知识库工作台。 */
   onClose: () => void
 }) {
   const [selectedId, setSelectedId] = useState(initialKnowledgeBaseId)
@@ -259,7 +261,7 @@ export default function WikiProgressPage({ initialKnowledgeBaseId = '', onClose 
       <div className="wiki-progress-header-actions">
         <label><input type="checkbox" checked={autoRefresh} onChange={(event) => setAutoRefresh(event.target.checked)} />自动刷新</label>
         <button disabled={loading || retrying} onClick={() => setRefreshVersion((version) => version + 1)}><AppIcon name="refresh" size={16} />刷新</button>
-        <button aria-label="返回聊天" title="返回聊天" onClick={onClose}><AppIcon name="chevronLeft" size={18} /></button>
+        <button aria-label={backLabel} title={backLabel} onClick={onClose}><AppIcon name="chevronLeft" size={18} />{backLabel}</button>
       </div>
     </header>
 

@@ -41,11 +41,15 @@ export default function MessageCitations({ metadata }: { metadata?: ChatMessageM
   if (sources.length === 0 && !metadata?.citationSupport) return null
   return <section className="message-citations" aria-label="引用证据">
     {metadata?.citationSupport && <p role="status">词法辅助检查：{metadata.citationSupport.summary}</p>}
-    {sources.map(([key, source]) => <details key={key}>
-      <summary>{source.documentName || source.documentId}{source.chunkIndex ? ` · 第 ${source.chunkIndex} 块` : ''}</summary>
-      <blockquote>{source.citationSnippet || source.snippet || source.quote || '该来源未返回片段，请打开文档核对。'}</blockquote>
-      <button type="button" disabled={loading} onClick={() => void openSource(source)}>查看原文与分块</button>
-    </details>)}
+    {sources.map(([key, source]) => {
+      const kindBadge = source.kind === 'explicit_rule' ? '[权威规则] ' : source.kind === 'fact' ? '[AI 要点] ' : ''
+      const isOriginalDoc = source.kind !== 'explicit_rule' && source.kind !== 'fact'
+      return <details key={key}>
+        <summary>{kindBadge}{source.documentName || source.documentId}{isOriginalDoc && source.chunkIndex ? ` · 第 ${source.chunkIndex} 块` : ''}</summary>
+        <blockquote>{source.citationSnippet || source.snippet || source.quote || '该来源未返回片段，请打开文档核对。'}</blockquote>
+        {isOriginalDoc && <button type="button" disabled={loading} onClick={() => void openSource(source)}>查看原文与分块</button>}
+      </details>
+    })}
     <DocumentDetailDialog detail={detail} loading={loading} error={error} reindexing={false} onClose={() => { requestID.current++; setLoading(false); setDetail(null); setError(null) }} />
   </section>
 }

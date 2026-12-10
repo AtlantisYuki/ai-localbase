@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { renderToStaticMarkup } from 'react-dom/server'
 import type { AppConfig } from '../../App'
 import { testChatModel } from '../../services/api'
-import { getSettingsConfigFingerprint, hasSettingsConfigChanges, validateSettingsConfig } from './SettingsPanel'
+import SettingsPanel, { getSettingsConfigFingerprint, hasSettingsConfigChanges, validateSettingsConfig } from './SettingsPanel'
 
 afterEach(() => { vi.unstubAllGlobals() })
 
@@ -81,5 +82,23 @@ describe('SettingsPanel draft state', () => {
     draft.chat.temperature = baseline.chat.temperature
 
     expect(hasSettingsConfigChanges(baseline, draft)).toBe(false)
+  })
+
+  it('展示名副其实的四分类设置中心（模型服务 / 学习引擎 / 外部接入 / 维护与日志）', () => {
+    const html = renderToStaticMarkup(
+      <SettingsPanel
+        config={createConfig()}
+        initialTab="learning"
+        onClose={() => {}}
+        onSaveConfig={async (next) => next}
+      />,
+    )
+    expect(html).toContain('模型服务')
+    expect(html).toContain('学习引擎')
+    expect(html).toContain('外部接入')
+    expect(html).toContain('维护与日志')
+    expect(html).toContain('同时处理任务数')
+    expect(html).toContain('单次模型思考超时')
+    expect(html).toContain('各知识库自动学习')
   })
 })

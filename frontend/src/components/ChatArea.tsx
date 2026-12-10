@@ -65,13 +65,16 @@ const ChatArea = ({
 
   const canSend = inputValue.trim().length > 0 && !(enforceSingleFlight && isGlobalGenerating)
   const hasMessages = activeConversation.messages.length > 0
+  const sourceFileCount = selectedKnowledgeBase
+    ? selectedKnowledgeBase.documents.filter((doc) => doc.kind !== 'wiki').length
+    : 0
   const scopeText = selectedDocument
-    ? `文档问答：${selectedDocument.name}`
+    ? `正在基于文档「${selectedDocument.name}」回答`
     : selectedKnowledgeBase
-      ? `知识库问答：${selectedKnowledgeBase.name}`
+      ? `正在基于知识库「${selectedKnowledgeBase.name}」回答（共 ${sourceFileCount} 份文件）`
       : knowledgeBases.length > 0
-        ? (activeConversation.knowledgeScope === 'all' ? '全部知识库' : '普通聊天，不检索知识库')
-        : '未选择知识库'
+        ? (activeConversation.knowledgeScope === 'all' ? `正在基于全部 ${knowledgeBases.length} 个知识库回答` : '自由聊天（不查知识库）')
+        : '自由聊天（尚未创建知识库）'
 
   // 输入框根据内容增长到六行，避免固定大输入区占用主要阅读空间。
   useEffect(() => {
@@ -134,7 +137,7 @@ const ChatArea = ({
                 onChange={handleKnowledgeBaseChange}
                 disabled={isLoading}
               >
-                <option value="__none__">普通聊天（不检索）</option>
+                <option value="__none__">自由聊天（不查知识库）</option>
                 <option value={ALL_KNOWLEDGE_BASES_VALUE}>
                   {knowledgeBases.length > 0 ? '全部知识库' : '全部知识库（当前为空）'}
                 </option>

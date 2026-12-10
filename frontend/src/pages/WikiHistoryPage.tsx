@@ -54,7 +54,7 @@ export default function WikiHistoryPage({ knowledgeBases, onOpenPage, onClose, o
   return <section className="wiki-history-page app-workspace" aria-label="全部整理历史">
     <header className="wiki-topbar">
       <div><h2>全部知识库的整理历史</h2><p>按发布时间查看整理成果，点击记录阅读当时的内容。</p></div>
-      <div className="wiki-topbar-actions"><button onClick={onOpenProgress}>查看整理任务</button><button onClick={onClose}><AppIcon name="chevronLeft" size={16} />返回 Wiki</button></div>
+      <div className="wiki-topbar-actions"><button onClick={onOpenProgress}>全站编译队列</button><button onClick={onClose}><AppIcon name="chevronLeft" size={16} />返回知识库</button></div>
     </header>
     <div className="wiki-history-content">
       <div className="wiki-history-filters">
