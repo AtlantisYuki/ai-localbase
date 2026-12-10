@@ -124,11 +124,17 @@ func TestWikiExportUsesShanghaiTime(t *testing.T) {
 	}
 }
 
-// TestWikiLintPartialAndIssueLifecycle 验证结构结果不会因语义模型失败丢失，处理状态按版本保存。
+// TestWikiLintPartialAndIssueLifecycle 验证结构结果不会因语义模型失败丢失，处理状态按版本保存，且独立专题页不报无入链噪点。
 func TestWikiLintPartialAndIssueLifecycle(t *testing.T) {
 	s, id, _ := wikiFixture(t, func(model.ChatCompletionRequest) (string, int) { return "", 503 })
-	ids, err := s.publishWikiPlan(id, "", model.WikiPlan{Pages: []model.WikiPageChange{{Title: "待核实", PageType: "question", Markdown: "需要更多证据"}}})
+	ids, err := s.publishWikiPlan(id, "", model.WikiPlan{Pages: []model.WikiPageChange{
+		{Key: "main", Title: "待核实", PageType: "question", Markdown: "需要更多证据", Links: []string{"target"}},
+		{Key: "target", Title: "将被删除的目标页", PageType: "question", Markdown: "临时目标"},
+	}})
 	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DeleteDocument(id, ids[1]); err != nil {
 		t.Fatal(err)
 	}
 	job, _, err := s.StartWikiJob(id, model.WikiJobRequest{Kind: "lint", RequestKey: "lint-1", Semantic: true})
@@ -144,13 +150,13 @@ func TestWikiLintPartialAndIssueLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	issues := result["items"].([]model.WikiIssue)
-	if len(issues) != 1 || issues[0].Type != "orphan" {
+	if len(issues) != 1 || issues[0].Type != "broken-link" {
 		t.Fatalf("issues: %+v", issues)
 	}
 	if _, err = s.UpdateWikiIssue(id, issues[0].ID, "dismissed", ""); err == nil {
 		t.Fatal("empty reason accepted")
 	}
-	if _, err = s.UpdateWikiIssue(id, issues[0].ID, "dismissed", "此页作为入口独立维护"); err != nil {
+	if _, err = s.UpdateWikiIssue(id, issues[0].ID, "dismissed", "此链接暂不修复"); err != nil {
 		t.Fatal(err)
 	}
 	job, _, err = s.StartWikiJob(id, model.WikiJobRequest{Kind: "lint", RequestKey: "lint-2"})
@@ -206,5 +212,62 @@ func TestWikiToolContract(t *testing.T) {
 	result2, status2, err2 := s.CallWikiTool("wiki_get", map[string]any{"knowledgeBaseId": id})
 	if err2 != nil || status2 != 200 || result2["enabled"] != true {
 		t.Fatalf("get (underscore): %v %d %v", result2, status2, err2)
+	}
+}
+
+// TestPruneOrphanWikiIssuesOnDeleteAndLint 验证删除知识页或运行体检后自动清理孤儿历史问题，同时保留关联存活事实的问题。
+func TestPruneOrphanWikiIssuesOnDeleteAndLint(t *testing.T) {
+	s, kbID, _ := wikiFixture(t, func(model.ChatCompletionRequest) (string, int) { return `{"pages":[]}`, 200 })
+	pageIDs, err := s.publishWikiPlan(kbID, "", model.WikiPlan{
+		Pages: []model.WikiPageChange{{Title: "待删专题页", PageType: "question", Markdown: "临时页面"}},
+	})
+	if err != nil || len(pageIDs) != 1 {
+		t.Fatalf("publishWikiPlan: ids=%v err=%v", pageIDs, err)
+	}
+	pageID := pageIDs[0]
+	if err := s.commitWikiChange(kbID, func(kb *model.KnowledgeBase) error {
+		kb.Wiki.Facts = append(kb.Wiki.Facts, model.WikiFact{
+			ID:        "fact-keep",
+			Entity:    "编号",
+			Attribute: "脱敏",
+			Statement: "仅返回后 4 位",
+			Status:    WikiFactStatusActive,
+			Freshness: "fresh",
+		})
+		kb.Wiki.Issues = []model.WikiIssue{
+			{ID: "issue-deleted-page", Type: "broken-link", PageIDs: []string{"wiki-missing-old"}, Status: "open", Reason: "旧页已删"},
+			{ID: "issue-legacy-orphan", Type: "orphan", PageIDs: []string{pageID}, Status: "open", Reason: "没有其他知识页链接到本页"},
+			{ID: "issue-live-page", Type: "broken-link", PageIDs: []string{pageID}, Status: "open", Reason: "链接目标不存在"},
+			{ID: "issue-live-fact", Type: "missing-source", FactIDs: []string{"fact-keep"}, Status: "open", Reason: "事实来源异常"},
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 读取接口立即忽略指向已删页面的僵尸问题，只暴露仍存活的 2 条。
+	overview, err := s.WikiOverview(kbID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	counts := overview["counts"].(map[string]int)
+	if counts["issues"] != 2 {
+		t.Fatalf("expected 2 live open issues before delete, got %d", counts["issues"])
+	}
+
+	// 删除知识页时同步持久化清理孤儿问题。
+	if _, err := s.DeleteDocument(kbID, pageID); err != nil {
+		t.Fatalf("DeleteDocument(%s): %v", pageID, err)
+	}
+	kbAfterDelete, err := s.WikiSnapshot(kbID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(kbAfterDelete.Wiki.Issues) != 1 || kbAfterDelete.Wiki.Issues[0].ID != "issue-live-fact" {
+		t.Fatalf("expected only issue-live-fact kept after page delete, got %+v", kbAfterDelete.Wiki.Issues)
+	}
+	issuesResp, err := s.WikiIssues(kbID, "open", 0, 20)
+	if err != nil || issuesResp["total"] != 1 {
+		t.Fatalf("expected 1 open issue after delete, got %+v err=%v", issuesResp, err)
 	}
 }

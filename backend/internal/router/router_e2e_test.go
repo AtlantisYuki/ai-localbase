@@ -543,7 +543,7 @@ func TestRouterDeleteDocumentRemovesMarkdownArchive(t *testing.T) {
 		_, _ = io.WriteString(w, `{"result":{"collections":[],"config":{"params":{"vectors":{"size":8,"distance":"Cosine"}}}},"status":"ok"}`)
 	}))
 	defer qdrantHTTP.Close()
-	serverConfig := model.ServerConfig{QdrantURL: qdrantHTTP.URL, QdrantVectorSize: 8}
+	serverConfig := model.ServerConfig{QdrantURL: qdrantHTTP.URL, QdrantVectorSize: 8, StagingDir: filepath.Join(t.TempDir(), "staging")}
 	concurrentService := service.NewAppService(service.NewQdrantService(serverConfig), service.NewAppStateStore(""), nil, serverConfig)
 	concurrentKB := concurrentService.ListKnowledgeBases()[0].ID
 	concurrentService.AddDocument(concurrentKB, model.Document{ID: "doc-remove", KnowledgeBaseID: concurrentKB})
@@ -1314,8 +1314,12 @@ func TestMCPToolsListReturnsExpectedTools(t *testing.T) {
 		"conversation_list",
 		"conversation_get",
 		"job_get",
+		"explicit_rule_list",
+		"explicit_rule_upsert",
+		"explicit_rule_archive",
 		"wiki_get", "wiki_configure", "wiki_ingest", "wiki_lint", "wiki_job_get", "wiki_job_retry",
 		"wiki_page_list", "wiki_page_get", "wiki_source_get", "wiki_capture", "wiki_issue_list", "wiki_issue_update",
+		"wiki_fact_list", "wiki_fact_get", "wiki_fact_update", "wiki_fact_promote",
 	}
 
 	// /mcp 严格返回标准 MCP 字段（name / description / inputSchema）且工具名不含点号。
@@ -2791,6 +2795,7 @@ func newTestRouterWithAccessTokenAndService(t *testing.T, accessToken string) (*
 	serverConfig := model.ServerConfig{
 		Port:                   "0",
 		UploadDir:              uploadDir,
+		StagingDir:             filepath.Join(t.TempDir(), "staging"),
 		OperationLogFile:       filepath.Join(t.TempDir(), "operation-logs.db"),
 		QdrantURL:              qdrantHTTP.URL,
 		AccessToken:            accessToken,
@@ -3356,5 +3361,150 @@ func TestWikiTimeoutConfigAPI(t *testing.T) {
 	response = performRequest(t, engine, http.MethodGet, "/api/config", nil, "")
 	if err := json.Unmarshal(response.Body.Bytes(), &cfg); err != nil || cfg.Wiki.ModelTimeoutSeconds != 300 {
 		t.Fatalf("saved timeout not returned: %s", response.Body)
+	}
+}
+
+// TestExplicitRulesAndWikiFactsHTTPAndMCPE2E 端到端验证 L1 顶层硬口径与 L2 原子事实的 HTTP/MCP 接口、
+// 检索置顶返回与对话系统提示词最高优先级注入。
+func TestExplicitRulesAndWikiFactsHTTPAndMCPE2E(t *testing.T) {
+	var capturedSystemPrompt string
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/embeddings") {
+			var req struct {
+				Input []string `json:"input"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			data := make([]any, 0, len(req.Input))
+			for i := range req.Input {
+				vec := make([]float64, 8)
+				vec[0] = 1
+				data = append(data, map[string]any{"index": i, "embedding": vec})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+			return
+		}
+		var chatReq model.ChatCompletionRequest
+		_ = json.NewDecoder(r.Body).Decode(&chatReq)
+		if len(chatReq.Messages) > 0 && chatReq.Messages[0].Role == "system" {
+			capturedSystemPrompt = chatReq.Messages[0].Content
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":    "chatcmpl-test",
+			"model": "mock-chat",
+			"choices": []any{map[string]any{
+				"index":   0,
+				"message": map[string]any{"role": "assistant", "content": "根据顶层现行硬口径，开放平台接口账号编号仅返回后 4 位脱敏值。"},
+			}},
+		})
+	}))
+	defer mockLLM.Close()
+
+	engine, app, _, cleanup := newTestRouterWithAccessTokenAndService(t, "secret-token")
+	defer cleanup()
+
+	cfg := app.GetConfig()
+	cfg.Chat = model.ChatConfig{Provider: "openai-compatible", BaseURL: mockLLM.URL, Model: "mock-chat"}
+	cfg.Embedding = model.EmbeddingConfig{Provider: "openai-compatible", BaseURL: mockLLM.URL, Model: "mock-embed"}
+	if _, err := app.UpdateConfig(model.ConfigUpdateRequest{Chat: cfg.Chat, Embedding: cfg.Embedding}); err != nil {
+		t.Fatalf("update config: %v", err)
+	}
+
+	kbID := app.ListKnowledgeBases()[0].ID
+
+	// 1. HTTP 创建 L1 顶层硬口径
+	createResp := performAuthorizedJSONRequest(t, engine, http.MethodPost, "/api/knowledge-bases/"+kbID+"/explicit-rules", map[string]any{
+		"module":        "开放接口",
+		"title":         "编号脱敏口径",
+		"rule":          "开放平台接口账号编号仅返回后 4 位脱敏值，禁止返回明文。",
+		"priority":      10,
+		"effectiveDate": "2026-11-06",
+		"confirmedBy":   "user",
+	}, "secret-token")
+	if createResp.Code != http.StatusCreated {
+		t.Fatalf("create explicit rule failed: %d %s", createResp.Code, createResp.Body.String())
+	}
+	var createBody struct {
+		Rule model.ExplicitRule `json:"rule"`
+	}
+	decodeJSONResponse(t, createResp.Body.Bytes(), &createBody)
+	if createBody.Rule.ID == "" {
+		t.Fatalf("missing rule id: %s", createResp.Body.String())
+	}
+
+	// 2. MCP explicit_rule_list 验证回读
+	callMCP := func(id int, name string, args map[string]any) map[string]any {
+		t.Helper()
+		resp := performAuthorizedJSONRequest(t, engine, http.MethodPost, "/mcp", map[string]any{
+			"jsonrpc": "2.0",
+			"id":      id,
+			"method":  "tools/call",
+			"params":  map[string]any{"name": name, "arguments": args},
+		}, "secret-token")
+		if resp.Code != http.StatusOK {
+			t.Fatalf("mcp %s http %d: %s", name, resp.Code, resp.Body.String())
+		}
+		var rpc struct {
+			Result struct {
+				StructuredContent map[string]any `json:"structuredContent"`
+			} `json:"result"`
+			Error *model.JSONRPCError `json:"error"`
+		}
+		decodeJSONResponse(t, resp.Body.Bytes(), &rpc)
+		if rpc.Error != nil {
+			t.Fatalf("mcp %s rpc error: %+v", name, *rpc.Error)
+		}
+		return rpc.Result.StructuredContent
+	}
+
+	listRes := callMCP(1, "explicit_rule_list", map[string]any{"knowledgeBaseId": kbID})
+	if items, _ := listRes["items"].([]any); len(items) != 1 {
+		t.Fatalf("expected 1 explicit rule via MCP, got %#v", listRes)
+	}
+
+	// 3. MCP knowledge_base_search 自动携带本库 L1 explicitRules
+	searchRes := callMCP(2, "knowledge_base_search", map[string]any{
+		"knowledgeBaseId": kbID,
+		"query":           "编号脱敏",
+		"scope":           "fact",
+	})
+	if rules, _ := searchRes["explicitRules"].([]any); len(rules) != 1 {
+		t.Fatalf("expected explicitRules returned alongside search results, got %#v", searchRes)
+	}
+
+	// 4. MCP chat_ask 强制置顶注入 L1 顶层硬口径与冲突仲裁顺序
+	askRes := callMCP(3, "chat_ask", map[string]any{
+		"knowledgeBaseId": kbID,
+		"message":         "开放平台接口账号编号如何返回？",
+	})
+	if !strings.Contains(capturedSystemPrompt, "顶层现行硬口径（Explicit 强约束）") || !strings.Contains(capturedSystemPrompt, "冲突仲裁顺序") || !strings.Contains(capturedSystemPrompt, "仅返回后 4 位脱敏值") {
+		t.Fatalf("expected L1 explicit rule injected into system prompt, got: %s", capturedSystemPrompt)
+	}
+	if rules, _ := askRes["explicitRules"].([]any); len(rules) != 1 {
+		t.Fatalf("expected chat_ask to return explicitRules metadata, got %#v", askRes)
+	}
+
+	// 5. MCP explicit_rule_archive 归档后不再注入
+	archiveRes := callMCP(4, "explicit_rule_archive", map[string]any{
+		"knowledgeBaseId": kbID,
+		"ruleId":          createBody.Rule.ID,
+		"reason":          "测试归档",
+	})
+	if ruleMap, _ := archiveRes["rule"].(map[string]any); ruleMap["status"] != "archived" {
+		t.Fatalf("expected archived status, got %#v", archiveRes)
+	}
+	listAfterArchive := callMCP(5, "explicit_rule_list", map[string]any{"knowledgeBaseId": kbID})
+	if items, _ := listAfterArchive["items"].([]any); len(items) != 0 {
+		t.Fatalf("expected 0 active rules after archive, got %#v", listAfterArchive)
+	}
+
+	// 6. HTTP /wiki/facts 与 MCP wiki_fact_list 可用且返回摘要
+	factsHTTP := performAuthorizedJSONRequest(t, engine, http.MethodGet, "/api/knowledge-bases/"+kbID+"/wiki/facts", nil, "secret-token")
+	if factsHTTP.Code != http.StatusOK {
+		t.Fatalf("wiki facts http list failed: %d %s", factsHTTP.Code, factsHTTP.Body.String())
+	}
+	factsMCP := callMCP(6, "wiki_fact_list", map[string]any{"knowledgeBaseId": kbID})
+	if _, ok := factsMCP["summary"].(map[string]any); !ok {
+		t.Fatalf("expected summary counts in wiki_fact_list, got %#v", factsMCP)
 	}
 }

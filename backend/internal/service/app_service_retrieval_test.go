@@ -255,11 +255,11 @@ func TestSelectWithRetrievalPolicyEnforcesWikiQuotaAndLineageDedup(t *testing.T)
 	// 低相关 Wiki（低于 topSourceScore * 0.65）不应被强行塞入 auto 结果，
 	// 而高相关且与原文几乎逐字重合的 Wiki 在两阶段选择下不应被 MMR 饿死。
 	guardedCandidates := []RetrievedChunk{
-		{DocumentChunk: DocumentChunk{DocumentID: "doc-55", Kind: "source", Text: "对外员工查询接口 app_id 鉴权 开放岗位 完整规范段落", Index: 0}, Score: 0.90},
-		{DocumentChunk: DocumentChunk{DocumentID: "doc-55", Kind: "source", Text: "对外员工查询接口 app_id 鉴权 开放岗位 实施说明段落", Index: 1}, Score: 0.86},
-		{DocumentChunk: DocumentChunk{DocumentID: "wiki-174", Kind: "wiki", SourceRefs: []model.WikiSourceRef{{DocumentID: "doc-55"}}, Text: "对外员工查询接口 app_id 鉴权 开放岗位 完整规范段落", Index: 0}, Score: 0.83},
+		{DocumentChunk: DocumentChunk{DocumentID: "doc-55", Kind: "source", Text: "开放目录查询接口 client_id 鉴权 开放分组 完整规范段落", Index: 0}, Score: 0.90},
+		{DocumentChunk: DocumentChunk{DocumentID: "doc-55", Kind: "source", Text: "开放目录查询接口 client_id 鉴权 开放分组 实施说明段落", Index: 1}, Score: 0.86},
+		{DocumentChunk: DocumentChunk{DocumentID: "wiki-174", Kind: "wiki", SourceRefs: []model.WikiSourceRef{{DocumentID: "doc-55"}}, Text: "开放目录查询接口 client_id 鉴权 开放分组 完整规范段落", Index: 0}, Score: 0.83},
 		{DocumentChunk: DocumentChunk{DocumentID: "wiki-irrelevant", Kind: "wiki", SourceRefs: []model.WikiSourceRef{{DocumentID: "doc-999"}}, Text: "完全无关的食堂报销制度说明", Index: 0}, Score: 0.40},
-		{DocumentChunk: DocumentChunk{DocumentID: "doc-70", Kind: "source", Text: "对外员工查询接口新增工号字段 2026-11-06 变更说明", Index: 0}, Score: 0.75},
+		{DocumentChunk: DocumentChunk{DocumentID: "doc-70", Kind: "source", Text: "开放目录查询接口新增编号字段 2026-11-06 变更说明", Index: 0}, Score: 0.75},
 	}
 	guardedSelected := selectWithRetrievalPolicy(guardedCandidates, 4, 2, RetrievalScopeAuto, false)
 	hasWiki174 := false
@@ -297,6 +297,7 @@ func TestNormalizeRetrievalScopeAndExtractDocumentDate(t *testing.T) {
 		{"auto", RetrievalScopeAuto, true},
 		{"SOURCE", RetrievalScopeSource, true},
 		{"wiki", RetrievalScopeWiki, true},
+		{"FACT", RetrievalScopeFact, true},
 		{"invalid", "", false},
 	} {
 		got, err := NormalizeRetrievalScope(tc.in)
@@ -308,10 +309,10 @@ func TestNormalizeRetrievalScopeAndExtractDocumentDate(t *testing.T) {
 		}
 	}
 
-	if got := extractDocumentDate("20261125-hr-对外接口调用方开放岗位-summary.md", "2026-12-08T01:00:00Z"); got != "2026-11-25" {
+	if got := extractDocumentDate("20261125-api-调用方开放分组-summary.md", "2026-12-08T01:00:00Z"); got != "2026-11-25" {
 		t.Fatalf("compact filename date mismatch: %q", got)
 	}
-	if got := extractDocumentDate("对外员工查询接口（2026-09-22）", "2026-12-08T01:00:00Z"); got != "2026-09-22" {
+	if got := extractDocumentDate("开放目录查询接口（2026-09-22）", "2026-12-08T01:00:00Z"); got != "2026-09-22" {
 		t.Fatalf("iso title date mismatch: %q", got)
 	}
 	if got := extractDocumentDate("readme.md", "2026-11-06T16:11:38Z"); got != "2026-11-06" {
@@ -322,31 +323,79 @@ func TestNormalizeRetrievalScopeAndExtractDocumentDate(t *testing.T) {
 		t.Fatalf("expected wiki_rules.md v3 to define current/history sections and concise citation policy")
 	}
 
-	if got := classifyWikiSourceRole("20261106-hr-对外接口工号-002-施工文档.md"); got != "process" {
+	if got := classifyWikiSourceRole("20261106-api-编号规范-002-施工文档.md"); got != "process" {
 		t.Fatalf("expected 002-施工文档 to be process, got %q", got)
 	}
-	if got := classifyWikiSourceRole("20261106-hr-对外接口工号-003-测试文档.md"); got != "process" {
+	if got := classifyWikiSourceRole("20261106-api-编号规范-003-测试文档.md"); got != "process" {
 		t.Fatalf("expected 003-测试文档 to be process, got %q", got)
 	}
-	if got := classifyWikiSourceRole("20261106-hr-对外接口工号-knowledge.md"); got != "knowledge" {
+	if got := classifyWikiSourceRole("20261106-api-编号规范-knowledge.md"); got != "knowledge" {
 		t.Fatalf("expected knowledge doc to be knowledge, got %q", got)
 	}
-	if got := classifyWikiSourceRole("20261106-hr-对外接口工号-summary.md"); got != "summary" {
+	if got := classifyWikiSourceRole("20261106-api-编号规范-summary.md"); got != "summary" {
 		t.Fatalf("expected summary to be summary, got %q", got)
 	}
-	if got := classifyWikiSourceRole("20261106-hr-对外接口工号-001-设计文档.md"); got != "design" {
+	if got := classifyWikiSourceRole("20261106-api-编号规范-001-设计文档.md"); got != "design" {
 		t.Fatalf("expected 001-设计文档 to be design, got %q", got)
 	}
 	if got := classifyWikiSourceRole("退款规则.md"); got != "reference" {
 		t.Fatalf("expected normal doc to be reference, got %q", got)
 	}
-	if !shouldSkipAutoWikiSource(model.Document{ID: "doc-68", Name: "20261106-hr-对外接口工号-002-施工文档.md"}) {
+	if !shouldSkipAutoWikiSource(model.Document{ID: "doc-68", Name: "20261106-api-编号规范-002-施工文档.md"}) {
 		t.Fatal("expected process doc to skip auto wiki compilation")
 	}
 	if !shouldSkipAutoWikiSource(model.Document{ID: "wiki-94", Name: "旧孤儿知识页"}) {
 		t.Fatal("expected legacy orphan wiki-* doc without Wiki metadata to skip auto wiki compilation")
 	}
-	if shouldSkipAutoWikiSource(model.Document{ID: "doc-70", Name: "20261106-hr-对外接口工号-summary.md"}) {
+	if shouldSkipAutoWikiSource(model.Document{ID: "doc-70", Name: "20261106-api-编号规范-summary.md"}) {
 		t.Fatal("expected summary doc to remain eligible for auto wiki compilation")
+	}
+}
+
+func TestThreeTierRetrievalPolicyAndQdrantFilters(t *testing.T) {
+	// 1. Qdrant filter 校验：source 排除 wiki 与 fact；fact 仅匹配 fact
+	srcFilter := buildQdrantFilter("", RetrievalScopeSource)
+	mustNot, ok := srcFilter["must_not"].([]map[string]any)
+	if !ok || len(mustNot) != 2 {
+		t.Fatalf("expected source filter must_not to exclude wiki and fact, got %#v", srcFilter)
+	}
+	factFilter := buildQdrantFilter("", RetrievalScopeFact)
+	must, ok := factFilter["must"].([]map[string]any)
+	if !ok || len(must) != 1 {
+		t.Fatalf("expected fact filter must document_kind=fact, got %#v", factFilter)
+	}
+
+	// 2. 三层自动配额：fact + wiki + source 协同召回，distilled 不得饿死原文且共享来源血缘
+	candidates := []RetrievedChunk{
+		{DocumentChunk: DocumentChunk{DocumentID: "fact-1", Kind: "fact", FactEntity: "开放平台接口", FactAttribute: "编号脱敏", SourceRefs: []model.WikiSourceRef{{DocumentID: "doc-70"}}, Text: "账号编号仅返回后 4 位脱敏值。"}, Score: 0.91},
+		{DocumentChunk: DocumentChunk{DocumentID: "fact-2", Kind: "fact", FactEntity: "开放平台接口", FactAttribute: "鉴权方式", SourceRefs: []model.WikiSourceRef{{DocumentID: "doc-52"}}, Text: "接口采用 Header Token 鉴权。"}, Score: 0.87},
+		{DocumentChunk: DocumentChunk{DocumentID: "fact-dup", Kind: "fact", FactEntity: "开放平台接口", FactAttribute: "编号脱敏", SourceRefs: []model.WikiSourceRef{{DocumentID: "doc-71"}}, Text: "重复属性应被实体属性去重拦截。"}, Score: 0.85},
+		{DocumentChunk: DocumentChunk{DocumentID: "wiki-1", Kind: "wiki", SourceRefs: []model.WikiSourceRef{{DocumentID: "doc-55"}}, Text: "开放平台接口常青专题页总览。"}, Score: 0.86},
+		{DocumentChunk: DocumentChunk{DocumentID: "doc-70", Kind: "source", Text: "20261106 编号脱敏详细实现与字段清单。"}, Score: 0.90},
+		{DocumentChunk: DocumentChunk{DocumentID: "doc-52", Kind: "source", Text: "20250510 鉴权头格式与错误码说明。"}, Score: 0.84},
+		{DocumentChunk: DocumentChunk{DocumentID: "doc-55", Kind: "source", Text: "20260922 开放分组字段映射表。"}, Score: 0.82},
+		{DocumentChunk: DocumentChunk{DocumentID: "doc-80", Kind: "source", Text: "20261201 限流与重试策略详述。"}, Score: 0.80},
+	}
+
+	selected := selectWithRetrievalPolicy(candidates, 6, 2, RetrievalScopeAuto, false)
+	if len(selected) != 6 {
+		t.Fatalf("expected 6 selected chunks, got %d", len(selected))
+	}
+	factCount, wikiCount, sourceCount := 0, 0, 0
+	for _, item := range selected {
+		switch item.Kind {
+		case "fact":
+			factCount++
+			if item.DocumentID == "fact-dup" {
+				t.Fatalf("duplicate (entity, attribute) fact should not be selected alongside higher-scored fact-1")
+			}
+		case "wiki":
+			wikiCount++
+		default:
+			sourceCount++
+		}
+	}
+	if factCount != 2 || wikiCount != 1 || sourceCount < 3 {
+		t.Fatalf("expected balanced 3-tier mix (fact=2, wiki=1, source>=3), got fact=%d wiki=%d source=%d", factCount, wikiCount, sourceCount)
 	}
 }

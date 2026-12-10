@@ -554,6 +554,9 @@ func citationSourceMatchesScope(source map[string]string, knowledgeBaseID, docum
 	if knowledgeBaseID = strings.TrimSpace(knowledgeBaseID); knowledgeBaseID != "" && strings.TrimSpace(source["knowledgeBaseId"]) != knowledgeBaseID {
 		return false
 	}
+	if strings.TrimSpace(source["kind"]) == "explicit_rule" {
+		return true
+	}
 	if documentID = strings.TrimSpace(documentID); documentID != "" && strings.TrimSpace(source["documentId"]) != documentID {
 		return false
 	}

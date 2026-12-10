@@ -24,15 +24,41 @@ type wikiSourceSegment struct {
 	text string // 本次需覆盖的连续原文，按Unicode字符切分。
 }
 
+// wikiExtractedEvidence 表示长文分段提取后带服务端编号的逐字证据条目。
+type wikiExtractedEvidence struct {
+	EvidenceID string `json:"evidenceId"` // 服务端分配的证据编号，供规划阶段直接引用并回填逐字原文。
+	Claim      string `json:"claim"`
+	Quote      string `json:"quote"`
+}
+
 // wikiSourceInput 保留每段事实的资料身份与业务时间轴，允许长文分批综合而不截断内容。
 type wikiSourceInput struct {
-	DocumentID   string `json:"documentId"`             // 原始资料身份，多个连续事实段可属于同一资料。
-	Checksum     string `json:"checksum"`               // 本任务固定的来源版本。
-	Name         string `json:"name"`                   // 供整理模型理解资料用途的名称。
-	DocumentDate string `json:"documentDate,omitempty"` // 业务/文档日期（YYYY-MM-DD），用于多版本覆盖排序。
-	UploadedAt   string `json:"uploadedAt,omitempty"`   // 文档上传时间，作为同日排序与溯源补充。
-	SourceRole   string `json:"sourceRole,omitempty"`   // 资料角色：summary/design/reference/process。
-	Content      string `json:"content"`                // 完整短文或经过精确引文校验的事实段。
+	DocumentID   string                  `json:"documentId"`             // 原始资料身份，多个连续事实段可属于同一资料。
+	Checksum     string                  `json:"checksum"`               // 本任务固定的来源版本。
+	Name         string                  `json:"name"`                   // 供整理模型理解资料用途的名称。
+	DocumentDate string                  `json:"documentDate,omitempty"` // 业务/文档日期（YYYY-MM-DD），用于多版本覆盖排序。
+	UploadedAt   string                  `json:"uploadedAt,omitempty"`   // 文档上传时间，作为同日排序与溯源补充。
+	SourceRole   string                  `json:"sourceRole,omitempty"`   // 资料角色：knowledge/summary/design/reference/process。
+	Content      string                  `json:"content,omitempty"`      // 完整短文正文；长文分段后改由 Evidences 提供结构化证据。
+	Evidences    []wikiExtractedEvidence `json:"evidences,omitempty"`    // 长文分段提取的带编号逐字证据列表。
+}
+
+func (s wikiSourceInput) searchText() string {
+	if len(s.Evidences) == 0 {
+		return s.Content
+	}
+	var builder strings.Builder
+	if s.Content != "" {
+		builder.WriteString(s.Content)
+		builder.WriteByte('\n')
+	}
+	for _, ev := range s.Evidences {
+		builder.WriteString(ev.Claim)
+		builder.WriteByte('\n')
+		builder.WriteString(ev.Quote)
+		builder.WriteByte('\n')
+	}
+	return builder.String()
 }
 
 // wikiModelText 使用当前任务固定的聊天配置请求模型，并在请求前持久记录预算。
@@ -62,17 +88,40 @@ func (s *AppService) wikiModelText(job *model.WikiJob, config model.ChatModelCon
 	timeout := time.Duration(timeoutSeconds) * time.Second
 	llm := newLLMServiceWithTimeout(timeout, timeout)
 	defer llm.client.CloseIdleConnections()
-	response, err := llm.Chat(model.ChatCompletionRequest{Config: config, SingleAttempt: true, Messages: []model.ChatMessage{{Role: "system", Content: instruction}, {Role: "user", Content: input}}})
-	if err != nil {
-		return "", err
-	}
-	if degraded, _ := response.Metadata["degraded"].(bool); degraded {
-		return "", fmt.Errorf("configured chat model failed: %v", response.Metadata["upstreamError"])
+	var response model.ChatCompletionResponse
+	var err error
+	for dialAttempt := 0; dialAttempt < 3; dialAttempt++ {
+		response, err = llm.Chat(model.ChatCompletionRequest{Config: config, SingleAttempt: true, Messages: []model.ChatMessage{{Role: "system", Content: instruction}, {Role: "user", Content: input}}})
+		if err != nil {
+			return "", err
+		}
+		degraded, _ := response.Metadata["degraded"].(bool)
+		if !degraded {
+			break
+		}
+		upstreamErr := fmt.Sprintf("%v", response.Metadata["upstreamError"])
+		// 仅对尚未建立连接的瞬时网络建连/握手超时退避重连，避免长文多批中途因一次公网闪断作废前序草稿。
+		if dialAttempt < 2 && isWikiTransientDialError(upstreamErr) {
+			timer := time.NewTimer(2 * time.Second)
+			select {
+			case <-s.wikiStop:
+				timer.Stop()
+				return "", fmt.Errorf("wiki service is closing")
+			case <-timer.C:
+			}
+			continue
+		}
+		return "", fmt.Errorf("configured chat model failed: %s", upstreamErr)
 	}
 	if len(response.Choices) == 0 || strings.TrimSpace(response.Choices[0].Message.Content) == "" {
 		return "", fmt.Errorf("model returned empty content")
 	}
 	return response.Choices[0].Message.Content, nil
+}
+
+func isWikiTransientDialError(message string) bool {
+	lower := strings.ToLower(strings.TrimSpace(message))
+	return strings.Contains(lower, "dial tcp") || strings.Contains(lower, "tls handshake timeout")
 }
 
 // parseWikiPlan 检查模型计划的 JSON 结构和问题必填字段，发布时继续校验页面及来源。
@@ -89,12 +138,22 @@ func parseWikiPlan(text string) (model.WikiPlan, error) {
 		return plan, fmt.Errorf("invalid wiki plan: pages must be an array")
 	}
 	for _, issue := range plan.Issues {
-		if !slices.Contains([]string{"broken-link", "orphan", "missing-source", "stale-source", "duplicate-title", "suspected-contradiction", "unsupported-claim"}, issue.Type) || len(issue.PageIDs) == 0 || strings.TrimSpace(issue.Reason) == "" {
-			return plan, fmt.Errorf("invalid wiki plan: issue type, pageIds and reason are required")
+		if !slices.Contains([]string{"broken-link", "orphan", "missing-source", "stale-source", "duplicate-title", "suspected-contradiction", "unsupported-claim", "explicit-rule-conflict"}, issue.Type) || (len(issue.PageIDs) == 0 && len(issue.FactIDs) == 0 && len(issue.RuleIDs) == 0) || strings.TrimSpace(issue.Reason) == "" {
+			return plan, fmt.Errorf("invalid wiki plan: issue type, target ids and reason are required")
 		}
 		for _, id := range issue.PageIDs {
 			if strings.TrimSpace(id) == "" {
 				return plan, fmt.Errorf("invalid wiki plan: issue pageIds must not contain empty values")
+			}
+		}
+		for _, id := range issue.FactIDs {
+			if strings.TrimSpace(id) == "" {
+				return plan, fmt.Errorf("invalid wiki plan: issue factIds must not contain empty values")
+			}
+		}
+		for _, id := range issue.RuleIDs {
+			if strings.TrimSpace(id) == "" {
+				return plan, fmt.Errorf("invalid wiki plan: issue ruleIds must not contain empty values")
 			}
 		}
 	}
@@ -125,6 +184,7 @@ func (s *AppService) compileWiki(job *model.WikiJob, config model.ChatModelConfi
 	// 每段预留提取纠错及综合补读次数，重试继续使用累计计数与已完成提取缓存。
 	sourceBodies := []wikiSourceInput{}
 	job.TotalSegments, job.ProcessedSegments = 0, 0
+	job.TotalBatches, job.ProcessedBatches = 0, 0
 	for _, id := range job.DocumentIDs {
 		document, err := s.GetDocument(kb.ID, id)
 		if err != nil || document.Wiki != nil {
@@ -167,6 +227,7 @@ func (s *AppService) compileWiki(job *model.WikiJob, config model.ChatModelConfi
 	if err := s.saveWikiJob(*job); err != nil {
 		return model.WikiPlan{}, err
 	}
+	evidenceSeq := 0
 	for _, source := range sourceBodies {
 		runes := []rune(source.Content)
 		if len(runes) <= wikiExtractSegmentRunes {
@@ -181,8 +242,25 @@ func (s *AppService) compileWiki(job *model.WikiJob, config model.ChatModelConfi
 			if err != nil {
 				return model.WikiPlan{}, err
 			}
+			var extractedEntries []struct {
+				Claim string `json:"claim"`
+				Quote string `json:"quote"`
+			}
+			if err := json.Unmarshal([]byte(facts), &extractedEntries); err != nil {
+				return model.WikiPlan{}, fmt.Errorf("decode extracted facts: %w", err)
+			}
+			evidences := make([]wikiExtractedEvidence, 0, len(extractedEntries))
+			for _, item := range extractedEntries {
+				evidenceSeq++
+				evidences = append(evidences, wikiExtractedEvidence{
+					EvidenceID: fmt.Sprintf("ev-%d", evidenceSeq),
+					Claim:      item.Claim,
+					Quote:      item.Quote,
+				})
+			}
 			extracted := source
-			extracted.Content = facts
+			extracted.Content = ""
+			extracted.Evidences = evidences
 			sources = append(sources, extracted)
 			job.ProcessedSegments++
 			if err := s.saveWikiJob(*job); err != nil {
@@ -193,12 +271,19 @@ func (s *AppService) compileWiki(job *model.WikiJob, config model.ChatModelConfi
 	// 目录保留全部页面身份，正文优先关联来源、目标页和现有混合检索命中。
 	directory := []map[string]any{}
 	selected := map[string]bool{}
+	semanticFactRank := map[string]int{}
 	if job.TargetPageID != "" {
 		selected[job.TargetPageID] = true
 	}
 	queryNames := []string{}
+	seenQueryNames := map[string]bool{}
 	for _, src := range sources {
-		queryNames = append(queryNames, src.Name)
+		name := strings.TrimSpace(src.Name)
+		if name == "" || seenQueryNames[name] {
+			continue
+		}
+		seenQueryNames[name] = true
+		queryNames = append(queryNames, name)
 	}
 	for _, doc := range kb.Documents {
 		if doc.Wiki == nil {
@@ -211,13 +296,14 @@ func (s *AppService) compileWiki(job *model.WikiJob, config model.ChatModelConfi
 			}
 		}
 		for _, src := range sources {
-			if strings.Contains(src.Content, doc.Name) || strings.Contains(doc.Name, src.Name) {
+			if strings.Contains(src.searchText(), doc.Name) || strings.Contains(doc.Name, src.Name) {
 				selected[doc.ID] = true
 			}
 		}
 	}
 	if s.qdrant != nil && s.qdrant.IsEnabled() && len(queryNames) > 0 {
-		hits, err := s.EvaluateRetrieve(model.ChatCompletionRequest{KnowledgeBaseID: kb.ID, RetrievalScope: RetrievalScopeWiki, Messages: []model.ChatMessage{{Role: "user", Content: strings.Join(queryNames, " ")}}})
+		queryText := strings.Join(queryNames, " ")
+		hits, err := s.EvaluateRetrieve(model.ChatCompletionRequest{KnowledgeBaseID: kb.ID, RetrievalScope: RetrievalScopeWiki, Messages: []model.ChatMessage{{Role: "user", Content: queryText}}})
 		if err != nil {
 			return model.WikiPlan{}, fmt.Errorf("retrieve related wiki pages: %w", err)
 		}
@@ -228,8 +314,20 @@ func (s *AppService) compileWiki(job *model.WikiJob, config model.ChatModelConfi
 				}
 			}
 		}
+		if s.hasIndexedWikiFacts(kb.ID) {
+			factHits, factErr := s.EvaluateRetrieve(model.ChatCompletionRequest{KnowledgeBaseID: kb.ID, RetrievalScope: RetrievalScopeFact, TopK: 24, Messages: []model.ChatMessage{{Role: "user", Content: queryText}}})
+			if factErr == nil {
+				for rank, hit := range factHits {
+					if hit.DocumentID != "" {
+						if _, exists := semanticFactRank[hit.DocumentID]; !exists {
+							semanticFactRank[hit.DocumentID] = rank
+						}
+					}
+				}
+			}
+		}
 	}
-	return s.compileWikiBatches(job, config, kb, sources, directory, selected)
+	return s.compileWikiBatches(job, config, kb, sources, directory, selected, semanticFactRank)
 }
 
 // validateWikiPlanSources 检查模型计划中的证据；发布时仍会在保存锁内再次核验。
@@ -258,7 +356,7 @@ func validateWikiPlanSources(plan model.WikiPlan, documents []model.Document) er
 				return &WikiError{409, "source_changed", fmt.Sprintf("source %q content has changed", ref.DocumentID)}
 			}
 			if strings.TrimSpace(ref.Quote) == "" || !strings.Contains(body, ref.Quote) {
-				return &WikiError{422, "invalid_model_evidence", fmt.Sprintf("source %q quote is not an exact excerpt", ref.DocumentID)}
+				return &WikiError{422, "invalid_model_evidence", fmt.Sprintf("source %q quote is not an exact excerpt (page %q, quote=%q)", ref.DocumentID, strings.TrimSpace(page.Title), truncateWikiErrorSnippet(ref.Quote, 80))}
 			}
 		}
 	}
@@ -399,8 +497,8 @@ func (s *AppService) CaptureWikiAnswer(kbID, conversationID, messageID, targetPa
 	}
 	versions := map[string]string{}
 	for _, ref := range refs {
-		// 范围摘要不是真实引用；旧回答没有校验和与引文时只能保存待核实问题。
-		if ref["kind"] == "wiki" || ref["quote"] == "" || ref["sourceChecksum"] == "" {
+		// 范围摘要、硬口径与衍生事实不是原始资料引用；旧回答没有校验和与引文时只能保存待核实问题。
+		if ref["kind"] == "wiki" || ref["kind"] == "fact" || ref["kind"] == "explicit_rule" || ref["quote"] == "" || ref["sourceChecksum"] == "" {
 			continue
 		}
 		if ref["knowledgeBaseId"] != kbID {
@@ -535,6 +633,10 @@ func resolveWikiExtract(facts, segment string) (string, error) {
 				return "", fmt.Errorf("extraction item %d has invalid source line range", index+1)
 			}
 			entry.Quote = strings.Join(lines[entry.StartLine-1:entry.EndLine], "\n")
+		} else if !strings.Contains(segment, entry.Quote) {
+			if canonical, ok := canonicalizeWikiQuote(segment, entry.Quote); ok {
+				entry.Quote = canonical
+			}
 		}
 		if strings.TrimSpace(entry.Claim) == "" {
 			return "", fmt.Errorf("extraction item %d claim is empty", index+1)

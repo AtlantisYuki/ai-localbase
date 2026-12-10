@@ -29,10 +29,13 @@ const (
 	ragMaxChunksPerDocument        = 2
 	ragMaxWikiChunksInAuto         = 2
 	ragWikiCandidateCapInAuto      = 12
+	ragMaxFactChunksInAuto         = 3
+	ragFactCandidateCapInAuto      = 12
 
 	RetrievalScopeAuto   = "auto"
 	RetrievalScopeSource = "source"
 	RetrievalScopeWiki   = "wiki"
+	RetrievalScopeFact   = "fact"
 
 	rerankVectorWeight  = 0.72
 	rerankKeywordWeight = 0.28
@@ -507,10 +510,16 @@ func syncIDCounterFromState(state *model.AppState) {
 		for _, document := range kb.Documents {
 			util.ObserveID(document.ID)
 		}
-		// 未发布页面的任务 ID 也要参与恢复，防止重启后任务号碰撞。
+		for _, rule := range kb.ExplicitRules {
+			util.ObserveID(rule.ID)
+		}
+		// 未发布页面的任务 ID 与原子事实 ID 也要参与恢复，防止重启后编号碰撞。
 		if kb.Wiki != nil {
 			for _, job := range kb.Wiki.Jobs {
 				util.ObserveID(job.ID)
+			}
+			for _, fact := range kb.Wiki.Facts {
+				util.ObserveID(fact.ID)
 			}
 		}
 	}
@@ -563,6 +572,16 @@ func cloneKnowledgeBases(source map[string]model.KnowledgeBase) map[string]model
 				documents[i].Wiki = &page
 			}
 		}
+		if len(kb.ExplicitRules) > 0 {
+			rules := make([]model.ExplicitRule, len(kb.ExplicitRules))
+			copy(rules, kb.ExplicitRules)
+			for i := range rules {
+				rules[i].SourceDocIDs = append([]string(nil), rules[i].SourceDocIDs...)
+			}
+			kb.ExplicitRules = rules
+		} else if kb.ExplicitRules != nil {
+			kb.ExplicitRules = []model.ExplicitRule{}
+		}
 		if kb.Wiki != nil {
 			wiki := *kb.Wiki
 			wiki.PendingSources = maps.Clone(wiki.PendingSources)
@@ -570,6 +589,7 @@ func cloneKnowledgeBases(source map[string]model.KnowledgeBase) map[string]model
 			for i := range wiki.Jobs {
 				wiki.Jobs[i].DocumentIDs = append([]string(nil), wiki.Jobs[i].DocumentIDs...)
 				wiki.Jobs[i].ChangedPageIDs = append([]string(nil), wiki.Jobs[i].ChangedPageIDs...)
+				wiki.Jobs[i].ChangedFactIDs = append([]string(nil), wiki.Jobs[i].ChangedFactIDs...)
 				wiki.Jobs[i].SourceVersions = maps.Clone(wiki.Jobs[i].SourceVersions)
 				wiki.Jobs[i].BaseRevisions = maps.Clone(wiki.Jobs[i].BaseRevisions)
 				wiki.Jobs[i].Extracts = maps.Clone(wiki.Jobs[i].Extracts)
@@ -577,7 +597,15 @@ func cloneKnowledgeBases(source map[string]model.KnowledgeBase) map[string]model
 			wiki.Issues = append([]model.WikiIssue(nil), wiki.Issues...)
 			for i := range wiki.Issues {
 				wiki.Issues[i].PageIDs = append([]string(nil), wiki.Issues[i].PageIDs...)
+				wiki.Issues[i].FactIDs = append([]string(nil), wiki.Issues[i].FactIDs...)
+				wiki.Issues[i].RuleIDs = append([]string(nil), wiki.Issues[i].RuleIDs...)
 				wiki.Issues[i].SourceRefs = append([]model.WikiSourceRef(nil), wiki.Issues[i].SourceRefs...)
+			}
+			if len(wiki.Facts) > 0 {
+				wiki.Facts = append([]model.WikiFact(nil), wiki.Facts...)
+				for i := range wiki.Facts {
+					wiki.Facts[i].SourceRefs = append([]model.WikiSourceRef(nil), wiki.Facts[i].SourceRefs...)
+				}
 			}
 			kb.Wiki = &wiki
 		}
@@ -1327,6 +1355,14 @@ func (s *AppService) DeleteDocument(knowledgeBaseID, documentID string) (model.D
 				}
 			}
 		}
+		for i := range kb.Wiki.Facts {
+			for _, ref := range kb.Wiki.Facts[i].SourceRefs {
+				if ref.DocumentID == documentID {
+					kb.Wiki.Facts[i].Freshness = "missing-source"
+				}
+			}
+		}
+		pruneOrphanWikiIssues(&kb)
 	}
 	s.state.KnowledgeBases[knowledgeBaseID] = kb
 	s.state.Mu.Unlock()
@@ -1384,14 +1420,14 @@ func (s *AppService) BuildRetrievalContext(req model.ChatCompletionRequest) (str
 	chunks = deduplicateRetrievedChunks(chunks)
 	query := latestUserMessage(req.Messages)
 	contextText, sources := s.rag.BuildContext(chunks)
-	// 带 Wiki 的上下文必须保留逐条原始引文，不能被通用摘要压缩丢失。
-	hasWiki := false
+	// 带 Wiki 或 L2 原子事实的上下文必须保留逐条原始引文，不能被通用摘要压缩丢失。
+	hasDistilled := false
 	for _, chunk := range chunks {
-		if chunk.Kind == "wiki" {
-			hasWiki = true
+		if chunk.Kind == "wiki" || chunk.Kind == "fact" {
+			hasDistilled = true
 		}
 	}
-	if s.contextCompressor != nil && !hasWiki && chunksTotalChars(chunks) > 2000 {
+	if s.contextCompressor != nil && !hasDistilled && chunksTotalChars(chunks) > 2000 {
 		compressed, err := s.contextCompressor.Compress(context.Background(), query, chunks)
 		if err == nil && strings.TrimSpace(compressed) != "" {
 			contextText = compressed
@@ -2005,23 +2041,30 @@ func (s *AppService) upsertDocumentChunks(knowledgeBaseID string, chunks []Docum
 		if chunk.IndexGeneration != "" {
 			pointKey += ":" + chunk.IndexGeneration
 		}
+		payload := map[string]any{
+			"index_generation":  chunk.IndexGeneration,
+			"document_kind":     chunk.Kind,
+			"wiki_revision":     chunk.WikiRevision,
+			"source_checksum":   chunk.SourceChecksum,
+			"knowledge_base_id": chunk.KnowledgeBaseID,
+			"document_id":       chunk.DocumentID,
+			"document_name":     chunk.DocumentName,
+			"section":           chunk.Section,
+			"chunk_id":          chunk.ID,
+			"chunk_index":       chunk.Index,
+			"text":              chunk.Text,
+		}
+		if chunk.Kind == "fact" {
+			payload["fact_entity"] = chunk.FactEntity
+			payload["fact_attribute"] = chunk.FactAttribute
+			payload["fact_supersedes_id"] = chunk.FactSupersedesID
+			payload["fact_status"] = WikiFactStatusActive
+		}
 		points = append(points, QdrantPoint{
 			ID:           qdrantPointID(pointKey),
 			Vector:       vectors[index],
 			SparseVector: BuildSparseVector(chunk.EmbeddingText()),
-			Payload: map[string]any{
-				"index_generation":  chunk.IndexGeneration,
-				"document_kind":     chunk.Kind,
-				"wiki_revision":     chunk.WikiRevision,
-				"source_checksum":   chunk.SourceChecksum,
-				"knowledge_base_id": chunk.KnowledgeBaseID,
-				"document_id":       chunk.DocumentID,
-				"document_name":     chunk.DocumentName,
-				"section":           chunk.Section,
-				"chunk_id":          chunk.ID,
-				"chunk_index":       chunk.Index,
-				"text":              chunk.Text,
-			},
+			Payload:      payload,
 		})
 	}
 
@@ -2397,7 +2440,7 @@ func resolveRetrievalParams(req model.ChatCompletionRequest) retrievalParams {
 	return params
 }
 
-// NormalizeRetrievalScope 校验并归一检索范围：auto（双路配额）、source（仅一手原文）、wiki（仅知识页）。
+// NormalizeRetrievalScope 校验并归一检索范围：auto（三层配额）、source（仅一手原文）、wiki（仅知识页）、fact（仅 L2 原子事实）。
 func NormalizeRetrievalScope(raw string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "", RetrievalScopeAuto:
@@ -2406,8 +2449,10 @@ func NormalizeRetrievalScope(raw string) (string, error) {
 		return RetrievalScopeSource, nil
 	case RetrievalScopeWiki:
 		return RetrievalScopeWiki, nil
+	case RetrievalScopeFact:
+		return RetrievalScopeFact, nil
 	default:
-		return "", fmt.Errorf("invalid retrieval scope: %q (expected auto, source, or wiki)", raw)
+		return "", fmt.Errorf("invalid retrieval scope: %q (expected auto, source, wiki, or fact)", raw)
 	}
 }
 
@@ -2429,10 +2474,28 @@ func (s *AppService) hasIndexedWikiPages(knowledgeBaseID string) bool {
 	return false
 }
 
+func (s *AppService) hasIndexedWikiFacts(knowledgeBaseID string) bool {
+	if s == nil {
+		return false
+	}
+	s.state.Mu.RLock()
+	defer s.state.Mu.RUnlock()
+	kb, ok := s.state.KnowledgeBases[knowledgeBaseID]
+	if !ok || kb.Wiki == nil || !kb.Wiki.Enabled {
+		return false
+	}
+	for _, fact := range kb.Wiki.Facts {
+		if fact.Status == WikiFactStatusActive && fact.Freshness == "fresh" && fact.IndexGeneration != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func buildQdrantFilter(documentID, kindScope string) map[string]any {
 	filter := map[string]any{}
 	must := make([]map[string]any, 0, 2)
-	mustNot := make([]map[string]any, 0, 1)
+	mustNot := make([]map[string]any, 0, 2)
 	if trimmed := strings.TrimSpace(documentID); trimmed != "" {
 		must = append(must, map[string]any{
 			"key":   "document_id",
@@ -2445,12 +2508,17 @@ func buildQdrantFilter(documentID, kindScope string) map[string]any {
 			"key":   "document_kind",
 			"match": map[string]any{"value": "wiki"},
 		})
-	case RetrievalScopeSource:
-		// 使用 must_not 排除 wiki，以兼容历史未写入 document_kind 载荷的原文向量。
-		mustNot = append(mustNot, map[string]any{
+	case RetrievalScopeFact:
+		must = append(must, map[string]any{
 			"key":   "document_kind",
-			"match": map[string]any{"value": "wiki"},
+			"match": map[string]any{"value": "fact"},
 		})
+	case RetrievalScopeSource:
+		// 使用 must_not 排除 wiki 与 fact，以兼容历史未写入 document_kind 载荷的原文向量。
+		mustNot = append(mustNot,
+			map[string]any{"key": "document_kind", "match": map[string]any{"value": "wiki"}},
+			map[string]any{"key": "document_kind", "match": map[string]any{"value": "fact"}},
+		)
 	}
 	if len(must) > 0 {
 		filter["must"] = must
@@ -2472,8 +2540,12 @@ func filterChunksByRetrievalScope(chunks []RetrievedChunk, retrievalScope string
 			if chunk.Kind == "wiki" {
 				filtered = append(filtered, chunk)
 			}
+		case RetrievalScopeFact:
+			if chunk.Kind == "fact" {
+				filtered = append(filtered, chunk)
+			}
 		case RetrievalScopeSource:
-			if chunk.Kind != "wiki" {
+			if chunk.Kind != "wiki" && chunk.Kind != "fact" {
 				filtered = append(filtered, chunk)
 			}
 		default:
@@ -2525,17 +2597,20 @@ func (s *AppService) collectCandidates(knowledgeBaseIDs []string, req model.Chat
 			seenChunkIDs[chunkID] = struct{}{}
 			results = append(results, RetrievedChunk{
 				DocumentChunk: DocumentChunk{
-					Kind:            payloadString(item.Payload, "document_kind", "source"),
-					WikiRevision:    payloadInt(item.Payload, "wiki_revision"),
-					SourceChecksum:  payloadString(item.Payload, "source_checksum", ""),
-					IndexGeneration: payloadString(item.Payload, "index_generation", ""),
-					ID:              chunkID,
-					KnowledgeBaseID: payloadString(item.Payload, "knowledge_base_id", knowledgeBaseID),
-					DocumentID:      payloadString(item.Payload, "document_id", ""),
-					DocumentName:    payloadString(item.Payload, "document_name", "未知文档"),
-					Section:         payloadString(item.Payload, "section", ""),
-					Text:            text,
-					Index:           payloadInt(item.Payload, "chunk_index"),
+					Kind:             payloadString(item.Payload, "document_kind", "source"),
+					WikiRevision:     payloadInt(item.Payload, "wiki_revision"),
+					SourceChecksum:   payloadString(item.Payload, "source_checksum", ""),
+					IndexGeneration:  payloadString(item.Payload, "index_generation", ""),
+					ID:               chunkID,
+					KnowledgeBaseID:  payloadString(item.Payload, "knowledge_base_id", knowledgeBaseID),
+					DocumentID:       payloadString(item.Payload, "document_id", ""),
+					DocumentName:     payloadString(item.Payload, "document_name", "未知文档"),
+					Section:          payloadString(item.Payload, "section", ""),
+					Text:             text,
+					Index:            payloadInt(item.Payload, "chunk_index"),
+					FactEntity:       payloadString(item.Payload, "fact_entity", ""),
+					FactAttribute:    payloadString(item.Payload, "fact_attribute", ""),
+					FactSupersedesID: payloadString(item.Payload, "fact_supersedes_id", ""),
 				},
 				Score: item.Score,
 			})
@@ -2544,14 +2619,24 @@ func (s *AppService) collectCandidates(knowledgeBaseIDs []string, req model.Chat
 	}
 
 	for _, knowledgeBaseID := range knowledgeBaseIDs {
-		if docID == "" && retrievalScope == RetrievalScopeAuto && s.hasIndexedWikiPages(knowledgeBaseID) {
-			// auto 模式双路召回：原文与 Wiki 分路检索，避免单一类型占满候选窗口。
+		hasWiki := s.hasIndexedWikiPages(knowledgeBaseID)
+		hasFacts := s.hasIndexedWikiFacts(knowledgeBaseID)
+		if docID == "" && retrievalScope == RetrievalScopeAuto && (hasWiki || hasFacts) {
+			// auto 模式分路召回：原文、L2 原子事实与 Wiki 分路检索，避免单一类型占满候选窗口。
 			if err := appendSearchResults(knowledgeBaseID, candidateTopK, buildQdrantFilter("", RetrievalScopeSource)); err != nil {
 				return nil, err
 			}
-			wikiLimit := minInt(candidateTopK, ragWikiCandidateCapInAuto)
-			if err := appendSearchResults(knowledgeBaseID, wikiLimit, buildQdrantFilter("", RetrievalScopeWiki)); err != nil {
-				return nil, err
+			if hasFacts {
+				factLimit := minInt(candidateTopK, ragFactCandidateCapInAuto)
+				if err := appendSearchResults(knowledgeBaseID, factLimit, buildQdrantFilter("", RetrievalScopeFact)); err != nil {
+					return nil, err
+				}
+			}
+			if hasWiki {
+				wikiLimit := minInt(candidateTopK, ragWikiCandidateCapInAuto)
+				if err := appendSearchResults(knowledgeBaseID, wikiLimit, buildQdrantFilter("", RetrievalScopeWiki)); err != nil {
+					return nil, err
+				}
 			}
 			continue
 		}
@@ -2663,7 +2748,7 @@ func selectWithMMR(candidates []RetrievedChunk, finalTopK, perDocumentLimit int)
 }
 
 func chunkLineageKeys(chunk RetrievedChunk) []string {
-	if chunk.Kind == "wiki" && len(chunk.SourceRefs) > 0 {
+	if (chunk.Kind == "wiki" || chunk.Kind == "fact") && len(chunk.SourceRefs) > 0 {
 		seen := make(map[string]struct{}, len(chunk.SourceRefs))
 		keys := make([]string, 0, len(chunk.SourceRefs))
 		for _, ref := range chunk.SourceRefs {
@@ -2687,13 +2772,13 @@ func chunkLineageKeys(chunk RetrievedChunk) []string {
 	return nil
 }
 
-// selectWithRetrievalPolicy 在 auto 模式下采用“先定 Wiki 现行配额、再补 Source 一手细节”的双阶段选择，
-// 防止同源原文与多张派生 Wiki 重复占满 Top-K，也避免 Wiki 因引用原文被 MMR 过度惩罚而饿死。
+// selectWithRetrievalPolicy 在 auto 模式下采用“先定 L2 原子事实与 Wiki 现行配额、再补 Source 一手细节”的分阶段选择，
+// 防止同源原文与多张派生 Wiki/Fact 重复占满 Top-K，也避免高相关事实条目被 MMR 过度惩罚而饿死。
 func selectWithRetrievalPolicy(candidates []RetrievedChunk, finalTopK, perDocumentLimit int, retrievalScope string, singleDocument bool) []RetrievedChunk {
 	if len(candidates) == 0 || finalTopK <= 0 {
 		return nil
 	}
-	if singleDocument || retrievalScope == RetrievalScopeSource || retrievalScope == RetrievalScopeWiki {
+	if singleDocument || retrievalScope == RetrievalScopeSource || retrievalScope == RetrievalScopeWiki || retrievalScope == RetrievalScopeFact {
 		return selectWithMMR(candidates, finalTopK, perDocumentLimit)
 	}
 
@@ -2702,13 +2787,17 @@ func selectWithRetrievalPolicy(candidates []RetrievedChunk, finalTopK, perDocume
 		maxWiki = 1
 	}
 
+	factPool := make([]RetrievedChunk, 0)
 	wikiPool := make([]RetrievedChunk, 0)
 	sourcePool := make([]RetrievedChunk, 0, len(candidates))
 	topSourceScore := 0.0
 	for _, candidate := range candidates {
-		if candidate.Kind == "wiki" {
+		switch candidate.Kind {
+		case "fact":
+			factPool = append(factPool, candidate)
+		case "wiki":
 			wikiPool = append(wikiPool, candidate)
-		} else {
+		default:
 			if candidate.Score > topSourceScore {
 				topSourceScore = candidate.Score
 			}
@@ -2724,10 +2813,60 @@ func selectWithRetrievalPolicy(candidates []RetrievedChunk, finalTopK, perDocume
 	lineageSelected := make(map[string]int)
 	wikiLineageCovered := make(map[string]bool)
 
-	// 阶段 1：优先选入至多 maxWiki 条不同来源血缘的高相关 Wiki 现行事实页。
+	// 阶段 1a（存在 L2 原子事实时）：优先选入高相关活跃原子事实，并保证不挤占超过半数原文槽位。
+	distilledBudget := finalTopK
+	if len(factPool) > 0 {
+		distilledBudget = max(2, finalTopK/2)
+		if finalTopK <= 2 {
+			distilledBudget = 1
+		}
+		maxFacts := minInt(ragMaxFactChunksInAuto, distilledBudget)
+		minFactScore := topSourceScore * 0.60
+		factPicked := 0
+		factEntityAttrSeen := make(map[string]bool)
+		for factPicked < maxFacts && len(selected) < finalTopK && len(factPool) > 0 {
+			bestIndex := -1
+			bestScore := math.Inf(-1)
+			for i := range factPool {
+				candidate := factPool[i]
+				if topSourceScore > 0 && candidate.Score < minFactScore {
+					continue
+				}
+				if docSelected[candidate.DocumentID] > 0 {
+					continue
+				}
+				eaKey := strings.ToLower(strings.TrimSpace(candidate.FactEntity) + "::" + strings.TrimSpace(candidate.FactAttribute))
+				if eaKey != "::" && factEntityAttrSeen[eaKey] {
+					continue
+				}
+				noveltyPenalty := maxTextSimilarity(candidate.Text, selected)
+				mmrScore := mmrLambda*candidate.Score - (1-mmrLambda)*noveltyPenalty
+				if mmrScore > bestScore {
+					bestScore = mmrScore
+					bestIndex = i
+				}
+			}
+			if bestIndex < 0 {
+				break
+			}
+			picked := factPool[bestIndex]
+			selected = append(selected, picked)
+			docSelected[picked.DocumentID]++
+			factPicked++
+			if eaKey := strings.ToLower(strings.TrimSpace(picked.FactEntity) + "::" + strings.TrimSpace(picked.FactAttribute)); eaKey != "::" {
+				factEntityAttrSeen[eaKey] = true
+			}
+			for _, key := range chunkLineageKeys(picked) {
+				lineageSelected[key]++
+			}
+			factPool = append(factPool[:bestIndex], factPool[bestIndex+1:]...)
+		}
+	}
+
+	// 阶段 1b：优先选入至多 maxWiki 条不同来源血缘的高相关 Wiki 现行事实页。
 	minWikiScore := topSourceScore * 0.65
 	wikiPicked := 0
-	for wikiPicked < maxWiki && len(selected) < finalTopK && len(wikiPool) > 0 {
+	for wikiPicked < maxWiki && len(selected) < distilledBudget && len(selected) < finalTopK && len(wikiPool) > 0 {
 		bestIndex := -1
 		bestScore := math.Inf(-1)
 		for i := range wikiPool {
@@ -2769,7 +2908,7 @@ func selectWithRetrievalPolicy(candidates []RetrievedChunk, finalTopK, perDocume
 		wikiPool = append(wikiPool[:bestIndex], wikiPool[bestIndex+1:]...)
 	}
 
-	// 阶段 2：用一手原文填满剩余槽位，并与阶段 1 选中的 Wiki 共享来源血缘配额。
+	// 阶段 2：用一手原文填满剩余槽位，并与阶段 1 选中的 Fact/Wiki 共享来源血缘配额。
 	for len(selected) < finalTopK && len(sourcePool) > 0 {
 		bestIndex := -1
 		bestScore := math.Inf(-1)

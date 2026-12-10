@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"ai-localbase/internal/model"
+	"ai-localbase/internal/util"
 
 	_ "modernc.org/sqlite"
 )
@@ -91,6 +92,28 @@ func (s *SQLiteOperationLogStore) init() error {
 		if _, err := s.db.Exec(statement); err != nil {
 			return fmt.Errorf("initialize sqlite operation log schema: %w", err)
 		}
+	}
+	return s.observeExistingIDs()
+}
+
+// observeExistingIDs 在服务启动时读取历史日志编号推进计数器，避免重启后再次分配相同 log/op 编号。
+func (s *SQLiteOperationLogStore) observeExistingIDs() error {
+	rows, err := s.db.Query(`SELECT id, correlation_id FROM operation_logs`)
+	if err != nil {
+		return fmt.Errorf("load existing operation log ids: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var id, correlationID string
+		if err := rows.Scan(&id, &correlationID); err != nil {
+			return fmt.Errorf("scan operation log id: %w", err)
+		}
+		util.ObserveID(id)
+		util.ObserveID(correlationID)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate operation log ids: %w", err)
 	}
 	return nil
 }

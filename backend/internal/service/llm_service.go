@@ -587,6 +587,28 @@ func isRetryableModelError(err error) bool {
 	return false
 }
 
+// isModelNetworkConnectError 判断底层错误是否属于网络建连/握手阶段故障，避免误判为模型思考超时。
+func isModelNetworkConnectError(message string) bool {
+	lower := strings.ToLower(strings.TrimSpace(message))
+	if lower == "" {
+		return false
+	}
+	for _, token := range []string{
+		"dial tcp",
+		"tls handshake timeout",
+		"i/o timeout",
+		"connection refused",
+		"connection reset",
+		"no such host",
+		"network is unreachable",
+	} {
+		if strings.Contains(lower, token) {
+			return true
+		}
+	}
+	return false
+}
+
 // describeModelError 保留故障阶段和底层原因，远程模型与本地模型使用中性提示。
 func describeModelError(err error) string {
 	if err == nil {
@@ -595,11 +617,14 @@ func describeModelError(err error) string {
 	if errors.Is(err, errModelRuntimeBusy) {
 		return "本地模型当前繁忙，系统已启用降级回复"
 	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return fmt.Sprintf("模型响应超时，请检查模型服务或调整对应请求时限：%v", err)
-	}
 	if errors.Is(err, context.Canceled) {
 		return "请求已取消"
+	}
+	if isModelNetworkConnectError(err.Error()) {
+		return fmt.Sprintf("模型服务网络连接超时或中断，请检查模型服务连通性：%v", err)
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Sprintf("模型响应超时，请检查模型服务或调整对应请求时限：%v", err)
 	}
 	message := err.Error()
 	if strings.TrimSpace(message) == "" {
@@ -679,14 +704,18 @@ func buildModelFallbackMessage(req model.ChatCompletionRequest) string {
 // newLLMServiceWithTimeout 为独立调用方创建客户端，同时设置总时长和响应头限制。
 // 参数仅由内部业务提供，不修改其他调用方共享的 Transport。
 func newLLMServiceWithTimeout(requestTimeout, headerTimeout time.Duration) *LLMService {
+	dialTimeout := 15 * time.Second
+	if requestTimeout > 0 && requestTimeout < dialTimeout {
+		dialTimeout = requestTimeout
+	}
 	transport := &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
-		DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		DialContext:           (&net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}).DialContext,
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          32,
 		MaxIdleConnsPerHost:   8,
 		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   5 * time.Second,
+		TLSHandshakeTimeout:   dialTimeout,
 		ExpectContinueTimeout: 1 * time.Second,
 		ResponseHeaderTimeout: headerTimeout,
 		DisableCompression:    false,

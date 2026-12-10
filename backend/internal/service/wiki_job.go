@@ -3,6 +3,7 @@ package service
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"sort"
 	"strconv"
@@ -12,6 +13,15 @@ import (
 	"ai-localbase/internal/model"
 	"ai-localbase/internal/util"
 )
+
+// wikiJobInputFingerprint 使用固定字段顺序计算任务输入指纹，用于幂等去重和历史规则版本判定。
+func wikiJobInputFingerprint(kbID, kind string, versions map[string]string, targetPageID, captureText string, semantic bool, rulesVersion string) (string, error) {
+	input, err := json.Marshal([]any{kbID, kind, versions, targetPageID, captureText, semantic, rulesVersion})
+	if err != nil {
+		return "", err
+	}
+	return hashDocumentContent(string(input)), nil
+}
 
 // StartWikiJob 固定输入来源版本并持久排队；重复键/相同输入复用原任务。
 func (s *AppService) StartWikiJob(kbID string, req model.WikiJobRequest) (model.WikiJob, bool, error) {
@@ -56,14 +66,13 @@ func (s *AppService) StartWikiJob(kbID string, req model.WikiJobRequest) (model.
 		versions[id] = document.ContentChecksum
 	}
 	// 输入身份不包含页面生成后的版本，但包含维护规则版本，规则升级后可重编同一原始资料。
-	input, err := json.Marshal([]any{kbID, req.Kind, versions, req.TargetPageID, req.CaptureText, req.Semantic, defaultWikiRulesVersion})
+	fingerprint, err := wikiJobInputFingerprint(kbID, req.Kind, versions, req.TargetPageID, req.CaptureText, req.Semantic, defaultWikiRulesVersion)
 	if err != nil {
 		return model.WikiJob{}, false, err
 	}
-	fingerprint := hashDocumentContent(string(input))
 	if req.Kind == "lint" {
 		// 每次显式体检均允许重跑；同一请求键仍保持幂等。
-		fingerprint = hashDocumentContent(string(input) + req.RequestKey)
+		fingerprint = hashDocumentContent(fingerprint + req.RequestKey)
 	}
 	var job model.WikiJob
 	created := false
@@ -71,11 +80,17 @@ func (s *AppService) StartWikiJob(kbID string, req model.WikiJobRequest) (model.
 		if !kb.Wiki.Enabled {
 			return &WikiError{409, "disabled", "wiki is disabled"}
 		}
+		existingPages, existingFacts := wikiExistingOutputs(*kb)
 		for index, existing := range kb.Wiki.Jobs {
 			if existing.RequestKey == req.RequestKey && existing.InputFingerprint != fingerprint {
 				return &WikiError{409, "request_conflict", "requestKey already belongs to different input"}
 			}
-			if existing.RequestKey == req.RequestKey || existing.InputFingerprint == fingerprint {
+			sameFingerprint := existing.InputFingerprint == fingerprint
+			if sameFingerprint && existing.RequestKey != req.RequestKey && existing.Kind == "ingest" && existing.Status == "succeeded" && !wikiJobOutputsAlive(existing, existingPages, existingFacts) {
+				// 产物已被全部清理的成功任务不再凭输入指纹拦截新的重编请求。
+				sameFingerprint = false
+			}
+			if existing.RequestKey == req.RequestKey || sameFingerprint {
 				if existing.Status == "canceled" {
 					existing.Status, existing.Error = "queued", ""
 					existing.UpdatedAt = util.NowRFC3339()
@@ -102,7 +117,7 @@ func (s *AppService) StartWikiJob(kbID string, req model.WikiJobRequest) (model.
 		if req.TargetPageID != "" && base[req.TargetPageID] == 0 {
 			return &WikiError{404, "not_found", "target wiki page not found"}
 		}
-		job = model.WikiJob{ID: util.NextID("wiki-job"), KnowledgeBaseID: kbID, Kind: req.Kind, RequestKey: req.RequestKey, InputFingerprint: fingerprint, DocumentIDs: ids, SourceVersions: versions, BaseRevisions: base, Status: "queued", Stage: "read_sources", Semantic: req.Semantic, CaptureText: req.CaptureText, TargetPageID: req.TargetPageID, CreatedAt: now, UpdatedAt: now, Extracts: map[string]string{}}
+		job = model.WikiJob{ID: util.NextID("wiki-job"), KnowledgeBaseID: kbID, Kind: req.Kind, RequestKey: req.RequestKey, InputFingerprint: fingerprint, RulesVersion: defaultWikiRulesVersion, DocumentIDs: ids, SourceVersions: versions, BaseRevisions: base, Status: "queued", Stage: "read_sources", Semantic: req.Semantic, CaptureText: req.CaptureText, TargetPageID: req.TargetPageID, CreatedAt: now, UpdatedAt: now, Extracts: map[string]string{}}
 		kb.Wiki.Jobs = append(kb.Wiki.Jobs, job)
 		created = true
 		return nil
@@ -142,6 +157,9 @@ func (s *AppService) RetryWikiJob(kbID, jobID string) (model.WikiJob, error) {
 			}
 			if job.Status != "failed" && job.Status != "needs_split" {
 				return &WikiError{409, "retry_not_allowed", "only failed or paused jobs can retry"}
+			}
+			if reason := wikiJobObsoleteReason(*kb, *job); reason != "" {
+				return &WikiError{409, "obsolete_job", reason}
 			}
 			for id, checksum := range job.SourceVersions {
 				found := false
@@ -304,7 +322,7 @@ func (s *AppService) runWikiJob(job model.WikiJob) error {
 			if err := s.saveWikiJob(job); err != nil {
 				return err
 			}
-			job.ChangedPageIDs, runErr = s.publishWikiPlan(job.KnowledgeBaseID, job.ID, plan)
+			job.ChangedPageIDs, job.ChangedFactIDs, runErr = s.publishWikiPlanWithFacts(job.KnowledgeBaseID, job.ID, plan)
 			if runErr == nil {
 				job.Stage = "index"
 			}
@@ -316,6 +334,11 @@ func (s *AppService) runWikiJob(job model.WikiJob) error {
 				runErr = err
 				break
 			}
+		}
+	}
+	if runErr == nil && len(job.ChangedFactIDs) > 0 {
+		if err := s.syncWikiFactIndexes(job.KnowledgeBaseID, job.ChangedFactIDs); err != nil {
+			runErr = err
 		}
 	}
 	if runErr != nil {
@@ -341,7 +364,7 @@ func (s *AppService) runWikiJob(job model.WikiJob) error {
 			return err
 		}
 	}
-	s.RecordOperationLog(model.OperationLogEntry{Operation: "wiki_" + job.Kind, Source: "wiki", Status: job.Status, KnowledgeBaseID: job.KnowledgeBaseID, CorrelationID: job.ID, DurationMs: time.Since(started).Milliseconds(), CreatedAt: util.NowRFC3339(), Metadata: map[string]any{"stage": job.Stage, "changedPageIds": job.ChangedPageIDs, "modelCalls": job.ModelCalls, "error": job.Error}})
+	s.RecordOperationLog(model.OperationLogEntry{Operation: "wiki_" + job.Kind, Source: "wiki", Status: job.Status, KnowledgeBaseID: job.KnowledgeBaseID, CorrelationID: job.ID, DurationMs: time.Since(started).Milliseconds(), CreatedAt: util.NowRFC3339(), Metadata: map[string]any{"stage": job.Stage, "changedPageIds": job.ChangedPageIDs, "changedFactIds": job.ChangedFactIDs, "modelCalls": job.ModelCalls, "error": job.Error}})
 	return nil
 }
 
@@ -350,7 +373,7 @@ func (s *AppService) enqueueWikiSource(document model.Document) {
 	if shouldSkipAutoWikiSource(document) || len(document.SourceRevisions) == 0 || !wikiAutoCompileReady(s.GetConfig().Chat) {
 		return
 	}
-	_, _, err := s.StartWikiJob(document.KnowledgeBaseID, model.WikiJobRequest{Kind: "ingest", DocumentIDs: []string{document.ID}, RequestKey: "source:" + document.ID + ":" + document.ContentChecksum})
+	_, _, err := s.StartWikiJob(document.KnowledgeBaseID, model.WikiJobRequest{Kind: "ingest", DocumentIDs: []string{document.ID}, RequestKey: fmt.Sprintf("source:v%s:%s:%s", defaultWikiRulesVersion, document.ID, document.ContentChecksum)})
 	if err != nil {
 		log.Printf("wiki source %s waiting for compilation: %v", document.ID, err)
 	}
@@ -363,9 +386,22 @@ func (s *AppService) recoverWikiJobs() {
 			continue
 		}
 		err := s.commitWikiChange(kb.ID, func(current *model.KnowledgeBase) error {
+			now := util.NowRFC3339()
 			for i := range current.Wiki.Jobs {
 				if current.Wiki.Jobs[i].Status == "running" {
 					current.Wiki.Jobs[i].Status, current.Wiki.Jobs[i].Error = "failed", "interrupted"
+					current.Wiki.Jobs[i].UpdatedAt = now
+				}
+			}
+			for i := range current.Wiki.Jobs {
+				job := current.Wiki.Jobs[i]
+				if job.Status != "failed" && job.Status != "needs_split" && job.Status != "queued" {
+					continue
+				}
+				if reason := wikiJobObsoleteReason(*current, job); reason != "" {
+					current.Wiki.Jobs[i].Status = "canceled"
+					current.Wiki.Jobs[i].Error = reason
+					current.Wiki.Jobs[i].UpdatedAt = now
 				}
 			}
 			return nil
@@ -373,6 +409,9 @@ func (s *AppService) recoverWikiJobs() {
 		if err != nil {
 			log.Printf("wiki recovery %s: %v", kb.ID, err)
 			continue
+		}
+		if refreshed, snapErr := s.WikiSnapshot(kb.ID); snapErr == nil {
+			kb = refreshed
 		}
 		if kb.Wiki.Enabled {
 			s.scheduleWikiJobs(kb.ID)
@@ -417,6 +456,16 @@ func (s *AppService) CallWikiTool(action string, arguments map[string]any) (map[
 		ConversationID  string   `json:"conversationId"`
 		MessageID       string   `json:"messageId"`
 		TargetPageID    string   `json:"targetPageId"`
+		FactID          string   `json:"factId"`
+		Entity          string   `json:"entity"`
+		Attribute       string   `json:"attribute"`
+		Statement       string   `json:"statement"`
+		EffectiveDate   string   `json:"effectiveDate"`
+		Module          string   `json:"module"`
+		Title           string   `json:"title"`
+		Priority        int      `json:"priority"`
+		ConfirmedBy     string   `json:"confirmedBy"`
+		SupersedesID    string   `json:"supersedesId"`
 	}
 	body, err := json.Marshal(arguments)
 	if err == nil {
@@ -498,6 +547,23 @@ func (s *AppService) CallWikiTool(action string, arguments map[string]any) (map[
 		var issue model.WikiIssue
 		issue, err = s.UpdateWikiIssue(kb, input.IssueID, input.Status, input.Reason)
 		result = map[string]any{"issue": issue}
+	case "wiki_fact_list":
+		result, err = s.WikiFacts(kb, input.Status, input.Entity, input.Query, offset, input.Limit)
+	case "wiki_fact_get":
+		result, err = s.WikiFactDetail(kb, input.FactID)
+	case "wiki_fact_update":
+		var fact model.WikiFact
+		fact, err = s.UpdateWikiFact(kb, input.FactID, input.Status, input.Reason, input.Statement, input.Entity, input.Attribute, input.EffectiveDate)
+		result = map[string]any{"fact": fact}
+	case "wiki_fact_promote":
+		var rule model.ExplicitRule
+		var fact model.WikiFact
+		var created bool
+		rule, fact, created, err = s.PromoteWikiFactToExplicitRule(kb, input.FactID, input.Module, input.Title, input.Priority, input.ConfirmedBy, input.SupersedesID)
+		result = map[string]any{"rule": rule, "fact": fact, "created": created}
+		if created {
+			status = 201
+		}
 	default:
 		return nil, 404, &WikiError{404, "not_found", "unknown wiki operation"}
 	}
@@ -522,6 +588,10 @@ func wikiMCPTools() []model.MCPTool {
 		{"wiki_capture", "从服务端保存回答及证据沉淀知识页", []string{"conversationId", "messageId", "requestKey"}, []string{"targetPageId"}},
 		{"wiki_issue_list", "分页查看内容问题", nil, []string{"status", "cursor", "limit"}},
 		{"wiki_issue_update", "保存问题处理状态及理由", []string{"issueId", "status", "reason"}, nil},
+		{"wiki_fact_list", "分页浏览 L2 原子事实条目（默认返回 active，可查 superseded/conflict/archived/all）", nil, []string{"status", "entity", "query", "cursor", "limit"}},
+		{"wiki_fact_get", "读取单条 L2 原子事实及其覆盖演进链与来源证据", []string{"factId"}, nil},
+		{"wiki_fact_update", "人工裁决、修正或停用单条 L2 原子事实并同步向量索引", []string{"factId", "reason"}, []string{"status", "statement", "entity", "attribute", "effectiveDate"}},
+		{"wiki_fact_promote", "将已验证的活跃 L2 原子事实一键升格为 L1 顶层现行硬口径", []string{"factId"}, []string{"module", "title", "priority", "confirmedBy", "supersedesId"}},
 	}
 	result := []model.MCPTool{}
 	for _, definition := range definitions {
@@ -538,7 +608,7 @@ func wikiMCPTools() []model.MCPTool {
 					kind = "boolean"
 				case "documentIds":
 					kind = "array<string>"
-				case "limit", "offset", "revision":
+				case "limit", "offset", "revision", "priority":
 					kind = "integer"
 				}
 				parameters = append(parameters, model.MCPToolParameter{Name: name, Type: kind, Required: required, Description: name})
@@ -582,14 +652,37 @@ func (s *AppService) RetryFailedWikiJobs(kbID string) (WikiRetryBatchResult, err
 	if kb.Wiki == nil || !kb.Wiki.Enabled {
 		return result, &WikiError{409, "disabled", "本库自动整理已关闭"}
 	}
+	obsoleteIDs := map[string]string{}
 	for _, job := range kb.Wiki.Jobs {
 		if job.Status == "failed" || job.Status == "needs_split" {
 			result.Total++
+			if reason := wikiJobObsoleteReason(kb, job); reason != "" {
+				obsoleteIDs[job.ID] = reason
+			}
 		}
 	}
-	result.Remaining = result.Total
+	if len(obsoleteIDs) > 0 {
+		if err := s.commitWikiChange(kbID, func(current *model.KnowledgeBase) error {
+			now := util.NowRFC3339()
+			for i := range current.Wiki.Jobs {
+				if reason, ok := obsoleteIDs[current.Wiki.Jobs[i].ID]; ok && (current.Wiki.Jobs[i].Status == "failed" || current.Wiki.Jobs[i].Status == "needs_split") {
+					current.Wiki.Jobs[i].Status = "canceled"
+					current.Wiki.Jobs[i].Error = reason
+					current.Wiki.Jobs[i].UpdatedAt = now
+				}
+			}
+			return nil
+		}); err != nil {
+			return result, err
+		}
+		result.Skipped = len(obsoleteIDs)
+	}
+	result.Remaining = result.Total - result.Skipped
 	for _, job := range kb.Wiki.Jobs {
 		if job.Status != "failed" && job.Status != "needs_split" {
+			continue
+		}
+		if _, skipped := obsoleteIDs[job.ID]; skipped {
 			continue
 		}
 		result.Remaining--

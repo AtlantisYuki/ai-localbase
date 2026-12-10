@@ -89,8 +89,9 @@ type WikiLibraryProgress struct {
 
 // WikiJobProgress 仅返回任务展示字段，不携带提取缓存、来源正文和模型配置。
 type WikiJobProgress struct {
-	SourceNames       []string `json:"sourceNames"` // 当前名称或已删除资料的身份提示。
-	ModelCalls        int      `json:"modelCalls"`  // 当前任务累计消耗的模型调用次数。
+	KnowledgeBaseID   string   `json:"knowledgeBaseId"` // 所属知识库 ID，供全站任务抽屉定位与重试。
+	SourceNames       []string `json:"sourceNames"`     // 当前名称或已删除资料的身份提示。
+	ModelCalls        int      `json:"modelCalls"`      // 当前任务累计消耗的模型调用次数。
 	ID                string   `json:"id"`
 	Kind              string   `json:"kind"`
 	Status            string   `json:"status"`
@@ -99,6 +100,8 @@ type WikiJobProgress struct {
 	Error             string   `json:"error,omitempty"`
 	TotalSegments     int      `json:"totalSegments"`
 	ProcessedSegments int      `json:"processedSegments"`
+	TotalBatches      int      `json:"totalBatches,omitempty"`
+	ProcessedBatches  int      `json:"processedBatches,omitempty"`
 	TotalPages        int      `json:"totalPages"`
 	CheckedPages      int      `json:"checkedPages"`
 	SemanticStatus    string   `json:"semanticStatus,omitempty"`
@@ -107,23 +110,36 @@ type WikiJobProgress struct {
 }
 
 // WikiProgress 汇总全部知识库，并可按库与状态分页读取任务。
-// 空 kbID 只返回汇总；分页只影响 jobs，未知库或非法筛选明确返回业务错误。
+// 空 kbID 仅返回汇总；kbID="__all__" 返回跨全部知识库的任务分页；分页只影响 jobs，未知库或非法筛选明确返回业务错误。
 // 在读锁内构建独立展示数据，不复制全文，也不触发整理或修改持久状态。
 func (s *AppService) WikiProgress(kbID, status string, offset, limit int) (map[string]any, error) {
 	if offset < 0 || limit < 1 || limit > 100 {
 		return nil, &WikiError{400, "invalid_page", "offset 必须非负，limit 必须为 1–100"}
 	}
 	switch status {
-	case "", "queued", "running", "succeeded", "failed", "partial", "needs_split", "canceled":
+	case "", "active", "attention", "queued", "running", "succeeded", "failed", "partial", "needs_split", "canceled":
 	default:
 		return nil, &WikiError{400, "invalid_status", "不支持的任务状态"}
 	}
 
 	s.state.Mu.RLock()
 	defer s.state.Mu.RUnlock()
-	if kbID != "" {
+	if kbID != "" && kbID != "__all__" {
 		if _, ok := s.state.KnowledgeBases[kbID]; !ok {
 			return nil, &WikiError{404, "not_found", "知识库不存在"}
+		}
+	}
+
+	matchesStatus := func(jobStatus string) bool {
+		switch status {
+		case "":
+			return true
+		case "active":
+			return jobStatus == "running" || jobStatus == "queued"
+		case "attention":
+			return jobStatus == "failed" || jobStatus == "partial" || jobStatus == "needs_split"
+		default:
+			return jobStatus == status
 		}
 	}
 
@@ -131,8 +147,8 @@ func (s *AppService) WikiProgress(kbID, status string, offset, limit int) (map[s
 	jobs := make([]WikiJobProgress, 0)
 	for _, kb := range s.state.KnowledgeBases {
 		library := WikiLibraryProgress{KnowledgeBaseID: kb.ID, Name: kb.Name, Enabled: true, Counts: map[string]int{}}
-		for _, status := range wikiSourceStates(kb) {
-			if status == "pending" || status == "failed" {
+		for _, sourceStatus := range wikiSourceStates(kb) {
+			if sourceStatus == "pending" || sourceStatus == "failed" {
 				library.PendingCount++
 			}
 		}
@@ -151,14 +167,16 @@ func (s *AppService) WikiProgress(kbID, status string, offset, limit int) (map[s
 				if updated.After(latest) {
 					latest, library.UpdatedAt = updated, job.UpdatedAt
 				}
-				if kb.ID != kbID || (status != "" && job.Status != status) {
+				if kbID == "" || (kbID != "__all__" && kb.ID != kbID) || !matchesStatus(job.Status) {
 					continue
 				}
 				jobs = append(jobs, WikiJobProgress{
-					SourceNames: wikiJobSourceNames(job, kb.Documents), ModelCalls: job.ModelCalls,
+					KnowledgeBaseID: kb.ID,
+					SourceNames:     wikiJobSourceNames(job, kb.Documents), ModelCalls: job.ModelCalls,
 					ID: job.ID, Kind: job.Kind, Status: job.Status, Stage: job.Stage,
 					Attempt: job.Attempt, Error: job.Error,
 					TotalSegments: job.TotalSegments, ProcessedSegments: job.ProcessedSegments,
+					TotalBatches: job.TotalBatches, ProcessedBatches: job.ProcessedBatches,
 					TotalPages: job.TotalPages, CheckedPages: job.CheckedPages,
 					SemanticStatus: job.SemanticStatus, CreatedAt: job.CreatedAt, UpdatedAt: job.UpdatedAt,
 				})
@@ -167,9 +185,12 @@ func (s *AppService) WikiProgress(kbID, status string, offset, limit int) (map[s
 		libraries = append(libraries, library)
 	}
 
-	// 固定库顺序；任务按创建时间倒序，同时间使用 ID 保证翻页顺序稳定。
+	// 固定库顺序；进行中筛选优先展示 running 再展示 queued，其余按创建时间倒序并按 ID 稳定排序。
 	sort.Slice(libraries, func(i, j int) bool { return libraries[i].KnowledgeBaseID < libraries[j].KnowledgeBaseID })
 	sort.Slice(jobs, func(i, j int) bool {
+		if status == "active" && jobs[i].Status != jobs[j].Status {
+			return jobs[i].Status == "running"
+		}
 		left, _ := time.Parse(time.RFC3339Nano, jobs[i].CreatedAt)
 		right, _ := time.Parse(time.RFC3339Nano, jobs[j].CreatedAt)
 		if left.Equal(right) {

@@ -97,11 +97,10 @@ func TestWikiLargeSourceBatches(t *testing.T) {
 		}
 		plan.Pages[0].Markdown += fmt.Sprintf("第%d批内容。\n", n)
 		for _, src := range payload.Sources {
-			var facts []map[string]string
-			if err := json.Unmarshal([]byte(src.Content), &facts); err != nil {
-				t.Fatal(err)
+			if len(src.Evidences) == 0 {
+				t.Fatalf("expected structured evidences for segmented source, got: %+v", src)
 			}
-			plan.Pages[0].SourceRefs = append(plan.Pages[0].SourceRefs, model.WikiSourceRef{DocumentID: src.DocumentID, Checksum: src.Checksum, Quote: facts[0]["quote"][:3]})
+			plan.Pages[0].SourceRefs = append(plan.Pages[0].SourceRefs, model.WikiSourceRef{DocumentID: src.DocumentID, Checksum: src.Checksum, Quote: src.Evidences[0].Quote[:3]})
 		}
 		result, _ := json.Marshal(plan)
 		return string(result), 200
@@ -115,7 +114,7 @@ func TestWikiLargeSourceBatches(t *testing.T) {
 		t.Fatal(err)
 	}
 	job = waitWikiJob(t, s, id, job.ID)
-	if job.Status != "succeeded" || !sawTail.Load() || batches.Load() < 4 || len(job.ChangedPageIDs) != 1 {
+	if job.Status != "succeeded" || !sawTail.Load() || batches.Load() < 4 || len(job.ChangedPageIDs) != 1 || job.TotalBatches != int(batches.Load()) || job.ProcessedBatches != int(batches.Load()) {
 		t.Fatalf("incomplete large compilation: %+v batches=%d", job, batches.Load())
 	}
 	page, _ := s.GetDocument(id, job.ChangedPageIDs[0])
@@ -184,5 +183,226 @@ func TestWikiBatchDoesNotReuseUnrelatedFailure(t *testing.T) {
 	}
 	if items[0].Error != "" || items[0].Status != "queued" || items[0].JobID == failed.ID {
 		t.Fatalf("unrelated failed job reused: %+v", items[0])
+	}
+}
+
+// TestWikiSourceStatesInvalidatesLegacyAndDeletedOutputs 验证规则升级、产物清理和过程稿历史失败都不会阻断新版批量编译。
+func TestWikiSourceStatesInvalidatesLegacyAndDeletedOutputs(t *testing.T) {
+	s, kbID, doc := wikiFixture(t, func(model.ChatCompletionRequest) (string, int) {
+		t.Error("unexpected model call")
+		return "{}", http.StatusOK
+	})
+	s.wikiClosed = true
+	doc.Name = "20261106-api-开放接口-001-设计文档.md"
+	s.AddDocument(kbID, doc)
+
+	processPath := doc.Path + ".impl.md"
+	if err := os.WriteFile(processPath, []byte("施工记录 T-01"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	processDoc := model.Document{
+		ID:              "doc-process",
+		KnowledgeBaseID: kbID,
+		Name:            "20261106-api-开放接口-002-施工文档.md",
+		Path:            processPath,
+		ContentChecksum: hashDocumentContent("施工记录 T-01"),
+	}
+	s.AddDocument(kbID, processDoc)
+
+	deletedOutputPath := doc.Path + ".rebuilt.md"
+	if err := os.WriteFile(deletedOutputPath, []byte("待重编规则文档"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	deletedOutputDoc := model.Document{
+		ID:              "doc-deleted-output",
+		KnowledgeBaseID: kbID,
+		Name:            "20261106-api-接口规范.md",
+		Path:            deletedOutputPath,
+		ContentChecksum: hashDocumentContent("待重编规则文档"),
+	}
+	s.AddDocument(kbID, deletedOutputDoc)
+
+	aliveFactPath := doc.Path + ".alive.md"
+	if err := os.WriteFile(aliveFactPath, []byte("已生成事实文档"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	aliveFactDoc := model.Document{
+		ID:              "doc-alive-fact",
+		KnowledgeBaseID: kbID,
+		Name:            "20261106-api-编号口径.md",
+		Path:            aliveFactPath,
+		ContentChecksum: hashDocumentContent("已生成事实文档"),
+	}
+	s.AddDocument(kbID, aliveFactDoc)
+
+	legacyFP, err := wikiJobInputFingerprint(kbID, "ingest", map[string]string{doc.ID: doc.ContentChecksum}, "", "", false, "1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyProcessFP, err := wikiJobInputFingerprint(kbID, "ingest", map[string]string{processDoc.ID: processDoc.ContentChecksum}, "", "", false, "1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	v4DeletedFP, err := wikiJobInputFingerprint(kbID, "ingest", map[string]string{deletedOutputDoc.ID: deletedOutputDoc.ContentChecksum}, "", "", false, defaultWikiRulesVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v4AliveFP, err := wikiJobInputFingerprint(kbID, "ingest", map[string]string{aliveFactDoc.ID: aliveFactDoc.ContentChecksum}, "", "", false, defaultWikiRulesVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = s.commitWikiChange(kbID, func(kb *model.KnowledgeBase) error {
+		// 即使库本身已升至 v4，旧规则 v1 任务仍不得冒充当前版本已完成。
+		kb.Wiki.RulesVersion = defaultWikiRulesVersion
+		kb.Wiki.Facts = []model.WikiFact{{
+			ID:        "fact-alive",
+			Entity:    "编号",
+			Attribute: "脱敏规则",
+			Statement: "仅返回后 4 位",
+			Status:    WikiFactStatusSuperseded,
+			Freshness: "fresh",
+		}}
+		kb.Wiki.Jobs = []model.WikiJob{
+			{
+				ID:               "legacy-v1-done",
+				KnowledgeBaseID:  kbID,
+				Kind:             "ingest",
+				RequestKey:       fmt.Sprintf("batch:%s:%s", doc.ID, doc.ContentChecksum),
+				InputFingerprint: legacyFP,
+				SourceVersions:   map[string]string{doc.ID: doc.ContentChecksum},
+				ChangedPageIDs:   []string{"wiki-deleted-v1"},
+				Status:           "succeeded",
+			},
+			{
+				ID:               "legacy-v1-process-failed",
+				KnowledgeBaseID:  kbID,
+				Kind:             "ingest",
+				RequestKey:       fmt.Sprintf("batch:%s:%s", processDoc.ID, processDoc.ContentChecksum),
+				InputFingerprint: legacyProcessFP,
+				SourceVersions:   map[string]string{processDoc.ID: processDoc.ContentChecksum},
+				Status:           "failed",
+			},
+			{
+				ID:               "v4-deleted-outputs",
+				KnowledgeBaseID:  kbID,
+				Kind:             "ingest",
+				RequestKey:       fmt.Sprintf("batch:v%s:%s:%s", defaultWikiRulesVersion, deletedOutputDoc.ID, deletedOutputDoc.ContentChecksum),
+				InputFingerprint: v4DeletedFP,
+				RulesVersion:     defaultWikiRulesVersion,
+				SourceVersions:   map[string]string{deletedOutputDoc.ID: deletedOutputDoc.ContentChecksum},
+				ChangedPageIDs:   []string{"wiki-removed"},
+				ChangedFactIDs:   []string{"fact-removed"},
+				Status:           "succeeded",
+			},
+			{
+				ID:               "v4-alive-fact",
+				KnowledgeBaseID:  kbID,
+				Kind:             "ingest",
+				RequestKey:       fmt.Sprintf("batch:v%s:%s:%s", defaultWikiRulesVersion, aliveFactDoc.ID, aliveFactDoc.ContentChecksum),
+				InputFingerprint: v4AliveFP,
+				RulesVersion:     defaultWikiRulesVersion,
+				SourceVersions:   map[string]string{aliveFactDoc.ID: aliveFactDoc.ContentChecksum},
+				ChangedFactIDs:   []string{"fact-alive"},
+				Status:           "succeeded",
+			},
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	kb, err := s.WikiSnapshot(kbID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	states := wikiSourceStates(kb)
+	if states[doc.ID] != "pending" {
+		t.Fatalf("expected legacy v1 doc to be pending, got %q", states[doc.ID])
+	}
+	if states[processDoc.ID] != "skipped" {
+		t.Fatalf("expected process doc with legacy failure to be skipped, got %q", states[processDoc.ID])
+	}
+	if states[deletedOutputDoc.ID] != "pending" {
+		t.Fatalf("expected doc with deleted v4 outputs to be pending, got %q", states[deletedOutputDoc.ID])
+	}
+	if states[aliveFactDoc.ID] != "succeeded" {
+		t.Fatalf("expected doc with surviving fact to stay succeeded, got %q", states[aliveFactDoc.ID])
+	}
+
+	// 一键批量编译只提交两份真正待处理的有效资料，且不触发 request_conflict 也不复用已清理产物的旧任务。
+	items, err := s.StartWikiBatch(kbID, nil)
+	if err != nil {
+		t.Fatalf("StartWikiBatch(nil): %v", err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("expected 2 batch items, got %+v", items)
+	}
+	for _, item := range items {
+		if item.Error != "" || item.Status != "queued" || item.JobID == "" {
+			t.Fatalf("expected fresh queued v4 job, got %+v", item)
+		}
+		if item.JobID == "legacy-v1-done" || item.JobID == "v4-deleted-outputs" {
+			t.Fatalf("stale job reused: %+v", item)
+		}
+		job, getErr := s.GetWikiJob(kbID, item.JobID)
+		if getErr != nil || job.RulesVersion != defaultWikiRulesVersion {
+			t.Fatalf("expected new job rulesVersion=%q, got %+v err=%v", defaultWikiRulesVersion, job, getErr)
+		}
+	}
+}
+
+// TestWikiBatchOrdersSourcesChronologicallyOldestFirst 验证一键批量编译按业务日期升序排队，而非按上传倒序。
+func TestWikiBatchOrdersSourcesChronologicallyOldestFirst(t *testing.T) {
+	s, kbID, baseDoc := wikiFixture(t, func(model.ChatCompletionRequest) (string, int) {
+		t.Error("unexpected model call")
+		return "{}", http.StatusOK
+	})
+	s.wikiClosed = true
+	// 移除默认夹具文档，模拟库内按上传时间倒序存放（最新在前）的真实场景。
+	if err := s.commitWikiChange(kbID, func(kb *model.KnowledgeBase) error {
+		kb.Documents = nil
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	specs := []struct {
+		id         string
+		name       string
+		uploadedAt string
+		body       string
+	}{
+		{"doc-new", "20261106-api-编号规范-summary.md", "2026-11-06T10:00:00Z", "2026-11-06 新增编号字段。"},
+		{"doc-mid", "20260922-api-开放查询接口-summary.md", "2026-09-22T10:00:00Z", "2026-09-22 开放查询接口。"},
+		{"doc-old", "000-产品需求文档PRD.md", "2026-07-06T10:00:00Z", "2026-07-06 初版 PRD。"},
+	}
+	for _, spec := range specs {
+		path := baseDoc.Path + "." + spec.id + ".md"
+		if err := os.WriteFile(path, []byte(spec.body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		s.AddDocument(kbID, model.Document{
+			ID:              spec.id,
+			KnowledgeBaseID: kbID,
+			Name:            spec.name,
+			Path:            path,
+			UploadedAt:      spec.uploadedAt,
+			ContentChecksum: hashDocumentContent(spec.body),
+		})
+	}
+	items, err := s.StartWikiBatch(kbID, nil)
+	if err != nil {
+		t.Fatalf("StartWikiBatch(nil): %v", err)
+	}
+	if len(items) != 3 {
+		t.Fatalf("expected 3 items, got %+v", items)
+	}
+	gotOrder := []string{items[0].DocumentID, items[1].DocumentID, items[2].DocumentID}
+	wantOrder := []string{"doc-old", "doc-mid", "doc-new"}
+	for i := range wantOrder {
+		if gotOrder[i] != wantOrder[i] {
+			t.Fatalf("expected chronological batch order %v, got %v", wantOrder, gotOrder)
+		}
 	}
 }

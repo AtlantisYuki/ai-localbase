@@ -19,7 +19,7 @@ import (
 //go:embed wiki_rules.md
 var wikiRules string
 
-const defaultWikiRulesVersion = "3"
+const defaultWikiRulesVersion = "4"
 
 // WikiError 提供 HTTP/MCP 一致的业务错误码。
 type WikiError struct {
@@ -103,7 +103,14 @@ func (s *AppService) ConfigureWiki(kbID string, enabled bool) (model.WikiState, 
 // publishWikiPlan 校验整批来源、页面基线和链接，再一次发布全部页面指针。
 // 索引独立执行；未完成索引的新修订不会进入默认问答。
 func (s *AppService) publishWikiPlan(kbID, jobID string, plan model.WikiPlan) ([]string, error) {
+	changedPages, _, err := s.publishWikiPlanWithFacts(kbID, jobID, plan)
+	return changedPages, err
+}
+
+// publishWikiPlanWithFacts 在同一原子事务中发布页面变更、L2 原子事实状态迁移及冲突问题。
+func (s *AppService) publishWikiPlanWithFacts(kbID, jobID string, plan model.WikiPlan) ([]string, []string, error) {
 	changed := make([]string, 0, len(plan.Pages))
+	changedFacts := make([]string, 0, len(plan.Facts))
 	written := make([]string, 0, len(plan.Pages))
 	err := s.commitWikiChange(kbID, func(kb *model.KnowledgeBase) error {
 		if !kb.Wiki.Enabled {
@@ -289,9 +296,15 @@ func (s *AppService) publishWikiPlan(kbID, jobID string, plan model.WikiPlan) ([
 			}
 			changed = append(changed, page.PageID)
 		}
+		factIDs, factKeys, factErr := applyWikiFactOperations(kb, plan.Facts, keys, seen)
+		if factErr != nil {
+			return factErr
+		}
+		changedFacts = append(changedFacts, factIDs...)
 		for i := range kb.Wiki.Jobs {
 			if kb.Wiki.Jobs[i].ID == jobID {
 				kb.Wiki.Jobs[i].ChangedPageIDs = changed
+				kb.Wiki.Jobs[i].ChangedFactIDs = changedFacts
 				kb.Wiki.Jobs[i].Stage = "index"
 			}
 		}
@@ -301,12 +314,17 @@ func (s *AppService) publishWikiPlan(kbID, jobID string, plan model.WikiPlan) ([
 					issue.PageIDs[i] = keys[id]
 				}
 			}
+			for i, id := range issue.FactIDs {
+				if factKeys[id] != "" {
+					issue.FactIDs[i] = factKeys[id]
+				}
+			}
 			if err := validateWikiIssue(*kb, issue); err != nil {
 				return err
 			}
 			mergeWikiIssue(kb, issue)
 		}
-		if len(changed) > 0 {
+		if len(changed) > 0 || len(changedFacts) > 0 {
 			kb.Wiki.RulesVersion = defaultWikiRulesVersion
 		}
 		return nil
@@ -314,12 +332,12 @@ func (s *AppService) publishWikiPlan(kbID, jobID string, plan model.WikiPlan) ([
 	if err != nil {
 		for _, path := range written {
 			if removeErr := os.Remove(path); removeErr != nil {
-				return nil, fmt.Errorf("%w; cleanup unpublished page: %v", err, removeErr)
+				return nil, nil, fmt.Errorf("%w; cleanup unpublished page: %v", err, removeErr)
 			}
 		}
-		return nil, err
+		return nil, nil, err
 	}
-	return changed, nil
+	return changed, changedFacts, nil
 }
 
 // WikiPageContent 按 Unicode 码点分页读取指定历史修订，避免预览截断冒充全文。
@@ -466,6 +484,13 @@ func (s *AppService) recordWikiSourceChange(document model.Document) error {
 				}
 			}
 		}
+		for i := range kb.Wiki.Facts {
+			for _, ref := range kb.Wiki.Facts[i].SourceRefs {
+				if ref.DocumentID == document.ID && ref.Checksum != document.ContentChecksum {
+					kb.Wiki.Facts[i].Freshness = "stale"
+				}
+			}
+		}
 		if !found {
 			return &WikiError{404, "not_found", "source was deleted"}
 		}
@@ -609,13 +634,54 @@ func shouldSkipAutoWikiSource(doc model.Document) bool {
 	return classifyWikiSourceRole(doc.Name) == "process"
 }
 
-// filterWikiChunks 在候选及最终缓存命中后校验页面；最终返回前核实完整原文与引文。
+// filterWikiChunks 在候选及最终缓存命中后校验页面与 L2 原子事实；最终返回前核实完整原文与引文。
 func (s *AppService) filterWikiChunks(chunks []RetrievedChunk, evidence bool) []RetrievedChunk {
 	result := make([]RetrievedChunk, 0, len(chunks))
 	for _, chunk := range chunks {
 		kb, err := s.WikiSnapshot(chunk.KnowledgeBaseID)
 		if err != nil {
-			if chunk.Kind != "wiki" && chunk.IndexGeneration == "" {
+			if chunk.Kind != "wiki" && chunk.Kind != "fact" && chunk.IndexGeneration == "" {
+				result = append(result, chunk)
+			}
+			continue
+		}
+		if chunk.Kind == "fact" {
+			if kb.Wiki == nil {
+				continue
+			}
+			var fact *model.WikiFact
+			for i := range kb.Wiki.Facts {
+				if kb.Wiki.Facts[i].ID == chunk.DocumentID {
+					copyFact := kb.Wiki.Facts[i]
+					fact = &copyFact
+					break
+				}
+			}
+			if fact == nil || chunk.IndexGeneration != fact.IndexGeneration || !wikiFactUsable(kb, *fact) {
+				continue
+			}
+			valid := true
+			if evidence {
+				for _, ref := range fact.SourceRefs {
+					for _, source := range kb.Documents {
+						if source.ID != ref.DocumentID {
+							continue
+						}
+						body, readErr := util.ExtractDocumentText(source.Path)
+						if readErr != nil || hashDocumentContent(body) != ref.Checksum || !strings.Contains(body, ref.Quote) {
+							valid = false
+						}
+					}
+				}
+			}
+			if valid {
+				chunk.Kind = "fact"
+				chunk.SourceRefs = fact.SourceRefs
+				chunk.UploadedAt = fact.UpdatedAt
+				chunk.DocumentDate = fact.EffectiveDate
+				chunk.FactEntity = fact.Entity
+				chunk.FactAttribute = fact.Attribute
+				chunk.FactSupersedesID = fact.SupersedesID
 				result = append(result, chunk)
 			}
 			continue

@@ -1,0 +1,480 @@
+package service
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"ai-localbase/internal/model"
+)
+
+// TestWikiFactPartialSupersedePreservesSiblingFacts 验证“老文档多条事实仅废弃 1 条”：
+// 其余未变更事实保持 active，被替代事实精准标为 superseded 并立即退出活跃召回。
+func TestWikiFactPartialSupersedePreservesSiblingFacts(t *testing.T) {
+	var round atomic.Int32
+	var capturedActiveFacts []map[string]any
+
+	s, kbID, _ := wikiFixture(t, func(req model.ChatCompletionRequest) (string, int) {
+		var payload struct {
+			Sources []struct {
+				DocumentID string `json:"documentId"`
+				Checksum   string `json:"checksum"`
+				Name       string `json:"name"`
+				Content    string `json:"content"`
+			} `json:"sources"`
+			ActiveFacts []map[string]any `json:"activeFacts"`
+		}
+		_ = json.Unmarshal([]byte(req.Messages[len(req.Messages)-1].Content), &payload)
+		step := round.Add(1)
+		if step == 1 {
+			src := payload.Sources[0]
+			plan := model.WikiPlan{
+				Pages: []model.WikiPageChange{},
+				Facts: []model.WikiFactOperation{
+					{
+						Op:            WikiFactOpAdd,
+						Entity:        "开放平台接口",
+						Attribute:     "鉴权方式",
+						Statement:     "开放平台查询接口统一使用 Header Token 鉴权。",
+						EffectiveDate: "2025-05-10",
+						SourceRefs:    []model.WikiSourceRef{{DocumentID: src.DocumentID, Checksum: src.Checksum, Quote: "鉴权方式：Header Token"}},
+					},
+					{
+						Op:            WikiFactOpAdd,
+						Entity:        "开放平台接口",
+						Attribute:     "分页上限",
+						Statement:     "单次查询分页上限为 500 条。",
+						EffectiveDate: "2025-05-10",
+						SourceRefs:    []model.WikiSourceRef{{DocumentID: src.DocumentID, Checksum: src.Checksum, Quote: "分页上限：500 条"}},
+					},
+					{
+						Op:            WikiFactOpAdd,
+						Entity:        "开放平台接口",
+						Attribute:     "编号返回口径",
+						Statement:     "开放接口默认明文返回账号编号。",
+						EffectiveDate: "2025-05-10",
+						SourceRefs:    []model.WikiSourceRef{{DocumentID: src.DocumentID, Checksum: src.Checksum, Quote: "编号口径：明文返回"}},
+					},
+				},
+			}
+			body, _ := json.Marshal(plan)
+			return string(body), 200
+		}
+
+		capturedActiveFacts = payload.ActiveFacts
+		var authFactID, codeFactID string
+		for _, item := range payload.ActiveFacts {
+			switch item["attribute"] {
+			case "鉴权方式":
+				authFactID, _ = item["factId"].(string)
+			case "编号返回口径":
+				codeFactID, _ = item["factId"].(string)
+			}
+		}
+		src := payload.Sources[0]
+		plan := model.WikiPlan{
+			Pages: []model.WikiPageChange{},
+			Facts: []model.WikiFactOperation{
+				{
+					Op:           WikiFactOpConfirm,
+					TargetFactID: authFactID,
+					SourceRefs:   []model.WikiSourceRef{{DocumentID: src.DocumentID, Checksum: src.Checksum, Quote: "沿用 Header Token 鉴权"}},
+				},
+				{
+					Op:            WikiFactOpSupersede,
+					TargetFactID:  codeFactID,
+					Entity:        "开放平台接口",
+					Attribute:     "编号返回口径",
+					Statement:     "开放接口账号编号仅返回后 4 位脱敏值，禁止返回明文。",
+					EffectiveDate: "2026-11-06",
+					SourceRefs:    []model.WikiSourceRef{{DocumentID: src.DocumentID, Checksum: src.Checksum, Quote: "编号改为仅返回后 4 位脱敏值"}},
+				},
+			},
+		}
+		body, _ := json.Marshal(plan)
+		return string(body), 200
+	})
+
+	dir := t.TempDir()
+	doc1Body := "鉴权方式：Header Token\n分页上限：500 条\n编号口径：明文返回"
+	doc1Path := filepath.Join(dir, "20250510-api-开放接口.md")
+	if err := os.WriteFile(doc1Path, []byte(doc1Body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	doc1 := s.AddDocument(kbID, model.Document{ID: "doc-api-v1", KnowledgeBaseID: kbID, Name: "20250510-api-开放接口.md", Path: doc1Path, ContentChecksum: hashDocumentContent(doc1Body)})
+
+	job1, _, err := s.StartWikiJob(kbID, model.WikiJobRequest{Kind: "ingest", DocumentIDs: []string{doc1.ID}, RequestKey: "fact-v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job1 = waitWikiJob(t, s, kbID, job1.ID)
+	if job1.Status != "succeeded" || len(job1.ChangedFactIDs) != 3 {
+		t.Fatalf("job1 failed: %+v", job1)
+	}
+
+	doc2Body := "本次变更仅调整编号口径：编号改为仅返回后 4 位脱敏值。其余沿用 Header Token 鉴权。"
+	doc2Path := filepath.Join(dir, "20261106-api-编号规范-knowledge.md")
+	if err := os.WriteFile(doc2Path, []byte(doc2Body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	doc2 := s.AddDocument(kbID, model.Document{ID: "doc-api-v2", KnowledgeBaseID: kbID, Name: "20261106-api-编号规范-knowledge.md", Path: doc2Path, ContentChecksum: hashDocumentContent(doc2Body)})
+
+	job2, _, err := s.StartWikiJob(kbID, model.WikiJobRequest{Kind: "ingest", DocumentIDs: []string{doc2.ID}, RequestKey: "fact-v2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job2 = waitWikiJob(t, s, kbID, job2.ID)
+	if job2.Status != "succeeded" {
+		t.Fatalf("job2 failed: %+v", job2)
+	}
+	if len(capturedActiveFacts) != 3 {
+		t.Fatalf("expected 3 activeFacts passed to round 2 compiler, got %d", len(capturedActiveFacts))
+	}
+
+	// 验证最终事实状态：3 条 active（鉴权、分页上限、新编号），1 条 superseded（旧编号）
+	activeResp, err := s.WikiFacts(kbID, WikiFactStatusActive, "", "", 0, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	activeFacts := activeResp["items"].([]model.WikiFact)
+	if len(activeFacts) != 3 {
+		t.Fatalf("expected 3 active facts, got %d: %+v", len(activeFacts), activeFacts)
+	}
+	supersededResp, err := s.WikiFacts(kbID, WikiFactStatusSuperseded, "", "", 0, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	supersededFacts := supersededResp["items"].([]model.WikiFact)
+	if len(supersededFacts) != 1 {
+		t.Fatalf("expected 1 superseded fact, got %d", len(supersededFacts))
+	}
+	oldCodeFact := supersededFacts[0]
+	if oldCodeFact.Attribute != "编号返回口径" || oldCodeFact.SupersededBy == "" || oldCodeFact.SupersededAt != "2026-11-06" {
+		t.Fatalf("unexpected superseded fact metadata: %+v", oldCodeFact)
+	}
+
+	// 验证读时守卫 filterWikiChunks：立刻过滤 superseded 旧事实，保留 active 新事实及未变更的兄弟事实
+	kbSnap, _ := s.WikiSnapshot(kbID)
+	testChunks := make([]RetrievedChunk, 0, len(kbSnap.Wiki.Facts))
+	for _, fact := range kbSnap.Wiki.Facts {
+		testChunks = append(testChunks, RetrievedChunk{
+			DocumentChunk: buildWikiFactChunk(kbID, fact, fact.IndexGeneration),
+			Score:         0.9,
+		})
+	}
+	kept := s.filterWikiChunks(testChunks, true)
+	if len(kept) != 3 {
+		t.Fatalf("expected filterWikiChunks to keep 3 active facts and drop superseded fact, got %d", len(kept))
+	}
+	for _, item := range kept {
+		if item.DocumentID == oldCodeFact.ID {
+			t.Fatalf("superseded fact %s leaked into retrieval", oldCodeFact.ID)
+		}
+	}
+
+	// 验证演进链详情 + 一键升格到 L1 顶层硬口径
+	detail, err := s.WikiFactDetail(kbID, oldCodeFact.SupersededBy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prev, ok := detail["supersedes"].(model.WikiFact); !ok || prev.ID != oldCodeFact.ID {
+		t.Fatalf("expected supersedes chain to point to %s, got %+v", oldCodeFact.ID, detail["supersedes"])
+	}
+	promotedRule, _, created, err := s.PromoteWikiFactToExplicitRule(kbID, oldCodeFact.SupersededBy, "", "", 10, "user", "")
+	if err != nil || !created || promotedRule.Module != "开放平台接口" || promotedRule.Title != "编号返回口径" {
+		t.Fatalf("promote fact failed: rule=%+v created=%v err=%v", promotedRule, created, err)
+	}
+}
+
+// TestWikiFactConflictProtectsExplicitRule 验证 L1 顶层硬口径绝对不可被后台 Wiki 静默覆写：
+// 矛盾资料只落盘为 conflict 候选并触发 high 级别 explicit-rule-conflict 告警。
+func TestWikiFactConflictProtectsExplicitRule(t *testing.T) {
+	var capturedRules []map[string]any
+	var targetRuleID string
+
+	s, kbID, _ := wikiFixture(t, func(req model.ChatCompletionRequest) (string, int) {
+		var payload struct {
+			Sources []struct {
+				DocumentID string `json:"documentId"`
+				Checksum   string `json:"checksum"`
+			} `json:"sources"`
+			ExplicitRules []map[string]any `json:"explicitRules"`
+		}
+		_ = json.Unmarshal([]byte(req.Messages[len(req.Messages)-1].Content), &payload)
+		capturedRules = payload.ExplicitRules
+		src := payload.Sources[0]
+		plan := model.WikiPlan{
+			Pages: []model.WikiPageChange{},
+			Facts: []model.WikiFactOperation{{
+				Op:             WikiFactOpConflict,
+				Entity:         "财务退款",
+				Attribute:      "退款周期",
+				Statement:      "新草案建议将退款期限延长至 30 天。",
+				EffectiveDate:  "2026-12-09",
+				ConflictRuleID: targetRuleID,
+				Reason:         "新文档提出 30 天退款期限，与人工确认的 L1 硬口径 7 天矛盾",
+				SourceRefs:     []model.WikiSourceRef{{DocumentID: src.DocumentID, Checksum: src.Checksum, Quote: "退款期限延长至 30 天"}},
+			}},
+		}
+		body, _ := json.Marshal(plan)
+		return string(body), 200
+	})
+
+	rule, _, err := s.UpsertExplicitRule(kbID, model.ExplicitRuleUpsertRequest{
+		Module:        "财务退款",
+		Title:         "退款周期硬口径",
+		Rule:          "标准订单退款期限严格为 7 天。",
+		EffectiveDate: "2026-01-01",
+		ConfirmedBy:   "user",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetRuleID = rule.ID
+
+	dir := t.TempDir()
+	docBody := "讨论稿：建议退款期限延长至 30 天。"
+	docPath := filepath.Join(dir, "20261209-退款讨论.md")
+	if err := os.WriteFile(docPath, []byte(docBody), 0600); err != nil {
+		t.Fatal(err)
+	}
+	doc := s.AddDocument(kbID, model.Document{ID: "doc-refund-draft", KnowledgeBaseID: kbID, Name: "20261209-退款讨论.md", Path: docPath, ContentChecksum: hashDocumentContent(docBody)})
+
+	job, _, err := s.StartWikiJob(kbID, model.WikiJobRequest{Kind: "ingest", DocumentIDs: []string{doc.ID}, RequestKey: "conflict-test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job = waitWikiJob(t, s, kbID, job.ID)
+	if job.Status != "succeeded" {
+		t.Fatalf("expected conflict job to succeed and raise issue, got %+v", job)
+	}
+	if len(capturedRules) != 1 || capturedRules[0]["ruleId"] != rule.ID {
+		t.Fatalf("expected active explicit rules injected into wiki compile payload, got %+v", capturedRules)
+	}
+
+	// 1. L1 硬口径纹丝不动
+	rulesAfter, err := s.ListExplicitRules(kbID, ExplicitRuleStatusActive, "", "")
+	if err != nil || len(rulesAfter) != 1 || rulesAfter[0].Rule != "标准订单退款期限严格为 7 天。" {
+		t.Fatalf("explicit rule was unexpectedly mutated: %+v", rulesAfter)
+	}
+
+	// 2. 冲突事实处于 conflict 挂起态，不能进入活跃召回，也不能直接升格 L1
+	conflictsResp, err := s.WikiFacts(kbID, WikiFactStatusConflict, "", "", 0, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conflicts := conflictsResp["items"].([]model.WikiFact)
+	if len(conflicts) != 1 || conflicts[0].ConflictRuleID != rule.ID {
+		t.Fatalf("expected 1 conflict fact referencing %s, got %+v", rule.ID, conflicts)
+	}
+	if _, _, _, err := s.PromoteWikiFactToExplicitRule(kbID, conflicts[0].ID, "", "", 0, "user", ""); err == nil {
+		t.Fatal("expected conflict fact promotion to be rejected before human resolution")
+	}
+
+	// 3. 自动生成 high 级别 explicit-rule-conflict 问题单
+	issuesResp, err := s.WikiIssues(kbID, "open", 0, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issues := issuesResp["items"].([]model.WikiIssue)
+	if len(issues) != 1 || issues[0].Type != "explicit-rule-conflict" || issues[0].Severity != "high" || len(issues[0].RuleIDs) != 1 || issues[0].RuleIDs[0] != rule.ID {
+		t.Fatalf("expected high explicit-rule-conflict issue, got %+v", issues)
+	}
+
+	// 4. 人工裁决通过后可转为 active 并进入召回
+	resolved, err := s.UpdateWikiFact(kbID, conflicts[0].ID, WikiFactStatusActive, "业务总监已拍板延长至30天", "", "", "", "")
+	if err != nil || resolved.Status != WikiFactStatusActive {
+		t.Fatalf("manual fact resolution failed: %+v err=%v", resolved, err)
+	}
+
+	// 5. 原始来源删除后，依赖该来源的 fact 标记为 missing-source 且结构 lint 报错
+	if _, err := s.DeleteDocument(kbID, doc.ID); err != nil {
+		t.Fatal(err)
+	}
+	lintJob, _, err := s.StartWikiJob(kbID, model.WikiJobRequest{Kind: "lint", RequestKey: "lint-after-delete"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lintJob = waitWikiJob(t, s, kbID, lintJob.ID)
+	if lintJob.Status != "succeeded" {
+		t.Fatalf("lint job failed: %+v", lintJob)
+	}
+	issuesAfterDelete, _ := s.WikiIssues(kbID, "open", 0, 20)
+	foundMissing := false
+	for _, item := range issuesAfterDelete["items"].([]model.WikiIssue) {
+		if item.Type == "missing-source" && strings.Contains(item.Reason, doc.ID) {
+			foundMissing = true
+		}
+	}
+	if !foundMissing {
+		t.Fatalf("expected missing-source lint issue for fact after source deletion, got %+v", issuesAfterDelete["items"])
+	}
+}
+
+// TestWikiCompileBudgetsLargeActiveFactsByRelevance 验证大知识库存在数百条活跃原子事实时，
+// 编译器按相关性筛选并在预算内截断 activeFacts，不触发 60000 字符容量失败且不挤占关联旧页。
+func TestWikiCompileBudgetsLargeActiveFactsByRelevance(t *testing.T) {
+	var capturedInputRunes int
+	var capturedFactIDs []string
+	var capturedRelatedPageIDs []string
+
+	s, kbID, doc := wikiFixture(t, func(req model.ChatCompletionRequest) (string, int) {
+		input := req.Messages[len(req.Messages)-1].Content
+		capturedInputRunes = len([]rune(input))
+		var payload struct {
+			Sources      []wikiSourceInput `json:"sources"`
+			ActiveFacts  []map[string]any  `json:"activeFacts"`
+			RelatedPages []map[string]any  `json:"relatedPages"`
+		}
+		if err := json.Unmarshal([]byte(input), &payload); err != nil {
+			t.Fatalf("unmarshal compile payload: %v", err)
+		}
+		capturedFactIDs = nil
+		for _, item := range payload.ActiveFacts {
+			if id, ok := item["factId"].(string); ok {
+				capturedFactIDs = append(capturedFactIDs, id)
+			}
+		}
+		capturedRelatedPageIDs = nil
+		for _, item := range payload.RelatedPages {
+			if id, ok := item["pageId"].(string); ok {
+				capturedRelatedPageIDs = append(capturedRelatedPageIDs, id)
+			}
+		}
+		src := payload.Sources[0]
+		plan := model.WikiPlan{
+			Pages: []model.WikiPageChange{
+				{
+					PageID:       "wiki-target",
+					BaseRevision: 1,
+					Title:        "开放平台接口分组权限",
+					PageType:     "topic",
+					Markdown:     "# 现行生效结论\n开放接口分组权限已改为调用方级配置。",
+					SourceRefs:   []model.WikiSourceRef{{DocumentID: src.DocumentID, Checksum: src.Checksum, Quote: src.Content}},
+				},
+			},
+			Facts: []model.WikiFactOperation{
+				{
+					Op:            WikiFactOpSupersede,
+					TargetFactID:  "fact-target-entity",
+					Entity:        "开放接口分组权限",
+					Attribute:     "配置粒度",
+					Statement:     "开放分组已改为每个调用方独立配置。",
+					EffectiveDate: "2026-11-25",
+					PageID:        "wiki-target",
+					SourceRefs:    []model.WikiSourceRef{{DocumentID: src.DocumentID, Checksum: src.Checksum, Quote: src.Content}},
+				},
+			},
+		}
+		raw, _ := json.Marshal(plan)
+		return string(raw), 200
+	})
+
+	// 写入指向目标主题的新原文
+	if err := os.WriteFile(doc.Path, []byte("2026-11-25 开放接口分组权限改为调用方独立配置，不再使用全局键。"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	pagePath := doc.Path + ".wiki"
+	if err := os.WriteFile(pagePath, []byte("# 开放平台接口分组权限\n旧版采用全局配置。"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s.AddDocument(kbID, model.Document{
+		ID:   "wiki-target",
+		Name: "开放平台接口分组权限",
+		Path: pagePath,
+		Kind: "wiki",
+		Wiki: &model.WikiPageMetadata{Revision: 1, PageType: "topic", Freshness: "fresh"},
+	})
+
+	// 注入 300 条总计超过 75000 字符的活跃原子事实（远超 60000 字符请求硬上限）
+	if err := s.commitWikiChange(kbID, func(kb *model.KnowledgeBase) error {
+		filler := strings.Repeat("历史无关模块业务口径说明内容", 18)
+		for i := 0; i < 298; i++ {
+			kb.Wiki.Facts = append(kb.Wiki.Facts, model.WikiFact{
+				ID:            fmt.Sprintf("fact-noise-%03d", i),
+				Entity:        fmt.Sprintf("无关历史模块-%03d", i),
+				Attribute:     fmt.Sprintf("旧属性-%03d", i),
+				Statement:     filler,
+				Status:        WikiFactStatusActive,
+				Freshness:     "fresh",
+				EffectiveDate: "2026-08-01",
+				PageID:        "wiki-other",
+				CreatedAt:     "2026-08-01T00:00:00Z",
+				UpdatedAt:     "2026-08-01T00:00:00Z",
+			})
+		}
+		kb.Wiki.Facts = append(kb.Wiki.Facts,
+			model.WikiFact{
+				ID:            "fact-target-page",
+				Entity:        "旧版接口",
+				Attribute:     "默认分组",
+				Statement:     "旧版默认开放标准档位。",
+				Status:        WikiFactStatusActive,
+				Freshness:     "fresh",
+				EffectiveDate: "2026-09-22",
+				PageID:        "wiki-target",
+				CreatedAt:     "2026-09-22T00:00:00Z",
+				UpdatedAt:     "2026-09-22T00:00:00Z",
+			},
+			model.WikiFact{
+				ID:            "fact-target-entity",
+				Entity:        "开放接口分组权限",
+				Attribute:     "配置粒度",
+				Statement:     "旧版为全局配置键。",
+				Status:        WikiFactStatusActive,
+				Freshness:     "fresh",
+				EffectiveDate: "2026-09-22",
+				PageID:        "wiki-target",
+				CreatedAt:     "2026-09-22T00:00:00Z",
+				UpdatedAt:     "2026-09-22T00:00:00Z",
+			},
+		)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	job, _, err := s.StartWikiJob(kbID, model.WikiJobRequest{
+		DocumentIDs:  []string{doc.ID},
+		TargetPageID: "wiki-target",
+		RequestKey:   "budget-large-active-facts",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job = waitWikiJob(t, s, kbID, job.ID)
+	if job.Status != "succeeded" {
+		t.Fatalf("expected compile job with 300 active facts to succeed, got %+v", job)
+	}
+	if capturedInputRunes <= 0 || capturedInputRunes > wikiPlanHardPayloadRunes {
+		t.Fatalf("expected payload within hard budget %d, got %d", wikiPlanHardPayloadRunes, capturedInputRunes)
+	}
+	if len(capturedFactIDs) == 0 || len(capturedFactIDs) > wikiActiveFactsMaxCount {
+		t.Fatalf("expected budgeted activeFacts in (0, %d], got %d", wikiActiveFactsMaxCount, len(capturedFactIDs))
+	}
+	hasTargetPageFact, hasTargetEntityFact := false, false
+	for _, id := range capturedFactIDs {
+		if id == "fact-target-page" {
+			hasTargetPageFact = true
+		}
+		if id == "fact-target-entity" {
+			hasTargetEntityFact = true
+		}
+	}
+	if !hasTargetPageFact || !hasTargetEntityFact {
+		t.Fatalf("expected high-relevance target facts to be prioritized, got %v", capturedFactIDs)
+	}
+	hasRelatedTarget := false
+	for _, id := range capturedRelatedPageIDs {
+		if id == "wiki-target" {
+			hasRelatedTarget = true
+		}
+	}
+	if !hasRelatedTarget {
+		t.Fatalf("expected target baseline page not crowded out by facts, got %v", capturedRelatedPageIDs)
+	}
+}

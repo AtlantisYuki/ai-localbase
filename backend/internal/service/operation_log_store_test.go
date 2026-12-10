@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"ai-localbase/internal/model"
+	"ai-localbase/internal/util"
 )
 
 func TestSQLiteOperationLogStoreAppendAndList(t *testing.T) {
@@ -115,6 +116,54 @@ func TestSQLiteOperationLogStorePrunesOldEntries(t *testing.T) {
 	}
 	if result.Items[0].ID != "log-prune-2" || result.Items[1].ID != "log-prune-1" {
 		t.Fatalf("expected newest two logs, got %#v", result.Items)
+	}
+}
+
+func TestSQLiteOperationLogStoreObservesExistingIDsOnReopen(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "reopen-operation-logs.db")
+	store, err := NewSQLiteOperationLogStore(dbPath)
+	if err != nil {
+		t.Fatalf("create operation log store: %v", err)
+	}
+	now := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC).Format(time.RFC3339)
+	if err := store.Append(model.OperationLogEntry{
+		ID:            "log-900001",
+		CorrelationID: "op-900002",
+		Operation:     model.OperationIndexDocument,
+		Source:        model.OperationSourceWeb,
+		Status:        model.OperationStatusSuccess,
+		StartedAt:     now,
+		FinishedAt:    now,
+		CreatedAt:     now,
+	}); err != nil {
+		t.Fatalf("append seeded log: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close initial store: %v", err)
+	}
+
+	reopened, err := NewSQLiteOperationLogStore(dbPath)
+	if err != nil {
+		t.Fatalf("reopen operation log store: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+
+	nextLogID := util.NextID("log")
+	nextOpID := util.NextID("op")
+	if nextLogID == "log-900001" || nextOpID == "op-900002" {
+		t.Fatalf("expected counters to advance past seeded IDs, got log=%s op=%s", nextLogID, nextOpID)
+	}
+	if err := reopened.Append(model.OperationLogEntry{
+		ID:            nextLogID,
+		CorrelationID: nextOpID,
+		Operation:     model.OperationIndexDocument,
+		Source:        model.OperationSourceWeb,
+		Status:        model.OperationStatusSuccess,
+		StartedAt:     now,
+		FinishedAt:    now,
+		CreatedAt:     now,
+	}); err != nil {
+		t.Fatalf("append after reopen failed: %v", err)
 	}
 }
 

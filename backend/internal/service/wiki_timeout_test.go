@@ -2,9 +2,11 @@ package service
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -60,6 +62,9 @@ func TestWikiTimeoutClients(t *testing.T) {
 	if wiki.client.Timeout != 180*time.Second || wiki.client.Transport.(*http.Transport).ResponseHeaderTimeout != 180*time.Second {
 		t.Fatal("Wiki client/header timeout mismatch")
 	}
+	if wiki.client.Transport.(*http.Transport).TLSHandshakeTimeout != 15*time.Second {
+		t.Fatalf("expected 15s handshake timeout, got %v", wiki.client.Transport.(*http.Transport).TLSHandshakeTimeout)
+	}
 	if chat.client.Timeout != 75*time.Second || chat.client.Transport.(*http.Transport).ResponseHeaderTimeout != 45*time.Second || chat.streamClient.Transport.(*http.Transport).ResponseHeaderTimeout != 45*time.Second {
 		t.Fatal("ordinary chat defaults changed")
 	}
@@ -103,5 +108,25 @@ func TestWikiTimeoutDelayedHTTP(t *testing.T) {
 		if degraded != (timeout < 100*time.Millisecond) {
 			t.Fatalf("timeout %v degraded=%v", timeout, degraded)
 		}
+	}
+}
+
+// TestDescribeModelErrorSeparatesNetworkDialFromThinkingTimeout 验证建连超时不再误报为模型思考超时。
+func TestDescribeModelErrorSeparatesNetworkDialFromThinkingTimeout(t *testing.T) {
+	dialErr := fmt.Errorf("failed to call model api: dial tcp 192.0.2.1:8443: i/o timeout: %w", context.DeadlineExceeded)
+	dialDesc := describeModelError(dialErr)
+	if !strings.Contains(dialDesc, "模型服务网络连接") || strings.Contains(dialDesc, "模型响应超时") {
+		t.Fatalf("dial error misclassified: %s", dialDesc)
+	}
+	if !isWikiTransientDialError(dialDesc) {
+		t.Fatalf("expected dial error to trigger transient dial retry: %s", dialDesc)
+	}
+
+	thinkingDesc := describeModelError(fmt.Errorf("failed to call model api: %w", context.DeadlineExceeded))
+	if !strings.Contains(thinkingDesc, "模型响应超时") {
+		t.Fatalf("thinking timeout misclassified: %s", thinkingDesc)
+	}
+	if isWikiTransientDialError(thinkingDesc) {
+		t.Fatalf("thinking timeout must not trigger dial retry: %s", thinkingDesc)
 	}
 }

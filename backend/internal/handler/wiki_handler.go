@@ -44,7 +44,7 @@ func (h *AppHandler) WikiChanges(c *gin.Context) {
 // wikiRequest 将路径、查询和请求体统一交给业务契约；路径范围始终优先于请求体。
 func (h *AppHandler) wikiRequest(c *gin.Context, action string) {
 	arguments := map[string]any{}
-	if c.Request.Method == http.MethodPut || c.Request.Method == http.MethodPatch || (c.Request.Method == http.MethodPost && action != "wiki.job.retry") {
+	if c.Request.Method == http.MethodPut || c.Request.Method == http.MethodPatch || (c.Request.Method == http.MethodPost && action != "wiki.job.retry" && (action != "wiki.fact.promote" || c.Request.ContentLength > 0)) {
 		if err := c.ShouldBindJSON(&arguments); err != nil || arguments == nil {
 			c.JSON(400, gin.H{"error": "请求体必须为 JSON 对象", "code": "invalid_input"})
 			return
@@ -66,7 +66,7 @@ func (h *AppHandler) wikiRequest(c *gin.Context, action string) {
 		}
 	}
 	arguments["knowledgeBaseId"] = c.Param("id")
-	for _, key := range []string{"jobId", "pageId", "documentId", "checksum", "issueId"} {
+	for _, key := range []string{"jobId", "pageId", "documentId", "checksum", "issueId", "factId"} {
 		if value := c.Param(key); value != "" {
 			arguments[key] = value
 		}
@@ -199,6 +199,48 @@ func (h *AppHandler) WikiListIssues(c *gin.Context) { h.wikiRequest(c, "wiki.iss
 // @Failure 400,404 {object} map[string]interface{}
 // @Router /api/knowledge-bases/{id}/wiki/issues/{issueId} [patch]
 func (h *AppHandler) WikiUpdateIssue(c *gin.Context) { h.wikiRequest(c, "wiki.issue.update") }
+
+// WikiListFacts 分页浏览本库 L2 原子事实条目。
+// @Summary 浏览 L2 原子事实
+// @Param id path string true "知识库 ID"
+// @Param status query string false "active/superseded/conflict/archived/all，默认 active"
+// @Param entity query string false "按实体模块筛选"
+// @Param query query string false "按关键词筛选"
+// @Param cursor query string false "下一页游标"
+// @Param limit query int false "默认 20，最多 100"
+// @Success 200 {object} map[string]interface{}
+// @Failure 400,404 {object} map[string]interface{}
+// @Router /api/knowledge-bases/{id}/wiki/facts [get]
+func (h *AppHandler) WikiListFacts(c *gin.Context) { h.wikiRequest(c, "wiki.fact.list") }
+
+// WikiGetFact 读取单条 L2 原子事实及其覆盖演进链。
+// @Summary 读取单条 L2 原子事实
+// @Param id path string true "知识库 ID"
+// @Param factId path string true "事实 ID"
+// @Success 200 {object} map[string]interface{}
+// @Failure 404 {object} map[string]interface{}
+// @Router /api/knowledge-bases/{id}/wiki/facts/{factId} [get]
+func (h *AppHandler) WikiGetFact(c *gin.Context) { h.wikiRequest(c, "wiki.fact.get") }
+
+// WikiUpdateFact 人工裁决、修正或停用单条 L2 原子事实。
+// @Summary 更新或裁决 L2 原子事实
+// @Param id path string true "知识库 ID"
+// @Param factId path string true "事实 ID"
+// @Param body body object true "reason 必填，可选 status/statement/entity/attribute/effectiveDate"
+// @Success 200 {object} map[string]interface{}
+// @Failure 400,404 {object} map[string]interface{}
+// @Router /api/knowledge-bases/{id}/wiki/facts/{factId} [patch]
+func (h *AppHandler) WikiUpdateFact(c *gin.Context) { h.wikiRequest(c, "wiki.fact.update") }
+
+// WikiPromoteFact 将已验证的活跃 L2 原子事实一键升格为 L1 顶层硬口径。
+// @Summary 将原子事实升格为顶层硬口径
+// @Param id path string true "知识库 ID"
+// @Param factId path string true "事实 ID"
+// @Param body body object false "可选 module/title/priority/confirmedBy/supersedesId"
+// @Success 200,201 {object} map[string]interface{}
+// @Failure 400,404,409 {object} map[string]interface{}
+// @Router /api/knowledge-bases/{id}/wiki/facts/{factId}/promote [post]
+func (h *AppHandler) WikiPromoteFact(c *gin.Context) { h.wikiRequest(c, "wiki.fact.promote") }
 
 // WikiExport 导出知识页 Markdown、目录和任务日志，不包含全部原始资料。
 // @Summary 导出知识页 ZIP

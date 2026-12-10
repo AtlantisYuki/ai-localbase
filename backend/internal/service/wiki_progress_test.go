@@ -186,4 +186,36 @@ func TestWikiProgressValidation(t *testing.T) {
 	if result["jobs"].(map[string]any)["total"] != 1 {
 		t.Fatal("status filtering failed")
 	}
+
+	// 验证跨库 __all__、进行中复合筛选（running 排在 queued 前）与失败/异常复合筛选。
+	other, err := s.CreateKnowledgeBase(model.KnowledgeBaseInput{Name: "第二知识库"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.commitWikiChange(other.ID, func(kb *model.KnowledgeBase) error {
+		kb.Wiki.Jobs = append(kb.Wiki.Jobs,
+			model.WikiJob{ID: "job-other-failed", Status: "failed", CreatedAt: "2026-12-10T01:00:00Z"},
+			model.WikiJob{ID: "job-other-queued", Status: "queued", CreatedAt: "2026-12-10T02:00:00Z"},
+		)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	allActive, err := s.WikiProgress("__all__", "active", 0, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	activeItems := allActive["jobs"].(map[string]any)["items"].([]WikiJobProgress)
+	if len(activeItems) != 3 || activeItems[0].Status != "running" || activeItems[0].KnowledgeBaseID != id {
+		t.Fatalf("expected 3 active cross-kb jobs with running first, got %+v", activeItems)
+	}
+
+	allAttention, err := s.WikiProgress("__all__", "attention", 0, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if allAttention["jobs"].(map[string]any)["total"] != 3 {
+		t.Fatalf("expected 3 attention jobs (failed+partial+needs_split), got %+v", allAttention["jobs"])
+	}
 }

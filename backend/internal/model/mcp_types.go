@@ -167,6 +167,35 @@ type MCPJobGetArguments struct {
 	JobID string `json:"jobId"`
 }
 
+// MCPExplicitRuleListArguments 描述 explicit_rule_list 工具的输入参数。
+type MCPExplicitRuleListArguments struct {
+	KnowledgeBaseID string `json:"knowledgeBaseId"`
+	Status          string `json:"status,omitempty"`
+	Module          string `json:"module,omitempty"`
+	Query           string `json:"query,omitempty"`
+}
+
+// MCPExplicitRuleUpsertArguments 描述 explicit_rule_upsert 工具的输入参数。
+type MCPExplicitRuleUpsertArguments struct {
+	KnowledgeBaseID string   `json:"knowledgeBaseId"`
+	ID              string   `json:"id,omitempty"`
+	Module          string   `json:"module,omitempty"`
+	Title           string   `json:"title"`
+	Rule            string   `json:"rule"`
+	Priority        int      `json:"priority,omitempty"`
+	EffectiveDate   string   `json:"effectiveDate,omitempty"`
+	SourceDocIDs    []string `json:"sourceDocIds,omitempty"`
+	ConfirmedBy     string   `json:"confirmedBy,omitempty"`
+	SupersedesID    string   `json:"supersedesId,omitempty"`
+}
+
+// MCPExplicitRuleArchiveArguments 描述 explicit_rule_archive 工具的输入参数。
+type MCPExplicitRuleArchiveArguments struct {
+	KnowledgeBaseID string `json:"knowledgeBaseId"`
+	RuleID          string `json:"ruleId"`
+	Reason          string `json:"reason"`
+}
+
 // MCPResourceReadParams 描述 resources/read 的输入参数。
 type MCPResourceReadParams struct {
 	URI string `json:"uri"`

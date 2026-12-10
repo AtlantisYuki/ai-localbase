@@ -4,15 +4,44 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"ai-localbase/internal/model"
+)
+
+const (
+	// wikiBatchSourceRunes 收紧单批进入综合阶段的来源体积，避免长文单次 plan 生成过大 JSON 触发超时。
+	wikiBatchSourceRunes = 10000
+	// wikiWorkingDraftFreezeRunes 累计草稿接近该大小时提前封存当前主题组，防止多批文档尾批膨胀。
+	wikiWorkingDraftFreezeRunes = 18000
+	// wikiPlanBaselineLimitRunes 为已有知识页基线预留的上限，确保为 activeFacts 与指令留出余量。
+	wikiPlanBaselineLimitRunes = 42000
+	// wikiPlanSoftPayloadRunes 留出 4000 字符安全缓冲，避免 activeFacts 触碰 60000 字符硬上限。
+	wikiPlanSoftPayloadRunes = 56000
+	// wikiPlanHardPayloadRunes 单次 plan 请求体字符硬上限。
+	wikiPlanHardPayloadRunes = 60000
+	// wikiActiveFactsBudgetRunes 单批带入模型的活跃原子事实字符预算上限。
+	wikiActiveFactsBudgetRunes = 14000
+	// wikiActiveFactsMaxCount 单批带入模型的活跃原子事实数量上限。
+	wikiActiveFactsMaxCount = 60
 )
 
 // compileWikiBatches 按事实段分批综合，草稿只在内存中合并，全部通过后才统一发布。
 // 当前工作稿和可容纳的完整基线进入模型；较大主题保留在服务端，后续生成关联页。
 // 不裁剪来源或已完成草稿，不放宽发布冲突检查，全部批次成功后才返回发布计划。
-func (s *AppService) compileWikiBatches(job *model.WikiJob, config model.ChatModelConfig, kb model.KnowledgeBase, sources []wikiSourceInput, directory []map[string]any, selected map[string]bool) (model.WikiPlan, error) {
+func (s *AppService) compileWikiBatches(job *model.WikiJob, config model.ChatModelConfig, kb model.KnowledgeBase, sources []wikiSourceInput, directory []map[string]any, selected map[string]bool, semanticFactRank map[string]int) (model.WikiPlan, error) {
+	evidenceLookup := map[string]model.WikiSourceRef{}
+	for _, source := range sources {
+		for _, ev := range source.Evidences {
+			evidenceLookup[ev.EvidenceID] = model.WikiSourceRef{
+				DocumentID: source.DocumentID,
+				Checksum:   source.Checksum,
+				Quote:      ev.Quote,
+			}
+		}
+	}
 	batches := [][]wikiSourceInput{{}}
 	size := 0
 	for _, source := range sources {
@@ -20,14 +49,15 @@ func (s *AppService) compileWikiBatches(job *model.WikiJob, config model.ChatMod
 		if err != nil {
 			return model.WikiPlan{}, err
 		}
-		length := len([]rune(string(encoded)))
-		if size > 0 && size+length > 18000 {
+		length := utf8.RuneCount(encoded)
+		if size > 0 && size+length > wikiBatchSourceRunes {
 			batches = append(batches, nil)
 			size = 0
 		}
 		batches[len(batches)-1] = append(batches[len(batches)-1], source)
 		size += length
 	}
+	job.TotalBatches, job.ProcessedBatches = len(batches), 0
 	plan := model.WikiPlan{Pages: []model.WikiPageChange{}}
 	// 已完成的主题留在服务端，后续上下文只携带当前工作稿，发布时再合成整批。
 	frozen := model.WikiPlan{Pages: []model.WikiPageChange{}}
@@ -41,6 +71,7 @@ func (s *AppService) compileWikiBatches(job *model.WikiJob, config model.ChatMod
 			protected[id] = map[string]any{"pageId": page.PageID, "key": page.Key, "title": page.Title, "reason": "已完成主题，后续内容请创建关联专题页"}
 		}
 		frozen.Pages = append(frozen.Pages, plan.Pages...)
+		frozen.Facts = append(frozen.Facts, plan.Facts...)
 		frozen.Issues = append(frozen.Issues, plan.Issues...)
 		plan = model.WikiPlan{Pages: []model.WikiPageChange{}}
 	}
@@ -50,7 +81,7 @@ func (s *AppService) compileWikiBatches(job *model.WikiJob, config model.ChatMod
 		if err != nil {
 			return plan, err
 		}
-		workingSize := len([]rune(string(working)))
+		workingSize := utf8.RuneCount(working)
 		for _, page := range plan.Pages {
 			if page.PageID == "" {
 				continue
@@ -65,11 +96,11 @@ func (s *AppService) compileWikiBatches(job *model.WikiJob, config model.ChatMod
 					if err != nil {
 						return plan, err
 					}
-					workingSize += len([]rune(string(body))) + len([]rune(string(metadata)))
+					workingSize += utf8.RuneCount(body) + utf8.RuneCount(metadata)
 				}
 			}
 		}
-		if workingSize > 24000 || len(plan.Pages) >= 12 {
+		if workingSize > wikiWorkingDraftFreezeRunes || len(plan.Pages) >= 12 {
 			freezeDraft()
 		}
 		previous := plan
@@ -85,7 +116,36 @@ func (s *AppService) compileWikiBatches(job *model.WikiJob, config model.ChatMod
 				required[page.PageID] = true
 			}
 		}
-		payload := map[string]any{"sources": batch, "directory": directory, "relatedPages": pages, "previousPlan": previous, "protectedPages": protected, "batch": batchIndex + 1, "batchCount": len(batches), "captureText": job.CaptureText, "targetPageId": job.TargetPageID}
+		explicitRules := make([]map[string]any, 0)
+		for _, rule := range kb.ExplicitRules {
+			if rule.Status != ExplicitRuleStatusActive {
+				continue
+			}
+			explicitRules = append(explicitRules, map[string]any{
+				"ruleId":        rule.ID,
+				"module":        rule.Module,
+				"title":         rule.Title,
+				"rule":          rule.Rule,
+				"effectiveDate": rule.EffectiveDate,
+			})
+		}
+		payload := map[string]any{"sources": batch, "directory": directory, "relatedPages": pages, "activeFacts": []map[string]any{}, "explicitRules": explicitRules, "previousPlan": previous, "protectedPages": protected, "batch": batchIndex + 1, "batchCount": len(batches), "captureText": job.CaptureText, "targetPageId": job.TargetPageID}
+		batchDocIDs := make(map[string]bool, len(batch))
+		for _, src := range batch {
+			batchDocIDs[src.DocumentID] = true
+		}
+		// refreshActiveFacts 按本批相关性及剩余容量预算裁剪 activeFacts，避免大库事实数把请求体顶爆。
+		refreshActiveFacts := func() error {
+			payload["activeFacts"] = []map[string]any{}
+			baseEncoded, err := json.Marshal(payload)
+			if err != nil {
+				return err
+			}
+			remaining := wikiPlanSoftPayloadRunes - utf8.RuneCount(baseEncoded)
+			budget := min(wikiActiveFactsBudgetRunes, remaining)
+			payload["activeFacts"] = selectWikiActiveFactsForBatch(kb, batch, batchDocIDs, read, selected, semanticFactRank, budget, wikiActiveFactsMaxCount)
+			return nil
+		}
 		// loadBaseline 在发送前读完整正文；目录身份不能当作已读基线。
 		loadBaseline := func(id string) error {
 			if read[id] || protected[id] != nil {
@@ -109,11 +169,15 @@ func (s *AppService) compileWikiBatches(job *model.WikiJob, config model.ChatMod
 					"links":        doc.Wiki.Links,
 				})
 				payload["relatedPages"] = pages
+				// 校验基线容量时临时置空 activeFacts，防止已有事实挤占基线页预算。
+				savedFacts := payload["activeFacts"]
+				payload["activeFacts"] = []map[string]any{}
 				encoded, err := json.Marshal(payload)
+				payload["activeFacts"] = savedFacts
 				if err != nil {
 					return err
 				}
-				if len([]rune(string(encoded))) > 54000 {
+				if utf8.RuneCount(encoded) > wikiPlanBaselineLimitRunes {
 					// 完整旧页装不下时禁止覆盖；模型用本批原始证据生成关联专题。
 					pages = pages[:len(pages)-1]
 					payload["relatedPages"] = pages
@@ -131,10 +195,6 @@ func (s *AppService) compileWikiBatches(job *model.WikiJob, config model.ChatMod
 			}
 		}
 		// 优先加载与本批来源直接共享血缘或标题命中的已有页，防止无关大页抢占容量把目标合并页挤进 protectedPages。
-		batchDocIDs := make(map[string]bool, len(batch))
-		for _, src := range batch {
-			batchDocIDs[src.DocumentID] = true
-		}
 		prioritized := make([]string, 0, len(selected))
 		secondary := make([]string, 0, len(selected))
 		for _, doc := range kb.Documents {
@@ -167,17 +227,21 @@ func (s *AppService) compileWikiBatches(job *model.WikiJob, config model.ChatMod
 				return plan, err
 			}
 		}
-		instruction := wikiRules + "\n当前按批读取来源（sources 已按 documentDate 升序排列，并附 sourceRole）。previousPlan 是当前主题组的已校验草稿，输出必须包含其全部页面（保留 key/pageId）并合并本批事实，禁止丢弃有效内容及证据。同业务模块必须优先复用 relatedPages 中已有常青主题页原地演化：标题禁止带日期/版本号/阶段名，正文精炼在 1500~3500 字符内，仅用 [doc-xx] 轻脚注（严禁在正文拼贴原文长摘录），彻底剔除 Git/测试/施工看板等过程噪点，并清晰区分「## 现行生效结论」与「## 历史变更与已失效口径」。protectedPages 中的页面完整保存在服务端，本批不可修改，也不要重复返回；仅对确属独立新主题且无法合并的内容创建有独立标题的关联专题页，links 引用其 pageId 或 key，禁止沿用其标题和别名。仅 relatedPages 提供了可修改的完整基线。需要其他页面时只返回 {\"readPageIds\":[\"页面ID\"]}，读取后再输出计划。每次最多输出15页，新页面key须带本批batch编号，避免跨批同键冲突。"
+		if err := refreshActiveFacts(); err != nil {
+			return plan, err
+		}
+		instruction := wikiRules + "\n当前按批读取来源（sources 已按 documentDate 升序排列，并附 sourceRole）。当 sources 条目提供 evidences 列表时，pages 与 facts 的 sourceRefs 优先直接填写 {\"evidenceId\":\"ev-...\"}，由服务端自动回填完整 documentId、checksum 与逐字原文，无需手抄长引文；短文无 evidences 时再填写原文连续 quote。activeFacts 为与本批最相关的现行 L2 原子事实（大库已按相关性与预算筛选），explicitRules 为只读 L1 顶层硬口径（严禁改写，若矛盾必须输出 op=\"conflict\" 并附 conflictRuleId）。previousPlan 是当前主题组的已校验页面草稿：若本批修改其中页面请保留其 pageId/key 并合并正文，前序批次已核验的页面 sourceRefs、未改动的旧草稿页以及前批已提交的 facts/issues 均由服务端自动保底保留，本批只需专注输出本批新增或更新的页面与事实迁移，无需重复抄写前批事实。同业务模块优先复用 relatedPages 已有常青页原地演化，并同步在 facts 中输出精确的 add/confirm/supersede/conflict 原子事实迁移（局部变更只 supersede 被替代的单条 factId，保留其余事实 active）。protectedPages 中的页面完整保存在服务端，本批不可修改，也不要重复返回。仅 relatedPages 提供了可修改的完整基线。需要其他页面时只返回 {\"readPageIds\":[\"页面ID\"]}，读取后再输出计划。每次最多输出15页、40条事实迁移，新页面key与事实key须带本批batch编号，避免跨批同键冲突。"
 		corrections, reads := 0, 0
 		for {
 			encoded, err := json.Marshal(payload)
 			if err != nil {
 				return plan, err
 			}
-			if len([]rune(string(encoded))) > 60000 {
+			if utf8.RuneCount(encoded) > wikiPlanHardPayloadRunes {
 				return plan, fmt.Errorf("本批目录或来源超过自动整理容量，未发布任何草稿")
 			}
 			job.Stage, job.TotalPages, job.CheckedPages = "plan", len(directory), len(read)
+			job.TotalBatches, job.ProcessedBatches = len(batches), batchIndex
 			text, err := s.wikiModelText(job, config, instruction, string(encoded))
 			if err != nil {
 				return plan, err
@@ -212,12 +276,18 @@ func (s *AppService) compileWikiBatches(job *model.WikiJob, config model.ChatMod
 						return plan, err
 					}
 				}
+				if err := refreshActiveFacts(); err != nil {
+					return plan, err
+				}
 				reads++
 				instruction += "\n请求页面的读取结果已更新：relatedPages 包含可修改的完整基线，baseRevision 使用其版本；protectedPages 标记本批不可修改的页面，请创建关联专题页。"
 				continue
 			}
 			if validationErr == nil && len(candidate.Pages) > 15 {
 				validationErr = fmt.Errorf("one source batch must produce at most 15 topic pages")
+			}
+			if validationErr == nil && len(candidate.Facts) > maxFactsPerBatch {
+				validationErr = fmt.Errorf("one source batch must produce at most %d fact operations", maxFactsPerBatch)
 			}
 			if validationErr == nil {
 				for _, page := range candidate.Pages {
@@ -234,7 +304,28 @@ func (s *AppService) compileWikiBatches(job *model.WikiJob, config model.ChatMod
 				}
 			}
 			if validationErr == nil {
+				validationErr = resolveAndCanonicalizeWikiPlanSources(&candidate, kb.Documents, evidenceLookup)
+			}
+			if validationErr == nil {
+				mergeWikiPreviousPlanPages(&candidate, previous)
 				validationErr = validateWikiPlanSources(candidate, kb.Documents)
+			}
+			if validationErr == nil && len(candidate.Facts) > 0 {
+				candidatePageKeys := map[string]string{}
+				candidateSeenPages := map[string]bool{}
+				for _, page := range append(append([]model.WikiPageChange{}, frozen.Pages...), candidate.Pages...) {
+					id := page.PageID
+					if id == "" {
+						id = page.Key
+					}
+					if page.Key != "" {
+						candidatePageKeys[page.Key] = id
+					}
+					if id != "" {
+						candidateSeenPages[id] = true
+					}
+				}
+				validationErr = validateWikiFactOperations(candidate.Facts, kb, candidatePageKeys, candidateSeenPages)
 			}
 			if validationErr == nil {
 				for _, page := range candidate.Pages {
@@ -274,21 +365,35 @@ func (s *AppService) compileWikiBatches(job *model.WikiJob, config model.ChatMod
 				}
 			}
 			if validationErr == nil {
+				// 本批通过校验的原子事实与问题直接转入服务端 frozen 累加池，不塞回 previousPlan，避免后续批次重复抄写膨胀上下文。
+				frozen.Facts = append(frozen.Facts, candidate.Facts...)
+				frozen.Issues = append(frozen.Issues, candidate.Issues...)
+				candidate.Facts = nil
+				candidate.Issues = nil
 				plan = candidate
+				job.ProcessedBatches = batchIndex + 1
+				if err := s.saveWikiJob(*job); err != nil {
+					return plan, err
+				}
 				break
 			}
 			if business, ok := validationErr.(*WikiError); ok && business.Code != "invalid_model_evidence" {
 				return plan, validationErr
 			}
-			if corrections >= 1 {
+			maxCorrections := 1
+			if business, ok := validationErr.(*WikiError); ok && business.Code == "invalid_model_evidence" {
+				maxCorrections = 2
+			}
+			if corrections >= maxCorrections {
 				return plan, fmt.Errorf("wiki plan still invalid after correction: %w", validationErr)
 			}
 			corrections++
-			instruction += "\n上次输出未通过格式或来源检查：" + validationErr.Error() + "。请根据本次输入重新生成完整计划。"
+			instruction += "\n上次输出未通过格式或来源检查：" + validationErr.Error() + "。请重点修正上述报错项（若来源含 evidences 列表，sourceRefs 请直接填写 {\"evidenceId\":\"ev-...\"} 避免手抄误差），并根据本次输入重新生成完整计划。"
 		}
 	}
 	// 合并服务端保留的完整主题与最后工作稿，一次发布，任何失败都不发布中间结果。
 	plan.Pages = append(frozen.Pages, plan.Pages...)
+	plan.Facts = append(frozen.Facts, plan.Facts...)
 	plan.Issues = append(frozen.Issues, plan.Issues...)
 	if job.Kind == "capture" && len(job.DocumentIDs) == 0 {
 		for _, page := range plan.Pages {
@@ -299,6 +404,108 @@ func (s *AppService) compileWikiBatches(job *model.WikiJob, config model.ChatMod
 	}
 	job.Stage = "validate"
 	return plan, s.saveWikiJob(*job)
+}
+
+// selectWikiActiveFactsForBatch 按与本批来源的相关性（同源 > 已读/关联页 > 语义召回 > 实体属性词面命中 > 最新补充）筛选活跃原子事实，
+// 并在字符预算与条数上限内打包，确保大知识库不会因全量 activeFacts 顶爆 60000 字符容量或拖慢单次综合。
+func selectWikiActiveFactsForBatch(kb model.KnowledgeBase, batch []wikiSourceInput, batchDocIDs map[string]bool, readPages map[string]bool, selectedPages map[string]bool, semanticFactRank map[string]int, budgetRunes int, maxFacts int) []map[string]any {
+	if kb.Wiki == nil || len(kb.Wiki.Facts) == 0 || budgetRunes <= 0 || maxFacts <= 0 {
+		return []map[string]any{}
+	}
+	var batchTextBuilder strings.Builder
+	for _, src := range batch {
+		batchTextBuilder.WriteString(src.Name)
+		batchTextBuilder.WriteByte('\n')
+		batchTextBuilder.WriteString(src.searchText())
+		batchTextBuilder.WriteByte('\n')
+	}
+	batchTextLower := strings.ToLower(batchTextBuilder.String())
+
+	type scoredFact struct {
+		fact  model.WikiFact
+		score int
+	}
+	candidates := make([]scoredFact, 0, len(kb.Wiki.Facts))
+	for _, fact := range kb.Wiki.Facts {
+		if fact.Status != WikiFactStatusActive {
+			continue
+		}
+		score := 0
+		for _, ref := range fact.SourceRefs {
+			if batchDocIDs[ref.DocumentID] {
+				score = max(score, 400)
+				break
+			}
+		}
+		if fact.PageID != "" {
+			if readPages[fact.PageID] {
+				score = max(score, 300)
+			} else if selectedPages[fact.PageID] {
+				score = max(score, 250)
+			}
+		}
+		if rank, ok := semanticFactRank[fact.ID]; ok {
+			semanticScore := 220 - rank
+			if semanticScore < 160 {
+				semanticScore = 160
+			}
+			score = max(score, semanticScore)
+		}
+		lexicalHits := 0
+		if entity := strings.ToLower(strings.TrimSpace(fact.Entity)); utf8.RuneCountInString(entity) >= 2 && strings.Contains(batchTextLower, entity) {
+			lexicalHits += 2
+		}
+		if attr := strings.ToLower(strings.TrimSpace(fact.Attribute)); utf8.RuneCountInString(attr) >= 2 && strings.Contains(batchTextLower, attr) {
+			lexicalHits++
+		}
+		if lexicalHits > 0 {
+			score += 80 + lexicalHits*10
+		}
+		candidates = append(candidates, scoredFact{fact: fact, score: score})
+	}
+	sort.SliceStable(candidates, func(i, j int) bool {
+		if candidates[i].score != candidates[j].score {
+			return candidates[i].score > candidates[j].score
+		}
+		if candidates[i].fact.EffectiveDate != candidates[j].fact.EffectiveDate {
+			return candidates[i].fact.EffectiveDate > candidates[j].fact.EffectiveDate
+		}
+		if candidates[i].fact.UpdatedAt != candidates[j].fact.UpdatedAt {
+			return candidates[i].fact.UpdatedAt > candidates[j].fact.UpdatedAt
+		}
+		return candidates[i].fact.ID > candidates[j].fact.ID
+	})
+
+	picked := make([]map[string]any, 0, min(len(candidates), maxFacts))
+	usedRunes := 2 // JSON "[]"
+	for _, item := range candidates {
+		if len(picked) >= maxFacts {
+			break
+		}
+		entry := map[string]any{
+			"factId":        item.fact.ID,
+			"entity":        item.fact.Entity,
+			"attribute":     item.fact.Attribute,
+			"statement":     item.fact.Statement,
+			"effectiveDate": item.fact.EffectiveDate,
+			"pageId":        item.fact.PageID,
+			"sourceDocIds":  factSourceDocIDs(item.fact.SourceRefs),
+		}
+		encoded, err := json.Marshal(entry)
+		if err != nil {
+			continue
+		}
+		entryRunes := utf8.RuneCount(encoded) + 1
+		if usedRunes+entryRunes > budgetRunes {
+			if budgetRunes-usedRunes < 80 {
+				break
+			}
+			continue
+		}
+		picked = append(picked, entry)
+		usedRunes += entryRunes
+	}
+	return picked
 }
 
 // dedupeWikiSourceRefs 去除同一页面内完全重复的来源引文条目，防止重复引文无限滚雪球。
@@ -317,4 +524,49 @@ func dedupeWikiSourceRefs(refs []model.WikiSourceRef) []model.WikiSourceRef {
 		result = append(result, ref)
 	}
 	return result
+}
+
+// mergeWikiPreviousPlanPages 在多批长文合并时由服务端保底保留前批已核验的页面证据与未改动页面：
+// 1) 同页更新时自动将前批已核验的 SourceRefs 与本批 SourceRefs 合并去重，并补齐遗漏的 Key；
+// 2) 模型未重复回吐的未改动前批页面自动顺延保留，避免因最后几批遗漏抄写导致整批作废。
+func mergeWikiPreviousPlanPages(candidate *model.WikiPlan, previous model.WikiPlan) {
+	if len(previous.Pages) == 0 {
+		return
+	}
+	carried := make([]model.WikiPageChange, 0)
+	for _, old := range previous.Pages {
+		matchedIndex := -1
+		for i := range candidate.Pages {
+			next := candidate.Pages[i]
+			if old.PageID != "" && old.PageID == next.PageID {
+				matchedIndex = i
+				break
+			}
+			if old.PageID == "" && next.PageID == "" {
+				if (old.Key != "" && old.Key == next.Key) ||
+					strings.EqualFold(strings.TrimSpace(old.Title), strings.TrimSpace(next.Title)) {
+					matchedIndex = i
+					break
+				}
+			}
+		}
+		if matchedIndex >= 0 {
+			next := &candidate.Pages[matchedIndex]
+			if old.PageID == "" && old.Key != "" && next.Key == "" {
+				next.Key = old.Key
+			}
+			if old.PageID == "" && strings.TrimSpace(next.Title) == "" {
+				next.Title = old.Title
+			}
+			mergedRefs := make([]model.WikiSourceRef, 0, len(old.SourceRefs)+len(next.SourceRefs))
+			mergedRefs = append(mergedRefs, old.SourceRefs...)
+			mergedRefs = append(mergedRefs, next.SourceRefs...)
+			next.SourceRefs = dedupeWikiSourceRefs(mergedRefs)
+			continue
+		}
+		carried = append(carried, old)
+	}
+	if len(carried) > 0 {
+		candidate.Pages = append(carried, candidate.Pages...)
+	}
 }

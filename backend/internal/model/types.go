@@ -79,8 +79,45 @@ type KnowledgeBase struct {
 	Description string     `json:"description"`
 	Documents   []Document `json:"documents"`
 	CreatedAt   string     `json:"createdAt"`
+	// ExplicitRules 保存人工确认的顶层强约束口径（L1 Explicit 层），后台模型不得擅自改写。
+	ExplicitRules []ExplicitRule `json:"explicitRules,omitempty"`
 	// Wiki 为可选知识维护状态，历史库缺省关闭。
 	Wiki *WikiState `json:"wiki,omitempty"`
+}
+
+// ExplicitRule 是人工确认的顶层业务硬口径/约束条目（L1 Explicit 层）。
+type ExplicitRule struct {
+	ID            string   `json:"id"`
+	Module        string   `json:"module,omitempty"`
+	Title         string   `json:"title"`
+	Rule          string   `json:"rule"`
+	Status        string   `json:"status"`
+	Priority      int      `json:"priority,omitempty"`
+	EffectiveDate string   `json:"effectiveDate,omitempty"`
+	SourceDocIDs  []string `json:"sourceDocIds,omitempty"`
+	ConfirmedBy   string   `json:"confirmedBy,omitempty"`
+	SupersedesID  string   `json:"supersedesId,omitempty"`
+	ArchiveReason string   `json:"archiveReason,omitempty"`
+	CreatedAt     string   `json:"createdAt"`
+	UpdatedAt     string   `json:"updatedAt"`
+}
+
+// ExplicitRuleUpsertRequest 用于显式创建或更新单条 L1 顶层硬口径。
+type ExplicitRuleUpsertRequest struct {
+	ID            string   `json:"id,omitempty"`
+	Module        string   `json:"module,omitempty"`
+	Title         string   `json:"title"`
+	Rule          string   `json:"rule"`
+	Priority      int      `json:"priority,omitempty"`
+	EffectiveDate string   `json:"effectiveDate,omitempty"`
+	SourceDocIDs  []string `json:"sourceDocIds,omitempty"`
+	ConfirmedBy   string   `json:"confirmedBy,omitempty"`
+	SupersedesID  string   `json:"supersedesId,omitempty"`
+}
+
+// ExplicitRuleArchiveRequest 用于显式归档或停用单条 L1 顶层硬口径。
+type ExplicitRuleArchiveRequest struct {
+	Reason string `json:"reason"`
 }
 
 type KnowledgeBaseInput struct {
@@ -127,6 +164,8 @@ type WikiSourceRef struct {
 	// Anchor 可选，仅用于定位提示，不代替引文校验。
 	Anchor string `json:"anchor,omitempty"`
 	Quote  string `json:"quote"`
+	// EvidenceID 仅在编译规划阶段由模型引用服务端预提取的证据条目，回填原文后清空，不持久化。
+	EvidenceID string `json:"evidenceId,omitempty"`
 }
 
 // WikiRevision 记录已发布页面历史；正文保存在独立 Markdown 文件。
@@ -157,12 +196,51 @@ type WikiPageMetadata struct {
 	History   []WikiRevision `json:"history"`
 }
 
+// WikiFact 表示 L2 原子事实条目，支持独立生命周期演进（active/superseded/conflict/archived）。
+type WikiFact struct {
+	ID              string          `json:"id"`
+	Entity          string          `json:"entity"`
+	Attribute       string          `json:"attribute"`
+	Statement       string          `json:"statement"`
+	Status          string          `json:"status"`
+	Freshness       string          `json:"freshness"`
+	EffectiveDate   string          `json:"effectiveDate,omitempty"`
+	SupersedesID    string          `json:"supersedesId,omitempty"`
+	SupersededBy    string          `json:"supersededBy,omitempty"`
+	SupersededAt    string          `json:"supersededAt,omitempty"`
+	ConflictRuleID  string          `json:"conflictRuleId,omitempty"`
+	ResolutionNote  string          `json:"resolutionNote,omitempty"`
+	SourceRefs      []WikiSourceRef `json:"sourceRefs"`
+	PageID          string          `json:"pageId,omitempty"`
+	IndexGeneration string          `json:"indexGeneration,omitempty"`
+	IndexedAt       string          `json:"indexedAt,omitempty"`
+	CreatedAt       string          `json:"createdAt"`
+	UpdatedAt       string          `json:"updatedAt"`
+}
+
+// WikiFactOperation 描述模型在整理计划中提出的单条原子事实状态迁移。
+type WikiFactOperation struct {
+	Op             string          `json:"op"`
+	Key            string          `json:"key,omitempty"`
+	TargetFactID   string          `json:"targetFactId,omitempty"`
+	Entity         string          `json:"entity"`
+	Attribute      string          `json:"attribute"`
+	Statement      string          `json:"statement"`
+	EffectiveDate  string          `json:"effectiveDate,omitempty"`
+	SourceRefs     []WikiSourceRef `json:"sourceRefs"`
+	PageID         string          `json:"pageId,omitempty"`
+	ConflictRuleID string          `json:"conflictRuleId,omitempty"`
+	Reason         string          `json:"reason,omitempty"`
+}
+
 // WikiState 是库内可恢复维护状态，凭证只从运行配置读取。
 type WikiState struct {
 	Enabled      bool        `json:"enabled"`
 	RulesVersion string      `json:"rulesVersion"`
 	Jobs         []WikiJob   `json:"jobs"`
 	Issues       []WikiIssue `json:"issues"`
+	// Facts 保存 L2 原子事实状态机条目，按实体/属性精细跟踪局部覆盖与废弃。
+	Facts []WikiFact `json:"facts,omitempty"`
 	// PendingSources 将原始资料 ID 映射到待整理正文校验和，用于恢复入库后的排队缺口。
 	PendingSources map[string]string `json:"pendingSources"`
 }
@@ -175,9 +253,11 @@ type WikiJob struct {
 	KnowledgeBaseID     string `json:"knowledgeBaseId"`
 	Kind                string `json:"kind"`
 	// RequestKey 标识客户端动作；InputFingerprint 标识同库、同版本及规则下的整理输入。
-	RequestKey       string   `json:"requestKey"`
-	InputFingerprint string   `json:"inputFingerprint"`
-	DocumentIDs      []string `json:"documentIds"`
+	RequestKey       string `json:"requestKey"`
+	InputFingerprint string `json:"inputFingerprint"`
+	// RulesVersion 记录任务创建时的整理规则版本，用于识别规则升级前遗留的历史任务。
+	RulesVersion string   `json:"rulesVersion,omitempty"`
+	DocumentIDs  []string `json:"documentIds"`
 	// SourceVersions 固定来源校验和；BaseRevisions 在实际读取页面时刷新，发布时复核。
 	SourceVersions map[string]string `json:"sourceVersions"`
 	BaseRevisions  map[string]int    `json:"baseRevisions"`
@@ -191,9 +271,13 @@ type WikiJob struct {
 	ModelCallLimit    int `json:"modelCallLimit,omitempty"`
 	TotalSegments     int `json:"totalSegments"`
 	ProcessedSegments int `json:"processedSegments"`
+	// TotalBatches/ProcessedBatches 记录综合规划阶段的批次总数与已完成批次数。
+	TotalBatches     int `json:"totalBatches,omitempty"`
+	ProcessedBatches int `json:"processedBatches,omitempty"`
 	// Extracts 保留已成功提取的分段事实，失败重试不重复处理已完成分段。
 	Extracts       map[string]string `json:"extracts,omitempty"`
 	ChangedPageIDs []string          `json:"changedPageIds"`
+	ChangedFactIDs []string          `json:"changedFactIds,omitempty"`
 	Error          string            `json:"error,omitempty"`
 	Semantic       bool              `json:"semantic"`
 	// CheckedPages/TotalPages 描述本次读取覆盖；SemanticStatus 不得把部分结果表示为全库完成。
@@ -209,11 +293,13 @@ type WikiJob struct {
 
 // WikiIssue 保存内容问题与处理理由；疑似矛盾不是事实裁决。
 type WikiIssue struct {
-	// EvidenceFingerprint 包含相关页面和库内来源版本，同证据保留人工处理状态。
+	// EvidenceFingerprint 包含相关页面、事实、规则和库内来源版本，同证据保留人工处理状态。
 	EvidenceFingerprint string          `json:"evidenceFingerprint"`
 	ID                  string          `json:"id"`
 	Type                string          `json:"type"`
 	PageIDs             []string        `json:"pageIds"`
+	FactIDs             []string        `json:"factIds,omitempty"`
+	RuleIDs             []string        `json:"ruleIds,omitempty"`
 	SourceRefs          []WikiSourceRef `json:"sourceRefs"`
 	Severity            string          `json:"severity"`
 	Status              string          `json:"status"`
@@ -234,10 +320,11 @@ type WikiPageChange struct {
 	Links        []string        `json:"links"`
 }
 
-// WikiPlan 是一次完整发布的页面与问题集合。
+// WikiPlan 是一次完整发布的页面、原子事实与问题集合。
 type WikiPlan struct {
-	Pages  []WikiPageChange `json:"pages"`
-	Issues []WikiIssue      `json:"issues"`
+	Pages  []WikiPageChange    `json:"pages"`
+	Facts  []WikiFactOperation `json:"facts,omitempty"`
+	Issues []WikiIssue         `json:"issues"`
 }
 
 // DocumentChunkPreview 描述文档详情页可展示的单个分块，正文已由服务层限长。
@@ -411,7 +498,7 @@ type ChatCompletionRequest struct {
 	Messages        []ChatMessage        `json:"messages"`
 	KnowledgeBaseID string               `json:"knowledgeBaseId"`
 	DocumentID      string               `json:"documentId"`
-	RetrievalScope  string               `json:"retrievalScope,omitempty"` // auto（默认双路配额）、source（仅一手原文）、wiki（仅知识页）。
+	RetrievalScope  string               `json:"retrievalScope,omitempty"` // auto（默认三层配额）、source（仅一手原文）、wiki（仅知识页）、fact（仅 L2 原子事实）。
 	TopK            int                  `json:"topK,omitempty"`           // 可选覆盖最终返回条数上限，便于检索配额按目标窗口生效。
 	Config          ChatModelConfig      `json:"config"`
 	Embedding       EmbeddingModelConfig `json:"embedding"`

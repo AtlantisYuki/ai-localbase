@@ -137,11 +137,14 @@ type DocumentChunk struct {
 	DocumentID      string
 	DocumentName    string
 	// Section 是分块起始处的标题路径；Text 始终是未加修饰的原文片段，供展示与引用核对。
-	Section      string
-	Text         string
-	Index        int
-	UploadedAt   string
-	DocumentDate string
+	Section          string
+	Text             string
+	Index            int
+	UploadedAt       string
+	DocumentDate     string
+	FactEntity       string
+	FactAttribute    string
+	FactSupersedesID string
 }
 
 const chunkSectionSeparator = " > "
@@ -168,8 +171,29 @@ func (c DocumentChunk) EmbeddingText() string {
 	return builder.String()
 }
 
-// contextLine 生成注入提示词的片段行；保留既有标签格式，有日期或 Wiki 标识时补齐元信息。
+// contextLine 生成注入提示词的片段行；保留既有标签格式，有日期、Fact 或 Wiki 标识时补齐元信息。
 func (c DocumentChunk) contextLine() string {
+	if c.Kind == "fact" {
+		label := fmt.Sprintf("[Fact %s · %s]", c.DocumentID, c.DocumentName)
+		meta := []string{"类型：L2 现行原子事实"}
+		if date := strings.TrimSpace(c.DocumentDate); date != "" {
+			meta = append(meta, "生效日期："+date)
+		}
+		if len(c.SourceRefs) > 0 {
+			ids := make([]string, 0, len(c.SourceRefs))
+			seen := map[string]bool{}
+			for _, ref := range c.SourceRefs {
+				if ref.DocumentID != "" && !seen[ref.DocumentID] {
+					seen[ref.DocumentID] = true
+					ids = append(ids, ref.DocumentID)
+				}
+			}
+			if len(ids) > 0 {
+				meta = append(meta, "来源："+strings.Join(ids, ","))
+			}
+		}
+		return fmt.Sprintf("%s（%s）%s", label, strings.Join(meta, "；"), c.Text)
+	}
 	label := fmt.Sprintf("[%s#%d]", c.DocumentName, c.Index+1)
 	meta := make([]string, 0, 3)
 	if c.Kind == "wiki" {
@@ -373,9 +397,19 @@ func (s *RagService) BuildContext(chunks []RetrievedChunk) (string, []map[string
 			sourceEntry["uploadedAt"] = chunk.UploadedAt
 		}
 		sources = append(sources, sourceEntry)
-		if chunk.Kind == "wiki" {
+		if chunk.Kind == "wiki" || chunk.Kind == "fact" {
 			source := sources[len(sources)-1]
-			source["pageId"], source["wikiRevision"] = chunk.DocumentID, fmt.Sprint(chunk.WikiRevision)
+			if chunk.Kind == "wiki" {
+				source["pageId"], source["wikiRevision"] = chunk.DocumentID, fmt.Sprint(chunk.WikiRevision)
+			} else {
+				source["factId"] = chunk.DocumentID
+				if chunk.FactEntity != "" {
+					source["entity"] = chunk.FactEntity
+				}
+				if chunk.FactAttribute != "" {
+					source["attribute"] = chunk.FactAttribute
+				}
+			}
 			for _, ref := range chunk.SourceRefs {
 				key := [7]string{chunk.KnowledgeBaseID, chunk.DocumentID, fmt.Sprint(chunk.WikiRevision), ref.DocumentID, ref.Checksum, ref.Anchor, ref.Quote}
 				if seenRefs[key] {
@@ -383,7 +417,13 @@ func (s *RagService) BuildContext(chunks []RetrievedChunk) (string, []map[string
 				}
 				seenRefs[key] = true
 				lines = append(lines, fmt.Sprintf("[原始证据 %s] %s", ref.DocumentID, ref.Quote))
-				sources = append(sources, map[string]string{"knowledgeBaseId": chunk.KnowledgeBaseID, "documentId": ref.DocumentID, "sourceChecksum": ref.Checksum, "quote": ref.Quote, "anchor": ref.Anchor, "pageId": chunk.DocumentID, "wikiRevision": fmt.Sprint(chunk.WikiRevision), "kind": "source"})
+				evidenceSource := map[string]string{"knowledgeBaseId": chunk.KnowledgeBaseID, "documentId": ref.DocumentID, "sourceChecksum": ref.Checksum, "quote": ref.Quote, "anchor": ref.Anchor, "kind": "source"}
+				if chunk.Kind == "wiki" {
+					evidenceSource["pageId"], evidenceSource["wikiRevision"] = chunk.DocumentID, fmt.Sprint(chunk.WikiRevision)
+				} else {
+					evidenceSource["factId"] = chunk.DocumentID
+				}
+				sources = append(sources, evidenceSource)
 			}
 		}
 	}
@@ -519,17 +559,20 @@ func (r *RagService) MultiQuerySearch(
 				}
 				results = append(results, RetrievedChunk{
 					DocumentChunk: DocumentChunk{
-						IndexGeneration: payloadString(item.Payload, "index_generation", ""),
-						Kind:            payloadString(item.Payload, "document_kind", ""),
-						WikiRevision:    payloadInt(item.Payload, "wiki_revision"),
-						SourceChecksum:  payloadString(item.Payload, "source_checksum", ""),
-						ID:              chunkID,
-						KnowledgeBaseID: payloadString(item.Payload, "knowledge_base_id", collectionName),
-						DocumentID:      payloadString(item.Payload, "document_id", ""),
-						DocumentName:    payloadString(item.Payload, "document_name", "未知文档"),
-						Section:         payloadString(item.Payload, "section", ""),
-						Text:            text,
-						Index:           payloadInt(item.Payload, "chunk_index"),
+						IndexGeneration:  payloadString(item.Payload, "index_generation", ""),
+						Kind:             payloadString(item.Payload, "document_kind", ""),
+						WikiRevision:     payloadInt(item.Payload, "wiki_revision"),
+						SourceChecksum:   payloadString(item.Payload, "source_checksum", ""),
+						ID:               chunkID,
+						KnowledgeBaseID:  payloadString(item.Payload, "knowledge_base_id", collectionName),
+						DocumentID:       payloadString(item.Payload, "document_id", ""),
+						DocumentName:     payloadString(item.Payload, "document_name", "未知文档"),
+						Section:          payloadString(item.Payload, "section", ""),
+						Text:             text,
+						Index:            payloadInt(item.Payload, "chunk_index"),
+						FactEntity:       payloadString(item.Payload, "fact_entity", ""),
+						FactAttribute:    payloadString(item.Payload, "fact_attribute", ""),
+						FactSupersedesID: payloadString(item.Payload, "fact_supersedes_id", ""),
 					},
 					Score: item.Score,
 				})

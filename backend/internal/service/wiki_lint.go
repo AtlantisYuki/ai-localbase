@@ -27,7 +27,15 @@ func (s *AppService) WikiOverview(kbID string) (map[string]any, error) {
 	if state == nil {
 		state = &model.WikiState{Enabled: true, RulesVersion: defaultWikiRulesVersion, PendingSources: map[string]string{}}
 	}
-	counts := map[string]int{"pages": 0, "stale": 0, "issues": 0}
+	counts := map[string]int{
+		"pages":           0,
+		"stale":           0,
+		"issues":          0,
+		"factsActive":     0,
+		"factsSuperseded": 0,
+		"factsConflict":   0,
+		"explicitRules":   0,
+	}
 	for _, doc := range kb.Documents {
 		if doc.Wiki != nil {
 			counts["pages"]++
@@ -36,8 +44,24 @@ func (s *AppService) WikiOverview(kbID string) (map[string]any, error) {
 			}
 		}
 	}
+	for _, fact := range state.Facts {
+		switch fact.Status {
+		case WikiFactStatusActive:
+			counts["factsActive"]++
+		case WikiFactStatusSuperseded:
+			counts["factsSuperseded"]++
+		case WikiFactStatusConflict:
+			counts["factsConflict"]++
+		}
+	}
+	for _, rule := range kb.ExplicitRules {
+		if rule.Status == ExplicitRuleStatusActive {
+			counts["explicitRules"]++
+		}
+	}
+	existingPages, existingFacts, existingRules := wikiExistingIssueTargets(kb)
 	for _, issue := range state.Issues {
-		if issue.Status == "open" {
+		if issue.Status == "open" && wikiIssueIsVisible(issue, existingPages, existingFacts, existingRules) {
 			counts["issues"]++
 		}
 	}
@@ -68,19 +92,80 @@ func (s *AppService) WikiOverview(kbID string) (map[string]any, error) {
 	return map[string]any{
 		"enabled": state.Enabled,
 		// 仅表示第三方连接字段齐备，不表示模型请求已探测成功。
-		"autoCompileReady": wikiAutoCompileReady(s.GetConfig().Chat),
-		"rulesVersion":     state.RulesVersion,
-		"counts":           counts,
-		"pendingCount":     pending,
-		"sourceStates":     sourceStates,
-		"jobs":             jobViews,
+		"autoCompileReady":    wikiAutoCompileReady(s.GetConfig().Chat),
+		"rulesVersion":        state.RulesVersion,
+		"currentRulesVersion": defaultWikiRulesVersion,
+		"counts":              counts,
+		"pendingCount":        pending,
+		"sourceStates":        sourceStates,
+		"jobs":                jobViews,
 	}, nil
 }
 
-// validateWikiIssue 拒绝模型虚构页面或来源；疑点只能属于本库。
+// wikiExistingIssueTargets 收集库内当前仍存活的知识页、原子事实与顶层硬口径 ID。
+func wikiExistingIssueTargets(kb model.KnowledgeBase) (map[string]bool, map[string]bool, map[string]bool) {
+	pages, facts := wikiExistingOutputs(kb)
+	rules := make(map[string]bool, len(kb.ExplicitRules))
+	for _, rule := range kb.ExplicitRules {
+		rules[rule.ID] = true
+	}
+	return pages, facts, rules
+}
+
+// wikiIssueHasExistingTarget 判断体检问题是否仍指向至少一个存活的知识页、事实或硬口径。
+func wikiIssueHasExistingTarget(issue model.WikiIssue, existingPages, existingFacts, existingRules map[string]bool) bool {
+	for _, id := range issue.PageIDs {
+		if existingPages[id] {
+			return true
+		}
+	}
+	for _, id := range issue.FactIDs {
+		if existingFacts[id] {
+			return true
+		}
+	}
+	for _, id := range issue.RuleIDs {
+		if existingRules[id] {
+			return true
+		}
+	}
+	return false
+}
+
+// wikiIssueIsVisible 判断体检问题是否有效且有处理价值：
+// 独立业务专题页不要求被其他页面互链，因此过滤旧版 orphan（无入链）噪点提醒。
+func wikiIssueIsVisible(issue model.WikiIssue, existingPages, existingFacts, existingRules map[string]bool) bool {
+	if issue.Type == "orphan" {
+		return false
+	}
+	return wikiIssueHasExistingTarget(issue, existingPages, existingFacts, existingRules)
+}
+
+// pruneOrphanWikiIssues 清理指向已删除目标或无实际处理价值的孤立页（orphan）历史提醒。
+func pruneOrphanWikiIssues(kb *model.KnowledgeBase) int {
+	if kb == nil || kb.Wiki == nil || len(kb.Wiki.Issues) == 0 {
+		return 0
+	}
+	existingPages, existingFacts, existingRules := wikiExistingIssueTargets(*kb)
+	kept := make([]model.WikiIssue, 0, len(kb.Wiki.Issues))
+	removed := 0
+	for _, issue := range kb.Wiki.Issues {
+		if wikiIssueIsVisible(issue, existingPages, existingFacts, existingRules) {
+			kept = append(kept, issue)
+		} else {
+			removed++
+		}
+	}
+	if removed > 0 {
+		kb.Wiki.Issues = kept
+	}
+	return removed
+}
+
+// validateWikiIssue 拒绝模型虚构页面、事实、规则或来源；疑点只能属于本库。
 func validateWikiIssue(kb model.KnowledgeBase, issue model.WikiIssue) error {
-	if !slices.Contains([]string{"broken-link", "orphan", "missing-source", "stale-source", "duplicate-title", "suspected-contradiction", "unsupported-claim"}, issue.Type) || len(issue.PageIDs) == 0 || strings.TrimSpace(issue.Reason) == "" {
-		return &WikiError{400, "invalid_issue", "issue type, pages and reason are required"}
+	if !slices.Contains([]string{"broken-link", "orphan", "missing-source", "stale-source", "duplicate-title", "suspected-contradiction", "unsupported-claim", "explicit-rule-conflict"}, issue.Type) || (len(issue.PageIDs) == 0 && len(issue.FactIDs) == 0 && len(issue.RuleIDs) == 0) || strings.TrimSpace(issue.Reason) == "" {
+		return &WikiError{400, "invalid_issue", "issue type, targets and reason are required"}
 	}
 	for _, id := range issue.PageIDs {
 		found := false
@@ -91,6 +176,32 @@ func validateWikiIssue(kb model.KnowledgeBase, issue model.WikiIssue) error {
 		}
 		if !found {
 			return &WikiError{400, "invalid_issue", "issue references an unknown wiki page"}
+		}
+	}
+	for _, id := range issue.FactIDs {
+		found := false
+		if kb.Wiki != nil {
+			for _, fact := range kb.Wiki.Facts {
+				if fact.ID == id {
+					found = true
+					break
+				}
+			}
+		}
+		if !found {
+			return &WikiError{400, "invalid_issue", "issue references an unknown wiki fact"}
+		}
+	}
+	for _, id := range issue.RuleIDs {
+		found := false
+		for _, rule := range kb.ExplicitRules {
+			if rule.ID == id {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return &WikiError{400, "invalid_issue", "issue references an unknown explicit rule"}
 		}
 	}
 	for _, ref := range issue.SourceRefs {
@@ -113,8 +224,13 @@ func validateWikiIssue(kb model.KnowledgeBase, issue model.WikiIssue) error {
 
 // mergeWikiIssue 相同问题在同版本保留处理状态，证据版本改变后重新打开。
 func mergeWikiIssue(kb *model.KnowledgeBase, issue model.WikiIssue) {
+	if issue.Type == "orphan" {
+		return
+	}
 	sort.Strings(issue.PageIDs)
-	identity, _ := json.Marshal([]any{issue.Type, issue.PageIDs})
+	sort.Strings(issue.FactIDs)
+	sort.Strings(issue.RuleIDs)
+	identity, _ := json.Marshal([]any{issue.Type, issue.PageIDs, issue.FactIDs, issue.RuleIDs})
 	issue.ID = "issue-" + hashDocumentContent(string(identity))[:20]
 	versions := []string{}
 	for _, doc := range kb.Documents {
@@ -126,6 +242,18 @@ func mergeWikiIssue(kb *model.KnowledgeBase, issue model.WikiIssue) {
 		}
 		if doc.Wiki == nil {
 			versions = append(versions, doc.ID+":"+doc.ContentChecksum)
+		}
+	}
+	if kb.Wiki != nil {
+		for _, fact := range kb.Wiki.Facts {
+			if slices.Contains(issue.FactIDs, fact.ID) {
+				versions = append(versions, fact.ID+":"+fact.Status+":"+fact.UpdatedAt)
+			}
+		}
+	}
+	for _, rule := range kb.ExplicitRules {
+		if slices.Contains(issue.RuleIDs, rule.ID) {
+			versions = append(versions, rule.ID+":"+rule.Status+":"+rule.UpdatedAt)
 		}
 	}
 	sort.Strings(versions)
@@ -156,15 +284,11 @@ func (s *AppService) runWikiLint(job *model.WikiJob, config model.ChatModelConfi
 	}
 	pages := map[string]model.Document{}
 	documents := map[string]model.Document{}
-	incoming := map[string]int{}
 	names := map[string]string{}
 	for _, doc := range kb.Documents {
 		documents[doc.ID] = doc
 		if doc.Wiki != nil {
 			pages[doc.ID] = doc
-			for _, link := range doc.Wiki.Links {
-				incoming[link]++
-			}
 		}
 	}
 	job.TotalPages = len(pages)
@@ -180,9 +304,6 @@ func (s *AppService) runWikiLint(job *model.WikiJob, config model.ChatModelConfi
 			if _, ok := pages[link]; !ok {
 				issues = append(issues, model.WikiIssue{Type: "broken-link", PageIDs: []string{doc.ID}, Reason: "链接目标不存在：" + link})
 			}
-		}
-		if incoming[doc.ID] == 0 {
-			issues = append(issues, model.WikiIssue{Type: "orphan", PageIDs: []string{doc.ID}, Reason: "没有其他知识页链接到本页"})
 		}
 		for _, ref := range doc.Wiki.SourceRefs {
 			source, ok := documents[ref.DocumentID]
@@ -200,8 +321,32 @@ func (s *AppService) runWikiLint(job *model.WikiJob, config model.ChatModelConfi
 			names[key] = doc.ID
 		}
 	}
-	// 先保存确定性的结构结果，语义失败不能丢失这些结果。
+	if kb.Wiki != nil {
+		activeFactKey := map[string]string{}
+		for _, fact := range kb.Wiki.Facts {
+			if fact.Status != WikiFactStatusActive {
+				continue
+			}
+			for _, ref := range fact.SourceRefs {
+				source, ok := documents[ref.DocumentID]
+				if !ok || source.Wiki != nil {
+					issues = append(issues, model.WikiIssue{Type: "missing-source", FactIDs: []string{fact.ID}, Reason: "原子事实依赖的原始来源已删除：" + ref.DocumentID})
+				} else if source.ContentChecksum != ref.Checksum {
+					issues = append(issues, model.WikiIssue{Type: "stale-source", FactIDs: []string{fact.ID}, Reason: "原子事实依赖的原始来源版本已变化：" + ref.DocumentID})
+				}
+			}
+			key := strings.ToLower(strings.TrimSpace(fact.Entity) + "::" + strings.TrimSpace(fact.Attribute))
+			if key != "::" {
+				if other := activeFactKey[key]; other != "" && other != fact.ID {
+					issues = append(issues, model.WikiIssue{Type: "suspected-contradiction", FactIDs: []string{other, fact.ID}, Reason: fmt.Sprintf("存在重复活跃原子事实（%s / %s），请确认是否需要覆盖合并", fact.Entity, fact.Attribute)})
+				}
+				activeFactKey[key] = fact.ID
+			}
+		}
+	}
+	// 先保存确定性的结构结果并清理已删目标的孤儿历史问题，语义失败不能丢失这些结果。
 	if err := s.commitWikiChange(kb.ID, func(current *model.KnowledgeBase) error {
+		pruneOrphanWikiIssues(current)
 		for _, issue := range issues {
 			mergeWikiIssue(current, issue)
 		}
@@ -353,7 +498,11 @@ func (s *AppService) WikiIssues(kbID, status string, offset, limit int) (map[str
 	}
 	items := []model.WikiIssue{}
 	if kb.Wiki != nil {
+		existingPages, existingFacts, existingRules := wikiExistingIssueTargets(kb)
 		for _, issue := range kb.Wiki.Issues {
+			if !wikiIssueIsVisible(issue, existingPages, existingFacts, existingRules) {
+				continue
+			}
 			if status == "" || issue.Status == status {
 				items = append(items, issue)
 			}
@@ -443,7 +592,22 @@ func (s *AppService) ExportWiki(kbID string) ([]byte, error) {
 			logLines = append(logLines, fmt.Sprintf("- %s · %s · %s · %s · 修改 %d 页", updatedAt.In(location).Format("2006-01-02 15:04:05"), job.ID, job.Kind, job.Status, len(job.ChangedPageIDs)))
 		}
 	}
-	for name, lines := range map[string][]string{"index.md": index, "log.md": logLines} {
+	files := map[string][]string{"index.md": index, "log.md": logLines}
+	if len(kb.ExplicitRules) > 0 {
+		ruleLines := []string{"# " + kb.Name + " 顶层现行硬口径（L1 Explicit）", ""}
+		for _, rule := range kb.ExplicitRules {
+			ruleLines = append(ruleLines, fmt.Sprintf("- [%s][%s][%s] **%s**：%s（生效：%s）", rule.ID, rule.Status, rule.Module, rule.Title, rule.Rule, rule.EffectiveDate))
+		}
+		files["explicit-rules.md"] = ruleLines
+	}
+	if kb.Wiki != nil && len(kb.Wiki.Facts) > 0 {
+		factLines := []string{"# " + kb.Name + " 原子事实台账（L2 Facts）", ""}
+		for _, fact := range kb.Wiki.Facts {
+			factLines = append(factLines, fmt.Sprintf("- [%s][%s] **%s · %s**：%s（生效：%s）", fact.ID, fact.Status, fact.Entity, fact.Attribute, fact.Statement, fact.EffectiveDate))
+		}
+		files["facts.md"] = factLines
+	}
+	for name, lines := range files {
 		entry, err := archive.Create(name)
 		if err != nil {
 			return nil, err
