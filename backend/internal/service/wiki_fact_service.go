@@ -53,6 +53,25 @@ func wikiFactUsable(kb model.KnowledgeBase, fact model.WikiFact) bool {
 	return true
 }
 
+// inferWikiFactEffectiveDate 优先采用模型显式给出的生效日期，其次从来源文档日期推断，最后回退当天 UTC 日期。
+func inferWikiFactEffectiveDate(explicit string, refs []model.WikiSourceRef, docs map[string]model.Document) string {
+	if date := strings.TrimSpace(explicit); date != "" {
+		return date
+	}
+	latest := ""
+	for _, ref := range refs {
+		if doc, ok := docs[ref.DocumentID]; ok {
+			if candidate := extractDocumentDate(doc.Name, doc.UploadedAt); candidate > latest {
+				latest = candidate
+			}
+		}
+	}
+	if latest != "" {
+		return latest
+	}
+	return time.Now().UTC().Format("2006-01-02")
+}
+
 // validateWikiFactOperations 校验模型提出的原子事实迁移与全部逐字来源证据。
 func validateWikiFactOperations(ops []model.WikiFactOperation, kb model.KnowledgeBase, pageKeys map[string]string, seenPages map[string]bool) error {
 	if len(ops) == 0 {
@@ -77,6 +96,7 @@ func validateWikiFactOperations(ops []model.WikiFactOperation, kb model.Knowledg
 
 	bodies := map[string]string{}
 	batchKeys := map[string]bool{}
+	batchEffectiveDates := map[string]string{}
 	supersededInBatch := map[string]bool{}
 
 	for index, op := range ops {
@@ -90,11 +110,13 @@ func validateWikiFactOperations(ops []model.WikiFactOperation, kb model.Knowledg
 		if date := strings.TrimSpace(op.EffectiveDate); date != "" && (!reISOFileDate.MatchString(date) || len(date) != 10) {
 			return &WikiError{422, "invalid_model_evidence", fmt.Sprintf("fact operation %d effectiveDate must be YYYY-MM-DD", index+1)}
 		}
+		effectiveDate := inferWikiFactEffectiveDate(op.EffectiveDate, op.SourceRefs, docs)
 		if key := strings.TrimSpace(op.Key); key != "" {
 			if batchKeys[key] {
 				return &WikiError{422, "invalid_model_evidence", fmt.Sprintf("duplicate fact key %q", key)}
 			}
 			batchKeys[key] = true
+			batchEffectiveDates[key] = effectiveDate
 		}
 		if pageID := strings.TrimSpace(op.PageID); pageID != "" {
 			resolvedPage := pageID
@@ -141,11 +163,18 @@ func validateWikiFactOperations(ops []model.WikiFactOperation, kb model.Knowledg
 			if targetID == "" {
 				return &WikiError{422, "invalid_model_evidence", fmt.Sprintf("supersede fact operation %d requires targetFactId", index+1)}
 			}
+			targetDate := ""
 			if !batchKeys[targetID] {
 				target, ok := existingFacts[targetID]
 				if !ok || target.Status != WikiFactStatusActive {
 					return &WikiError{422, "invalid_model_evidence", fmt.Sprintf("supersede targetFactId %q is missing or not active", targetID)}
 				}
+				targetDate = strings.TrimSpace(target.EffectiveDate)
+			} else {
+				targetDate = strings.TrimSpace(batchEffectiveDates[targetID])
+			}
+			if targetDate != "" && effectiveDate != "" && effectiveDate < targetDate {
+				return &WikiError{422, "invalid_model_evidence", fmt.Sprintf("supersede fact operation %d effectiveDate %q is older than target fact %q effectiveDate %q; use conflict instead", index+1, effectiveDate, targetID, targetDate)}
 			}
 			if supersededInBatch[targetID] {
 				return &WikiError{422, "invalid_model_evidence", fmt.Sprintf("fact %q is superseded more than once in one batch", targetID)}
@@ -211,24 +240,6 @@ func applyWikiFactOperations(kb *model.KnowledgeBase, ops []model.WikiFactOperat
 		}
 		return -1
 	}
-	inferEffectiveDate := func(explicit string, refs []model.WikiSourceRef) string {
-		if date := strings.TrimSpace(explicit); date != "" {
-			return date
-		}
-		latest := ""
-		for _, ref := range refs {
-			if doc, ok := docs[ref.DocumentID]; ok {
-				if candidate := extractDocumentDate(doc.Name, doc.UploadedAt); candidate > latest {
-					latest = candidate
-				}
-			}
-		}
-		if latest != "" {
-			return latest
-		}
-		return time.Now().UTC().Format("2006-01-02")
-	}
-
 	now := util.NowRFC3339()
 	keyToID := map[string]string{}
 	changed := make([]string, 0, len(ops)*2)
@@ -251,7 +262,7 @@ func applyWikiFactOperations(kb *model.KnowledgeBase, ops []model.WikiFactOperat
 		if mapped := keyToID[targetID]; mapped != "" {
 			targetID = mapped
 		}
-		effectiveDate := inferEffectiveDate(op.EffectiveDate, refs)
+		effectiveDate := inferWikiFactEffectiveDate(op.EffectiveDate, refs, docs)
 
 		switch kind {
 		case WikiFactOpAdd:
@@ -296,6 +307,10 @@ func applyWikiFactOperations(kb *model.KnowledgeBase, ops []model.WikiFactOperat
 			idx := findFactIndex(targetID)
 			if idx < 0 || kb.Wiki.Facts[idx].Status != WikiFactStatusActive {
 				return nil, nil, &WikiError{409, "conflict", fmt.Sprintf("supersede target fact %q is no longer active", targetID)}
+			}
+			targetDate := strings.TrimSpace(kb.Wiki.Facts[idx].EffectiveDate)
+			if targetDate != "" && effectiveDate != "" && effectiveDate < targetDate {
+				return nil, nil, &WikiError{422, "invalid_model_evidence", fmt.Sprintf("supersede effectiveDate %q is older than target fact %q effectiveDate %q; use conflict instead", effectiveDate, targetID, targetDate)}
 			}
 			newFact := model.WikiFact{
 				ID:            util.NextID("fact"),
@@ -362,13 +377,13 @@ func applyWikiFactOperations(kb *model.KnowledgeBase, ops []model.WikiFactOperat
 			if targetID != "" {
 				factIDs = append(factIDs, targetID)
 			}
-			ruleIDs := []string{}
+			var ruleIDs []string
 			if ruleID != "" {
 				issueType = "explicit-rule-conflict"
 				severity = "high"
 				ruleIDs = []string{ruleID}
 			}
-			pageIDs := []string{}
+			var pageIDs []string
 			if pageID != "" {
 				pageIDs = []string{pageID}
 			}
@@ -664,6 +679,7 @@ func (s *AppService) UpdateWikiFact(kbID, factID, status, reason, statement, ent
 				continue
 			}
 			fact := &kb.Wiki.Facts[i]
+			prevStatus := fact.Status
 			if status != "" {
 				fact.Status = status
 			}
@@ -682,6 +698,23 @@ func (s *AppService) UpdateWikiFact(kbID, factID, status, reason, statement, ent
 			fact.ResolutionNote = reason
 			fact.UpdatedAt = util.NowRFC3339()
 			updated = *fact
+			if prevStatus == WikiFactStatusConflict && (fact.Status == WikiFactStatusActive || fact.Status == WikiFactStatusArchived || fact.Status == WikiFactStatusSuperseded) {
+				for j := range kb.Wiki.Issues {
+					issue := &kb.Wiki.Issues[j]
+					if issue.Status != "open" {
+						continue
+					}
+					if issue.Type != "explicit-rule-conflict" && issue.Type != "suspected-contradiction" {
+						continue
+					}
+					if !slices.Contains(issue.FactIDs, fact.ID) {
+						continue
+					}
+					issue.Status = "resolved"
+					issue.Reason = reason
+					issue.EvidenceFingerprint = wikiIssueEvidenceFingerprint(*kb, *issue)
+				}
+			}
 			return nil
 		}
 		return &WikiError{404, "not_found", "wiki fact not found"}

@@ -222,7 +222,60 @@ func validateWikiIssue(kb model.KnowledgeBase, issue model.WikiIssue) error {
 	return nil
 }
 
-// mergeWikiIssue 相同问题在同版本保留处理状态，证据版本改变后重新打开。
+// wikiIssueEvidenceFingerprint 仅汇总问题直接关联的页面、事实、硬口径与来源文档版本，
+// 避免库内无关文档上传或编辑导致所有历史问题指纹变化而被错误重开。
+func wikiIssueEvidenceFingerprint(kb model.KnowledgeBase, issue model.WikiIssue) string {
+	docs := make(map[string]model.Document, len(kb.Documents))
+	for _, doc := range kb.Documents {
+		docs[doc.ID] = doc
+	}
+	linkedSources := map[string]bool{}
+	for _, ref := range issue.SourceRefs {
+		if id := strings.TrimSpace(ref.DocumentID); id != "" {
+			linkedSources[id] = true
+		}
+	}
+	versions := []string{}
+	for _, doc := range kb.Documents {
+		if doc.Wiki != nil && slices.Contains(issue.PageIDs, doc.ID) {
+			versions = append(versions, doc.ID+":"+strconv.Itoa(doc.Wiki.Revision))
+			for _, ref := range doc.Wiki.SourceRefs {
+				versions = append(versions, ref.DocumentID+":"+ref.Checksum)
+				if id := strings.TrimSpace(ref.DocumentID); id != "" {
+					linkedSources[id] = true
+				}
+			}
+		}
+	}
+	if kb.Wiki != nil {
+		for _, fact := range kb.Wiki.Facts {
+			if slices.Contains(issue.FactIDs, fact.ID) {
+				versions = append(versions, fact.ID+":"+fact.Status+":"+fact.UpdatedAt)
+				for _, ref := range fact.SourceRefs {
+					if id := strings.TrimSpace(ref.DocumentID); id != "" {
+						linkedSources[id] = true
+					}
+				}
+			}
+		}
+	}
+	for _, rule := range kb.ExplicitRules {
+		if slices.Contains(issue.RuleIDs, rule.ID) {
+			versions = append(versions, rule.ID+":"+rule.Status+":"+rule.UpdatedAt)
+		}
+	}
+	for sourceID := range linkedSources {
+		if doc, ok := docs[sourceID]; ok && doc.Wiki == nil {
+			versions = append(versions, sourceID+":"+doc.ContentChecksum)
+		} else {
+			versions = append(versions, sourceID+":missing")
+		}
+	}
+	sort.Strings(versions)
+	return hashDocumentContent(strings.Join(versions, "|"))
+}
+
+// mergeWikiIssue 相同问题在同版本保留处理状态，证据版本改变后重新打开并保留历史人工备注。
 func mergeWikiIssue(kb *model.KnowledgeBase, issue model.WikiIssue) {
 	if issue.Type == "orphan" {
 		return
@@ -232,32 +285,7 @@ func mergeWikiIssue(kb *model.KnowledgeBase, issue model.WikiIssue) {
 	sort.Strings(issue.RuleIDs)
 	identity, _ := json.Marshal([]any{issue.Type, issue.PageIDs, issue.FactIDs, issue.RuleIDs})
 	issue.ID = "issue-" + hashDocumentContent(string(identity))[:20]
-	versions := []string{}
-	for _, doc := range kb.Documents {
-		if doc.Wiki != nil && slices.Contains(issue.PageIDs, doc.ID) {
-			versions = append(versions, doc.ID+":"+strconv.Itoa(doc.Wiki.Revision))
-			for _, ref := range doc.Wiki.SourceRefs {
-				versions = append(versions, ref.DocumentID+":"+ref.Checksum)
-			}
-		}
-		if doc.Wiki == nil {
-			versions = append(versions, doc.ID+":"+doc.ContentChecksum)
-		}
-	}
-	if kb.Wiki != nil {
-		for _, fact := range kb.Wiki.Facts {
-			if slices.Contains(issue.FactIDs, fact.ID) {
-				versions = append(versions, fact.ID+":"+fact.Status+":"+fact.UpdatedAt)
-			}
-		}
-	}
-	for _, rule := range kb.ExplicitRules {
-		if slices.Contains(issue.RuleIDs, rule.ID) {
-			versions = append(versions, rule.ID+":"+rule.Status+":"+rule.UpdatedAt)
-		}
-	}
-	sort.Strings(versions)
-	issue.EvidenceFingerprint = hashDocumentContent(strings.Join(versions, "|"))
+	issue.EvidenceFingerprint = wikiIssueEvidenceFingerprint(*kb, issue)
 	issue.Status = "open"
 	if issue.Severity == "" {
 		issue.Severity = "warning"
@@ -266,6 +294,13 @@ func mergeWikiIssue(kb *model.KnowledgeBase, issue model.WikiIssue) {
 		if old.ID == issue.ID {
 			if old.EvidenceFingerprint == issue.EvidenceFingerprint && old.Status != "open" {
 				return
+			}
+			if old.Status != "open" {
+				prevReason := strings.TrimSpace(old.Reason)
+				nextReason := strings.TrimSpace(issue.Reason)
+				if prevReason != "" && prevReason != nextReason && !strings.Contains(nextReason, prevReason) {
+					issue.Reason = fmt.Sprintf("%s（历史人工备注[%s]：%s）", nextReason, old.Status, prevReason)
+				}
 			}
 			kb.Wiki.Issues[i] = issue
 			return
