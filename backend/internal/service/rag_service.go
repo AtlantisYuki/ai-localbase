@@ -466,6 +466,7 @@ func (s *RagService) BuildContext(chunks []RetrievedChunk) (string, []map[string
 	return strings.Join(lines, "\n\n"), sources
 }
 
+// sourceRefChunkID 为原始引文生成稳定标识；包含引文内容，避免同一文档的不同引文被当成重复项丢掉。
 func sourceRefChunkID(ref model.WikiSourceRef) string {
 	docID := strings.TrimSpace(ref.DocumentID)
 	if docID == "" {
@@ -477,6 +478,8 @@ func sourceRefChunkID(ref model.WikiSourceRef) string {
 	_, _ = h.Write([]byte(strings.TrimSpace(ref.Anchor)))
 	_, _ = h.Write([]byte{0})
 	_, _ = h.Write([]byte(strings.TrimSpace(ref.Checksum)))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(strings.TrimSpace(ref.Quote)))
 	return fmt.Sprintf("source-ref:%s:%016x", docID, h.Sum64())
 }
 

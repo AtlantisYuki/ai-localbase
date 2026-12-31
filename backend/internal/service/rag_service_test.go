@@ -923,3 +923,21 @@ func TestReindexSendsContextualTextToEmbeddingAndStoresSection(t *testing.T) {
 		}
 	}
 }
+
+// TestBuildContextKeepsDistinctQuotesFromSameDocument 验证同一文档的两条引文各有标识，引用检查后都能保留。
+func TestBuildContextKeepsDistinctQuotesFromSameDocument(t *testing.T) {
+	_, sources := (&RagService{}).BuildContext([]RetrievedChunk{{
+		DocumentChunk: DocumentChunk{
+			ID: "wiki-1-chunk-0", KnowledgeBaseID: "kb-1", DocumentID: "wiki-1", DocumentName: "售后政策", Kind: "wiki", WikiRevision: 1, Text: "概览",
+			SourceRefs: []model.WikiSourceRef{
+				{DocumentID: "doc-1", Checksum: "sum", Quote: "退款期限为7天。"},
+				{DocumentID: "doc-1", Checksum: "sum", Quote: "保修期限为365天。"},
+			},
+		},
+		Score: 0.9,
+	}})
+	report := AssessCitationSupport("退款和保修期限分别是多少", "退款期限为7天。保修期限为365天。", sources, "kb-1", "")
+	if len(report.SupportedSources) != 2 || report.SupportedSources[0]["chunkId"] == report.SupportedSources[1]["chunkId"] {
+		t.Fatalf("expected both quotes to be kept with distinct chunkIds, got %#v", report.SupportedSources)
+	}
+}
