@@ -1345,6 +1345,7 @@ func (s *AppService) DeleteDocument(knowledgeBaseID, documentID string) (model.D
 		}
 	}
 	kb.Documents = filtered
+	var invalidated []invalidatedVectorTarget
 	// 原始资料删除后，旧知识页和缓存不得继续被当作有效证据。
 	if kb.Wiki != nil {
 		delete(kb.Wiki.PendingSources, documentID)
@@ -1355,6 +1356,13 @@ func (s *AppService) DeleteDocument(knowledgeBaseID, documentID string) (model.D
 			for _, ref := range kb.Documents[i].Wiki.SourceRefs {
 				if ref.DocumentID == documentID {
 					kb.Documents[i].Wiki.Freshness = "missing-source"
+					invalidated = append(invalidated, invalidatedVectorTarget{
+						TargetKind: indexTargetDocument,
+						DocumentID: kb.Documents[i].ID,
+						Previous:   kb.Documents[i].IndexGeneration,
+					})
+					kb.Documents[i].IndexGeneration = ""
+					break
 				}
 			}
 		}
@@ -1362,6 +1370,13 @@ func (s *AppService) DeleteDocument(knowledgeBaseID, documentID string) (model.D
 			for _, ref := range kb.Wiki.Facts[i].SourceRefs {
 				if ref.DocumentID == documentID {
 					kb.Wiki.Facts[i].Freshness = "missing-source"
+					invalidated = append(invalidated, invalidatedVectorTarget{
+						TargetKind: indexTargetFact,
+						DocumentID: kb.Wiki.Facts[i].ID,
+						Previous:   kb.Wiki.Facts[i].IndexGeneration,
+					})
+					kb.Wiki.Facts[i].IndexGeneration = ""
+					break
 				}
 			}
 		}
@@ -1389,6 +1404,7 @@ func (s *AppService) DeleteDocument(knowledgeBaseID, documentID string) (model.D
 		s.state.Mu.Unlock()
 		return model.Document{}, err
 	}
+	s.cleanupInvalidatedVectors(knowledgeBaseID, invalidated)
 	return removedDocument, nil
 }
 
