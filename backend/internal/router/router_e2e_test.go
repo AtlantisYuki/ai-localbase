@@ -3507,4 +3507,19 @@ func TestExplicitRulesAndWikiFactsHTTPAndMCPE2E(t *testing.T) {
 	if _, ok := factsMCP["summary"].(map[string]any); !ok {
 		t.Fatalf("expected summary counts in wiki_fact_list, got %#v", factsMCP)
 	}
+
+	// 7. HTTP /wiki/issues/:issueId/adjudicate 路由校验参数与不存在问题单
+	adjBad := performAuthorizedJSONRequest(t, engine, http.MethodPost, "/api/knowledge-bases/"+kbID+"/wiki/issues/issue-missing/adjudicate", map[string]any{
+		"reason": "缺少要点",
+	}, "secret-token")
+	if adjBad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for adjudicate without winner/losers, got %d %s", adjBad.Code, adjBad.Body.String())
+	}
+	adjNotFound := performAuthorizedJSONRequest(t, engine, http.MethodPost, "/api/knowledge-bases/"+kbID+"/wiki/issues/issue-missing/adjudicate", map[string]any{
+		"winnerFactId": "fact-1",
+		"reason":       "不存在的问题单",
+	}, "secret-token")
+	if adjNotFound.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown issue adjudicate, got %d %s", adjNotFound.Code, adjNotFound.Body.String())
+	}
 }

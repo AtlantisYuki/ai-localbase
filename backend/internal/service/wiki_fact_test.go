@@ -188,9 +188,12 @@ func TestWikiFactPartialSupersedePreservesSiblingFacts(t *testing.T) {
 	if prev, ok := detail["supersedes"].(model.WikiFact); !ok || prev.ID != oldCodeFact.ID {
 		t.Fatalf("expected supersedes chain to point to %s, got %+v", oldCodeFact.ID, detail["supersedes"])
 	}
-	promotedRule, _, created, err := s.PromoteWikiFactToExplicitRule(kbID, oldCodeFact.SupersededBy, "", "", 10, "user", "")
+	promotedRule, promotedFact, created, err := s.PromoteWikiFactToExplicitRule(kbID, oldCodeFact.SupersededBy, "", "", 10, "user", "")
 	if err != nil || !created || promotedRule.Module != "开放平台接口" || promotedRule.Title != "编号返回口径" {
 		t.Fatalf("promote fact failed: rule=%+v created=%v err=%v", promotedRule, created, err)
+	}
+	if promotedFact.PromotedRuleID != promotedRule.ID || promotedFact.Status != WikiFactStatusArchived {
+		t.Fatalf("expected promoted fact archived with promotedRuleId=%s, got %+v", promotedRule.ID, promotedFact)
 	}
 }
 
@@ -289,9 +292,9 @@ func TestWikiFactConflictProtectsExplicitRule(t *testing.T) {
 		t.Fatalf("expected high explicit-rule-conflict issue, got %+v", issues)
 	}
 
-	// 4. 人工裁决通过后可转为 active 并进入召回
-	resolved, err := s.UpdateWikiFact(kbID, conflicts[0].ID, WikiFactStatusActive, "业务总监已拍板延长至30天", "", "", "", "")
-	if err != nil || resolved.Status != WikiFactStatusActive {
+	// 4. 人工裁决通过后可转为 active 并清空历史 conflictRuleId
+	resolved, err := s.UpdateWikiFact(kbID, conflicts[0].ID, WikiFactStatusActive, "业务负责人已拍板延长至30天", "", "", "", "")
+	if err != nil || resolved.Status != WikiFactStatusActive || resolved.ConflictRuleID != "" {
 		t.Fatalf("manual fact resolution failed: %+v err=%v", resolved, err)
 	}
 
@@ -483,6 +486,141 @@ func TestWikiCompileBudgetsLargeActiveFactsByRelevance(t *testing.T) {
 	}
 }
 
+func TestWikiFactStateMachinePromoteGuardsAndAtomicAdjudicate(t *testing.T) {
+	s, kbID, doc := wikiFixture(t, func(model.ChatCompletionRequest) (string, int) {
+		return `{"pages":[]}`, 200
+	})
+	docChecksum := doc.ContentChecksum
+
+	if err := s.commitWikiChange(kbID, func(kb *model.KnowledgeBase) error {
+		kb.Wiki.Facts = []model.WikiFact{
+			{
+				ID:             "fact-old",
+				Entity:         "审批规则",
+				Attribute:      "回看入口",
+				Statement:      "节点完成后原链接失效。",
+				Status:         WikiFactStatusActive,
+				Freshness:      "fresh",
+				EffectiveDate:  "2026-07-01",
+				SourceRefs:     []model.WikiSourceRef{{DocumentID: doc.ID, Checksum: docChecksum, Quote: "原链接失效"}},
+				CreatedAt:      "2026-07-01T00:00:00Z",
+				UpdatedAt:      "2026-07-01T00:00:00Z",
+			},
+			{
+				ID:             "fact-new",
+				Entity:         "审批规则",
+				Attribute:      "回看入口",
+				Statement:      "节点完成后 7 天内可凭原链接只读回看。",
+				Status:         WikiFactStatusConflict,
+				Freshness:      "fresh",
+				EffectiveDate:  "2026-07-02",
+				ConflictRuleID: "rule-99",
+				SourceRefs:     []model.WikiSourceRef{{DocumentID: doc.ID, Checksum: docChecksum, Quote: "7 天内只读回看"}},
+				CreatedAt:      "2026-07-02T00:00:00Z",
+				UpdatedAt:      "2026-07-02T00:00:00Z",
+			},
+			{
+				ID:         "fact-too-long",
+				Entity:     "超长规则",
+				Attribute:  "正文超限",
+				Statement:  strings.Repeat("规", maxExplicitRuleBodyRunes+5),
+				Status:     WikiFactStatusActive,
+				Freshness:  "fresh",
+				SourceRefs: []model.WikiSourceRef{{DocumentID: doc.ID, Checksum: docChecksum, Quote: "超长"}},
+				CreatedAt:  "2026-07-02T00:00:00Z",
+				UpdatedAt:  "2026-07-02T00:00:00Z",
+			},
+			{
+				ID:         "fact-stale-src",
+				Entity:     "过期来源",
+				Attribute:  "校验不匹配",
+				Statement:  "来源已被修改。",
+				Status:     WikiFactStatusActive,
+				Freshness:  "fresh",
+				SourceRefs: []model.WikiSourceRef{{DocumentID: doc.ID, Checksum: "outdated-checksum", Quote: "旧文"}},
+				CreatedAt:  "2026-07-02T00:00:00Z",
+				UpdatedAt:  "2026-07-02T00:00:00Z",
+			},
+		}
+		kb.Wiki.Issues = []model.WikiIssue{
+			{
+				ID:       "issue-conflict-1",
+				Type:     "suspected-contradiction",
+				Severity: "medium",
+				FactIDs:  []string{"fact-old", "fact-new"},
+				Status:   "open",
+				Reason:   "两份文档对回看入口口径不一致",
+			},
+			{
+				ID:       "issue-retire-1",
+				Type:     "unsupported-claim",
+				Severity: "low",
+				FactIDs:  []string{"fact-stale-src"},
+				Status:   "open",
+				Reason:   "过时要点待淘汰",
+			},
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 升格守卫：超 600 字必须报 422（禁止静默截断），来源校验不匹配必须报 409。
+	if _, _, _, err := s.PromoteWikiFactToExplicitRule(kbID, "fact-too-long", "", "", 0, "user", ""); err == nil || !strings.Contains(err.Error(), "超过权威规则") {
+		t.Fatalf("expected 422 rule_too_long error for >600 rune fact, got %v", err)
+	}
+	if _, _, _, err := s.PromoteWikiFactToExplicitRule(kbID, "fact-stale-src", "", "", 0, "user", ""); err == nil {
+		t.Fatal("expected promote to reject fact with mismatched source checksum")
+	}
+
+	// 2. 服务端一键原子裁决：选 fact-new 胜出、自动淘汰 fact-old 并回填 supersededBy、清空 conflictRuleId 并关闭 issue。
+	adjRes, err := s.AdjudicateWikiIssue(kbID, "issue-conflict-1", "fact-new", nil, "以新版 7 天只读回看为准")
+	if err != nil {
+		t.Fatalf("AdjudicateWikiIssue failed: %v", err)
+	}
+	resolvedIssue := adjRes["issue"].(model.WikiIssue)
+	winner := adjRes["winner"].(model.WikiFact)
+	losers := adjRes["losers"].([]model.WikiFact)
+	if resolvedIssue.Status != "resolved" || winner.Status != WikiFactStatusActive || winner.ConflictRuleID != "" {
+		t.Fatalf("unexpected winner/issue after adjudicate: issue=%+v winner=%+v", resolvedIssue, winner)
+	}
+	if len(losers) != 1 || losers[0].ID != "fact-old" || losers[0].Status != WikiFactStatusSuperseded || losers[0].SupersededBy != "fact-new" || losers[0].SupersededAt != "2026-07-02" {
+		t.Fatalf("unexpected losers after adjudicate: %+v", losers)
+	}
+
+	// 3. 状态转移白名单与关联字段清理：superseded 不可直接跳到 conflict；重新激活后清空 SupersededBy/SupersededAt。
+	if _, err := s.UpdateWikiFact(kbID, "fact-old", WikiFactStatusConflict, "非法跳转", "", "", "", ""); err == nil {
+		t.Fatal("expected superseded -> conflict transition to be rejected")
+	}
+	restored, err := s.UpdateWikiFact(kbID, "fact-old", WikiFactStatusActive, "人工恢复旧口径", "", "", "", "")
+	if err != nil || restored.Status != WikiFactStatusActive || restored.SupersededBy != "" || restored.SupersededAt != "" {
+		t.Fatalf("expected reactivating superseded fact to clear supersededBy/supersededAt, got %+v err=%v", restored, err)
+	}
+
+	// 4. 仅淘汰单要点的原子裁决模式（无 winnerFactId）
+	retireRes, err := s.AdjudicateWikiIssue(kbID, "issue-retire-1", "", []string{"fact-stale-src"}, "确认淘汰过期要点")
+	if err != nil {
+		t.Fatalf("retire-only adjudicate failed: %v", err)
+	}
+	if retireRes["issue"].(model.WikiIssue).Status != "resolved" || len(retireRes["losers"].([]model.WikiFact)) != 1 {
+		t.Fatalf("unexpected retire-only result: %+v", retireRes)
+	}
+
+	// 5. 切换 Embedding 配置时清空内存缓存。
+	s.rag.cache.Set("dummy-key", []float64{1, 0})
+	if s.rag.cache.Len() != 1 {
+		t.Fatalf("expected cache len 1, got %d", s.rag.cache.Len())
+	}
+	cfg := s.GetConfig()
+	cfg.Embedding.Model = "bge-m3-next"
+	if _, err := s.UpdateConfig(model.ConfigUpdateRequest{Chat: cfg.Chat, Embedding: cfg.Embedding}); err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+	if s.rag.cache.Len() != 0 {
+		t.Fatalf("expected embedding cache cleared after embedding config change, got %d", s.rag.cache.Len())
+	}
+}
+
 type recordedQdrantRequests struct {
 	mu           sync.Mutex
 	upserts      []string
@@ -602,8 +740,6 @@ func assertConfirmedFactHealthy(t *testing.T, s *AppService, rec *recordedQdrant
 	return *synced
 }
 
-// TestWikiFactConfirmPrunesStaleSingleSourceRef 验证单来源文档更新并 confirm 后，旧版本 checksum 引文被清理，
-// 事实保持可用、可写入新代际 Qdrant 向量、通过 evidence 过滤且无 stale-source/missing-source 体检告警。
 func TestWikiFactConfirmPrunesStaleSingleSourceRef(t *testing.T) {
 	s, kbID, doc := wikiFixture(t, func(model.ChatCompletionRequest) (string, int) { return `{"pages":[]}`, 200 })
 	qdrant, rec := newRecordingQdrantFixture(t, 768)
@@ -662,9 +798,6 @@ func TestWikiFactConfirmPrunesStaleSingleSourceRef(t *testing.T) {
 	}
 }
 
-// TestWikiFactConfirmMultiSourcePartialUpdate 验证多来源事实在部分来源更新后 confirm：
-// 1) 更新的来源替换旧 checksum，未变更的现行来源得以保留，误挂的 wiki 页面来源被清理；
-// 2) 再次 confirm 同一未变更来源的新引文时，旧引文被新引文替换而非重复堆积。
 func TestWikiFactConfirmMultiSourcePartialUpdate(t *testing.T) {
 	s, kbID, docA := wikiFixture(t, func(model.ChatCompletionRequest) (string, int) { return `{"pages":[]}`, 200 })
 	qdrant, rec := newRecordingQdrantFixture(t, 768)
@@ -786,8 +919,6 @@ func TestWikiFactConfirmMultiSourcePartialUpdate(t *testing.T) {
 	}
 }
 
-// TestWikiFactConfirmPrunesDeletedSourceRef 验证多来源事实在其中一个源文档被删除后，
-// 用剩余现行文档 confirm 能移除已删来源引用，事实保持可用、保留 Qdrant 索引、可检索且无 missing-source 告警。
 func TestWikiFactConfirmPrunesDeletedSourceRef(t *testing.T) {
 	s, kbID, docDel := wikiFixture(t, func(model.ChatCompletionRequest) (string, int) { return `{"pages":[]}`, 200 })
 	qdrant, rec := newRecordingQdrantFixture(t, 768)

@@ -452,6 +452,8 @@ func (s *AppService) CallWikiTool(action string, arguments map[string]any) (map[
 		Revision        int      `json:"revision"`
 		Status          string   `json:"status"`
 		IssueID         string   `json:"issueId"`
+		WinnerFactID    string   `json:"winnerFactId"`
+		LoserFactIDs    []string `json:"loserFactIds"`
 		Reason          string   `json:"reason"`
 		ConversationID  string   `json:"conversationId"`
 		MessageID       string   `json:"messageId"`
@@ -547,6 +549,8 @@ func (s *AppService) CallWikiTool(action string, arguments map[string]any) (map[
 		var issue model.WikiIssue
 		issue, err = s.UpdateWikiIssue(kb, input.IssueID, input.Status, input.Reason)
 		result = map[string]any{"issue": issue}
+	case "wiki_issue_adjudicate":
+		result, err = s.AdjudicateWikiIssue(kb, input.IssueID, input.WinnerFactID, input.LoserFactIDs, input.Reason)
 	case "wiki_fact_list":
 		result, err = s.WikiFacts(kb, input.Status, input.Entity, input.Query, offset, input.Limit)
 	case "wiki_fact_get":

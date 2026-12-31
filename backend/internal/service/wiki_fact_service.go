@@ -38,19 +38,53 @@ func wikiFactUsable(kb model.KnowledgeBase, fact model.WikiFact) bool {
 	if kb.Wiki == nil || !kb.Wiki.Enabled || fact.Status != WikiFactStatusActive || fact.Freshness != "fresh" || len(fact.SourceRefs) == 0 {
 		return false
 	}
+	return computeWikiFactFreshness(kb, fact) == "fresh"
+}
+
+// computeWikiFactFreshness 根据原始来源文档是否存在及校验和是否一致重算事实新鲜度。
+func computeWikiFactFreshness(kb model.KnowledgeBase, fact model.WikiFact) string {
+	if len(fact.SourceRefs) == 0 {
+		return "missing-source"
+	}
 	for _, ref := range fact.SourceRefs {
 		found := false
+		stale := false
 		for _, doc := range kb.Documents {
-			if doc.ID == ref.DocumentID && doc.Wiki == nil && doc.ContentChecksum == ref.Checksum {
+			if doc.ID == ref.DocumentID && doc.Wiki == nil {
 				found = true
+				if doc.ContentChecksum != ref.Checksum {
+					stale = true
+				}
 				break
 			}
 		}
 		if !found {
-			return false
+			return "missing-source"
+		}
+		if stale {
+			return "stale"
 		}
 	}
-	return true
+	return "fresh"
+}
+
+// isValidWikiFactTransition 按状态机白名单校验 L2 原子事实允许的状态迁移。
+func isValidWikiFactTransition(from, to string) bool {
+	if to == "" || to == from {
+		return true
+	}
+	switch from {
+	case "", WikiFactStatusActive:
+		return slices.Contains([]string{WikiFactStatusActive, WikiFactStatusSuperseded, WikiFactStatusConflict, WikiFactStatusArchived}, to)
+	case WikiFactStatusConflict:
+		return slices.Contains([]string{WikiFactStatusActive, WikiFactStatusSuperseded, WikiFactStatusArchived}, to)
+	case WikiFactStatusSuperseded:
+		return slices.Contains([]string{WikiFactStatusActive, WikiFactStatusArchived}, to)
+	case WikiFactStatusArchived:
+		return to == WikiFactStatusActive
+	default:
+		return false
+	}
 }
 
 // validateWikiFactOperations 校验模型提出的原子事实迁移与全部逐字来源证据。
@@ -458,26 +492,42 @@ func (s *AppService) syncSingleWikiFactIndex(kbID, factID string) error {
 	}
 
 	now := util.NowRFC3339()
+	committed := false
 	if err := s.commitWikiChange(kbID, func(current *model.KnowledgeBase) error {
 		for i := range current.Wiki.Facts {
 			if current.Wiki.Facts[i].ID == factID {
-				if current.Wiki.Facts[i].Status != WikiFactStatusActive {
+				if !wikiFactUsable(*current, current.Wiki.Facts[i]) {
 					return nil
 				}
 				current.Wiki.Facts[i].IndexGeneration = newGen
 				current.Wiki.Facts[i].IndexedAt = now
+				committed = true
 				return nil
 			}
 		}
 		return nil
 	}); err != nil {
+		if s.qdrant != nil && s.qdrant.IsEnabled() {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			_, _ = s.qdrant.doJSON(ctx, http.MethodPost, "/collections/"+url.PathEscape(s.qdrant.CollectionName(kbID))+"/points/delete?wait=true", map[string]any{"filter": generationFilter(factID, newGen)})
+		}
 		return err
 	}
 
-	if s.qdrant != nil && s.qdrant.IsEnabled() && oldGen != "" && oldGen != newGen {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		_, _ = s.qdrant.doJSON(ctx, http.MethodPost, "/collections/"+url.PathEscape(s.qdrant.CollectionName(kbID))+"/points/delete?wait=true", map[string]any{"filter": generationFilter(factID, oldGen)})
+	if s.qdrant != nil && s.qdrant.IsEnabled() {
+		if !committed {
+			// 嵌入期间事实已被停用或覆盖，立即清理刚写入的新代际孤儿向量。
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			_, _ = s.qdrant.doJSON(ctx, http.MethodPost, "/collections/"+url.PathEscape(s.qdrant.CollectionName(kbID))+"/points/delete?wait=true", map[string]any{"filter": generationFilter(factID, newGen)})
+			return nil
+		}
+		if oldGen != "" && oldGen != newGen {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			_, _ = s.qdrant.doJSON(ctx, http.MethodPost, "/collections/"+url.PathEscape(s.qdrant.CollectionName(kbID))+"/points/delete?wait=true", map[string]any{"filter": generationFilter(factID, oldGen)})
+		}
 	}
 	return nil
 }
@@ -667,14 +717,32 @@ func (s *AppService) UpdateWikiFact(kbID, factID, status, reason, statement, ent
 	}
 
 	var updated model.WikiFact
+	now := util.NowRFC3339()
 	err := s.commitWikiChange(kbID, func(kb *model.KnowledgeBase) error {
 		for i := range kb.Wiki.Facts {
 			if kb.Wiki.Facts[i].ID != factID {
 				continue
 			}
 			fact := &kb.Wiki.Facts[i]
-			if status != "" {
+			if !isValidWikiFactTransition(fact.Status, status) {
+				return &WikiError{409, "invalid_transition", fmt.Sprintf("cannot transition fact from %s to %s", fact.Status, status)}
+			}
+			if status != "" && status != fact.Status {
 				fact.Status = status
+				switch status {
+				case WikiFactStatusActive:
+					fact.ConflictRuleID = ""
+					fact.SupersededBy = ""
+					fact.SupersededAt = ""
+					fact.PromotedRuleID = ""
+				case WikiFactStatusArchived:
+					fact.ConflictRuleID = ""
+				case WikiFactStatusSuperseded:
+					fact.ConflictRuleID = ""
+					if fact.SupersededAt == "" {
+						fact.SupersededAt = now[:10]
+					}
+				}
 			}
 			if statement != "" {
 				fact.Statement = statement
@@ -688,8 +756,11 @@ func (s *AppService) UpdateWikiFact(kbID, factID, status, reason, statement, ent
 			if effectiveDate != "" {
 				fact.EffectiveDate = effectiveDate
 			}
+			if len(fact.SourceRefs) > 0 {
+				fact.Freshness = computeWikiFactFreshness(*kb, *fact)
+			}
 			fact.ResolutionNote = reason
-			fact.UpdatedAt = util.NowRFC3339()
+			fact.UpdatedAt = now
 			updated = *fact
 			return nil
 		}
@@ -709,7 +780,147 @@ func (s *AppService) UpdateWikiFact(kbID, factID, status, reason, statement, ent
 	return updated, nil
 }
 
-// PromoteWikiFactToExplicitRule 将一条已验证且活跃的 L2 原子事实一键升格为 L1 顶层现行硬口径。
+// AdjudicateWikiIssue 在单次事务内原子完成冲突裁决：胜出要点置为 active，落败要点置为 superseded 并回填 supersededBy，同时关闭提醒并同步向量索引。
+func (s *AppService) AdjudicateWikiIssue(kbID, issueID, winnerFactID string, loserFactIDs []string, reason string) (map[string]any, error) {
+	issueID = strings.TrimSpace(issueID)
+	winnerFactID = strings.TrimSpace(winnerFactID)
+	reason = strings.TrimSpace(reason)
+	if issueID == "" || reason == "" {
+		return nil, &WikiError{400, "invalid_input", "issueId and reason are required"}
+	}
+	cleanedLosers := uniqueNonEmpty(loserFactIDs)
+	if winnerFactID == "" && len(cleanedLosers) == 0 {
+		return nil, &WikiError{400, "invalid_input", "winnerFactId or loserFactIds is required"}
+	}
+
+	now := util.NowRFC3339()
+	var resolvedIssue model.WikiIssue
+	var winnerFact *model.WikiFact
+	updatedLosers := make([]model.WikiFact, 0)
+	affectedFactIDs := make([]string, 0)
+
+	err := s.commitWikiChange(kbID, func(kb *model.KnowledgeBase) error {
+		issueIdx := -1
+		for i := range kb.Wiki.Issues {
+			if kb.Wiki.Issues[i].ID == issueID {
+				issueIdx = i
+				break
+			}
+		}
+		if issueIdx < 0 {
+			return &WikiError{404, "not_found", "wiki issue not found"}
+		}
+
+		factIdxByID := make(map[string]int, len(kb.Wiki.Facts))
+		for i := range kb.Wiki.Facts {
+			factIdxByID[kb.Wiki.Facts[i].ID] = i
+		}
+
+		winnerDate := now[:10]
+		if winnerFactID != "" {
+			wIdx, ok := factIdxByID[winnerFactID]
+			if !ok {
+				return &WikiError{404, "not_found", fmt.Sprintf("winner fact %s not found", winnerFactID)}
+			}
+			w := &kb.Wiki.Facts[wIdx]
+			if !isValidWikiFactTransition(w.Status, WikiFactStatusActive) {
+				return &WikiError{409, "invalid_transition", fmt.Sprintf("cannot activate winner fact %s from %s", w.ID, w.Status)}
+			}
+			w.Status = WikiFactStatusActive
+			w.ConflictRuleID = ""
+			w.SupersededBy = ""
+			w.SupersededAt = ""
+			w.PromotedRuleID = ""
+			if len(w.SourceRefs) > 0 {
+				w.Freshness = computeWikiFactFreshness(*kb, *w)
+			}
+			w.ResolutionNote = reason
+			w.UpdatedAt = now
+			if strings.TrimSpace(w.EffectiveDate) != "" {
+				winnerDate = strings.TrimSpace(w.EffectiveDate)
+			}
+			copied := *w
+			winnerFact = &copied
+			affectedFactIDs = append(affectedFactIDs, w.ID)
+		}
+
+		// 归并待淘汰要点：优先显式传入的 loserFactIds，并自动囊括该提醒关联的其余要点（去重、排除胜出者）。
+		loserCandidates := make([]string, 0, len(cleanedLosers)+len(kb.Wiki.Issues[issueIdx].FactIDs))
+		for _, id := range cleanedLosers {
+			if id == winnerFactID {
+				continue
+			}
+			if _, ok := factIdxByID[id]; !ok {
+				return &WikiError{404, "not_found", fmt.Sprintf("loser fact %s not found", id)}
+			}
+			loserCandidates = append(loserCandidates, id)
+		}
+		if winnerFactID != "" {
+			for _, id := range kb.Wiki.Issues[issueIdx].FactIDs {
+				if id == "" || id == winnerFactID {
+					continue
+				}
+				if _, ok := factIdxByID[id]; ok {
+					loserCandidates = append(loserCandidates, id)
+				}
+			}
+		}
+
+		for _, id := range uniqueNonEmpty(loserCandidates) {
+			lIdx := factIdxByID[id]
+			l := &kb.Wiki.Facts[lIdx]
+			if l.Status == WikiFactStatusArchived {
+				continue
+			}
+			l.Status = WikiFactStatusSuperseded
+			l.ConflictRuleID = ""
+			if winnerFactID != "" {
+				l.SupersededBy = winnerFactID
+				l.SupersededAt = winnerDate
+				l.ResolutionNote = fmt.Sprintf("已被人工裁决采纳的 %s 取代", winnerFactID)
+			} else {
+				if l.SupersededAt == "" {
+					l.SupersededAt = now[:10]
+				}
+				l.ResolutionNote = reason
+			}
+			l.UpdatedAt = now
+			updatedLosers = append(updatedLosers, *l)
+			affectedFactIDs = append(affectedFactIDs, l.ID)
+		}
+
+		kb.Wiki.Issues[issueIdx].Status = "resolved"
+		kb.Wiki.Issues[issueIdx].Reason = reason
+		resolvedIssue = kb.Wiki.Issues[issueIdx]
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	if err := s.syncWikiFactIndexes(kbID, affectedFactIDs); err != nil {
+		return nil, err
+	}
+
+	result := map[string]any{
+		"issue":  resolvedIssue,
+		"losers": updatedLosers,
+	}
+	if winnerFact != nil {
+		if detail, detailErr := s.WikiFactDetail(kbID, winnerFact.ID); detailErr == nil {
+			if latest, ok := detail["fact"].(model.WikiFact); ok {
+				result["winner"] = latest
+			} else {
+				result["winner"] = *winnerFact
+			}
+		} else {
+			result["winner"] = *winnerFact
+		}
+	}
+	return result, nil
+}
+
+// PromoteWikiFactToExplicitRule 将一条已验证且活跃的 L2 原子事实一键升格为 L1 顶层现行硬口径，并归档原 L2 要点避免双份占坑。
 func (s *AppService) PromoteWikiFactToExplicitRule(kbID, factID, module, title string, priority int, confirmedBy, supersedesRuleID string) (model.ExplicitRule, model.WikiFact, bool, error) {
 	kb, err := s.WikiSnapshot(kbID)
 	if err != nil {
@@ -729,8 +940,8 @@ func (s *AppService) PromoteWikiFactToExplicitRule(kbID, factID, module, title s
 	if target == nil {
 		return model.ExplicitRule{}, model.WikiFact{}, false, &WikiError{404, "not_found", "wiki fact not found"}
 	}
-	if target.Status != WikiFactStatusActive || target.Freshness != "fresh" {
-		return model.ExplicitRule{}, model.WikiFact{}, false, &WikiError{409, "fact_not_active", "only active and fresh facts can be promoted to explicit rules"}
+	if !wikiFactUsable(kb, *target) {
+		return model.ExplicitRule{}, model.WikiFact{}, false, &WikiError{409, "fact_not_active", "only active, fresh facts with intact sources can be promoted to explicit rules"}
 	}
 
 	if strings.TrimSpace(module) == "" {
@@ -748,10 +959,9 @@ func (s *AppService) PromoteWikiFactToExplicitRule(kbID, factID, module, title s
 			sourceDocIDs = append(sourceDocIDs, ref.DocumentID)
 		}
 	}
-	ruleBody := target.Statement
-	if utf8.RuneCountInString(ruleBody) > maxExplicitRuleBodyRunes {
-		runes := []rune(ruleBody)
-		ruleBody = string(runes[:maxExplicitRuleBodyRunes])
+	ruleBody := strings.TrimSpace(target.Statement)
+	if bodyLen := utf8.RuneCountInString(ruleBody); bodyLen > maxExplicitRuleBodyRunes {
+		return model.ExplicitRule{}, *target, false, &WikiError{422, "rule_too_long", fmt.Sprintf("要点正文共 %d 字，超过权威规则 %d 字上限，请先精简要点正文后再升格", bodyLen, maxExplicitRuleBodyRunes)}
 	}
 	rule, created, err := s.UpsertExplicitRule(kbID, model.ExplicitRuleUpsertRequest{
 		Module:        module,
@@ -766,7 +976,34 @@ func (s *AppService) PromoteWikiFactToExplicitRule(kbID, factID, module, title s
 	if err != nil {
 		return model.ExplicitRule{}, *target, false, err
 	}
-	return rule, *target, created, nil
+
+	now := util.NowRFC3339()
+	updatedFact := *target
+	if commitErr := s.commitWikiChange(kbID, func(current *model.KnowledgeBase) error {
+		for i := range current.Wiki.Facts {
+			if current.Wiki.Facts[i].ID == target.ID {
+				current.Wiki.Facts[i].PromotedRuleID = rule.ID
+				current.Wiki.Facts[i].Status = WikiFactStatusArchived
+				current.Wiki.Facts[i].ConflictRuleID = ""
+				current.Wiki.Facts[i].ResolutionNote = fmt.Sprintf("已升格为权威规则 %s", rule.ID)
+				current.Wiki.Facts[i].UpdatedAt = now
+				updatedFact = current.Wiki.Facts[i]
+				break
+			}
+		}
+		return nil
+	}); commitErr != nil {
+		return rule, updatedFact, created, commitErr
+	}
+	if syncErr := s.syncWikiFactIndexes(kbID, []string{target.ID}); syncErr != nil {
+		return rule, updatedFact, created, syncErr
+	}
+	if detail, detailErr := s.WikiFactDetail(kbID, target.ID); detailErr == nil {
+		if latest, ok := detail["fact"].(model.WikiFact); ok {
+			updatedFact = latest
+		}
+	}
+	return rule, updatedFact, created, nil
 }
 
 func factStatusOrder(status string) int {

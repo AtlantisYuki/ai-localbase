@@ -200,6 +200,16 @@ func (h *AppHandler) WikiListIssues(c *gin.Context) { h.wikiRequest(c, "wiki.iss
 // @Router /api/knowledge-bases/{id}/wiki/issues/{issueId} [patch]
 func (h *AppHandler) WikiUpdateIssue(c *gin.Context) { h.wikiRequest(c, "wiki.issue.update") }
 
+// WikiAdjudicateIssue 原子完成冲突裁决（激活胜出要点、淘汰落败要点并关闭问题提醒）。
+// @Summary 一键原子裁决内容冲突
+// @Param id path string true "知识库 ID"
+// @Param issueId path string true "问题 ID"
+// @Param body body object true "reason 必填，winnerFactId 或 loserFactIds 至少提供一项"
+// @Success 200 {object} map[string]interface{}
+// @Failure 400,404,409 {object} map[string]interface{}
+// @Router /api/knowledge-bases/{id}/wiki/issues/{issueId}/adjudicate [post]
+func (h *AppHandler) WikiAdjudicateIssue(c *gin.Context) { h.wikiRequest(c, "wiki.issue.adjudicate") }
+
 // WikiListFacts 分页浏览本库 L2 原子事实条目。
 // @Summary 浏览 L2 原子事实
 // @Param id path string true "知识库 ID"

@@ -76,6 +76,7 @@ func NewRouter(appHandler *handler.AppHandler, mcpHandler *handler.MCPHandler, s
 		wiki.POST("/capture", appHandler.WikiCapture)
 		wiki.GET("/issues", appHandler.WikiListIssues)
 		wiki.PATCH("/issues/:issueId", appHandler.WikiUpdateIssue)
+		wiki.POST("/issues/:issueId/adjudicate", appHandler.WikiAdjudicateIssue)
 		wiki.GET("/facts", appHandler.WikiListFacts)
 		wiki.GET("/facts/:factId", appHandler.WikiGetFact)
 		wiki.PATCH("/facts/:factId", appHandler.WikiUpdateFact)

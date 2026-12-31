@@ -1,11 +1,15 @@
 package util
 
 import (
+	"context"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/xuri/excelize/v2"
 )
@@ -256,6 +260,27 @@ func TestSemanticChunkWithSectionsHeadingEdgeCases(t *testing.T) {
 				t.Fatalf("heading not truncated: %d runes", len([]rune(heading)))
 			}
 		}
+	}
+}
+
+func TestReadAllBoundedAndCommandTimeout(t *testing.T) {
+	okBytes, err := readAllBounded(strings.NewReader("hello"), 5)
+	if err != nil || string(okBytes) != "hello" {
+		t.Fatalf("expected exact-limit read to succeed, got %q err=%v", string(okBytes), err)
+	}
+	if _, err := readAllBounded(strings.NewReader("hello!"), 5); !errors.Is(err, ErrPDFExtractLimitExceeded) {
+		t.Fatalf("expected ErrPDFExtractLimitExceeded, got %v", err)
+	}
+
+	shPath, lookErr := exec.LookPath("sh")
+	if lookErr != nil {
+		return
+	}
+	if _, err := runCommandBounded(context.Background(), 50*time.Millisecond, 1024, shPath, "-c", "sleep 2"); !errors.Is(err, ErrPDFExtractTimeout) {
+		t.Fatalf("expected ErrPDFExtractTimeout, got %v", err)
+	}
+	if _, err := runCommandBounded(context.Background(), 2*time.Second, 8, shPath, "-c", "printf '0123456789'"); !errors.Is(err, ErrPDFExtractLimitExceeded) {
+		t.Fatalf("expected ErrPDFExtractLimitExceeded from bounded command, got %v", err)
 	}
 }
 
