@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -384,12 +385,6 @@ func (s *QdrantService) UpsertPoints(ctx context.Context, knowledgeBaseID string
 
 	collectionName := s.CollectionName(knowledgeBaseID)
 	schema, err := s.getCollectionSchema(ctx, collectionName)
-	if err != nil && isQdrantNotFound(err) {
-		if ensureErr := s.EnsureCollection(ctx, knowledgeBaseID); ensureErr != nil {
-			return fmt.Errorf("ensure qdrant collection: %w", ensureErr)
-		}
-		schema, err = s.getCollectionSchema(ctx, collectionName)
-	}
 	if err != nil {
 		return fmt.Errorf("read qdrant collection schema: %w", err)
 	}
@@ -472,13 +467,15 @@ func (s *QdrantService) DeletePointsByDocumentID(ctx context.Context, knowledgeB
 			},
 		}},
 	}
-	_, err := s.doJSON(
+	// 等待删除真正完成；耗时由调用方 context 控制，集合不存在即视为已清理。
+	_, err := s.doJSONWithClient(
 		ctx,
+		s.writeHTTPClient,
 		http.MethodPost,
 		"/collections/"+url.PathEscape(s.CollectionName(knowledgeBaseID))+"/points/delete?wait=true",
 		qdrantPointDeleteRequest{Filter: filter},
 	)
-	if err != nil && isQdrantNotFound(err) {
+	if isQdrantNotFound(err) {
 		return nil
 	}
 	return err
@@ -829,8 +826,8 @@ func normalizeQdrantDistance(distance string) string {
 }
 
 func isQdrantNotFound(err error) bool {
-	requestErr, ok := err.(*qdrantRequestError)
-	return ok && requestErr.StatusCode == http.StatusNotFound
+	var requestErr *qdrantRequestError
+	return errors.As(err, &requestErr) && requestErr.StatusCode == http.StatusNotFound
 }
 
 func isQdrantConflict(err error) bool {
