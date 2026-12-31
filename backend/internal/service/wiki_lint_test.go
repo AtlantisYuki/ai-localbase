@@ -271,3 +271,134 @@ func TestPruneOrphanWikiIssuesOnDeleteAndLint(t *testing.T) {
 		t.Fatalf("expected 1 open issue after delete, got %+v err=%v", issuesResp, err)
 	}
 }
+
+// TestWikiLintFingerprintIgnoresUnrelatedDocumentAndPreservesNotesOnReopen 验证：
+// 1. 上传或编辑无关的非 Wiki 文档不会改变已有问题的 EvidenceFingerprint，也不会重开 dismissed/resolved 问题；
+// 2. 编辑问题关联的原始来源会改变指纹并重开问题，同时保留历史人工备注。
+func TestWikiLintFingerprintIgnoresUnrelatedDocumentAndPreservesNotesOnReopen(t *testing.T) {
+	s, kbID, source := wikiFixture(t, func(model.ChatCompletionRequest) (string, int) { return `{"pages":[]}`, 200 })
+
+	pageIDs, err := s.publishWikiPlan(kbID, "", model.WikiPlan{Pages: []model.WikiPageChange{
+		{
+			Key:        "main",
+			Title:      "退款说明",
+			PageType:   "question",
+			Markdown:   "退款期限为七天。",
+			Links:      []string{"target"},
+			SourceRefs: []model.WikiSourceRef{{DocumentID: source.ID, Checksum: source.ContentChecksum, Quote: "退款期限为七天。"}},
+		},
+		{
+			Key:      "target",
+			Title:    "待删目标页",
+			PageType: "question",
+			Markdown: "临时目标",
+		},
+	}})
+	if err != nil || len(pageIDs) != 2 {
+		t.Fatalf("publishWikiPlan: ids=%v err=%v", pageIDs, err)
+	}
+	// 删除目标页制造 broken-link，并让来源保持关联在 main 页上。
+	if _, err := s.DeleteDocument(kbID, pageIDs[1]); err != nil {
+		t.Fatal(err)
+	}
+
+	runLint := func(key string) {
+		t.Helper()
+		job, _, err := s.StartWikiJob(kbID, model.WikiJobRequest{Kind: "lint", RequestKey: key})
+		if err != nil {
+			t.Fatal(err)
+		}
+		job = waitWikiJob(t, s, kbID, job.ID)
+		if job.Status != "succeeded" {
+			t.Fatalf("lint %s failed: %+v", key, job)
+		}
+	}
+
+	runLint("lint-initial")
+	openResp, err := s.WikiIssues(kbID, "open", 0, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	openIssues := openResp["items"].([]model.WikiIssue)
+	if len(openIssues) != 1 || openIssues[0].Type != "broken-link" {
+		t.Fatalf("expected 1 open broken-link issue, got %+v", openIssues)
+	}
+	issueID := openIssues[0].ID
+	origFingerprint := openIssues[0].EvidenceFingerprint
+
+	manualNote := "人工复核：暂缓修复断链，等待下期改版"
+	if _, err := s.UpdateWikiIssue(kbID, issueID, "dismissed", manualNote); err != nil {
+		t.Fatal(err)
+	}
+
+	// 上传并编辑无关文档，不应改变问题指纹或重开已忽略问题。
+	unrelated := s.AddDocument(kbID, model.Document{
+		ID:              "doc-unrelated-1",
+		KnowledgeBaseID: kbID,
+		Name:            "无关公告.md",
+		ContentChecksum: hashDocumentContent("无关内容 v1"),
+	})
+	runLint("lint-after-unrelated-upload")
+
+	if err := s.commitWikiChange(kbID, func(kb *model.KnowledgeBase) error {
+		for i := range kb.Documents {
+			if kb.Documents[i].ID == unrelated.ID {
+				kb.Documents[i].ContentChecksum = hashDocumentContent("无关内容 v2")
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	runLint("lint-after-unrelated-edit")
+
+	dismissedResp, err := s.WikiIssues(kbID, "dismissed", 0, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dismissedIssues := dismissedResp["items"].([]model.WikiIssue)
+	if len(dismissedIssues) != 1 || dismissedIssues[0].ID != issueID {
+		t.Fatalf("unrelated document reopened dismissed issue: %+v", dismissedIssues)
+	}
+	if dismissedIssues[0].EvidenceFingerprint != origFingerprint {
+		t.Fatalf("fingerprint changed on unrelated doc edit: want %s got %s", origFingerprint, dismissedIssues[0].EvidenceFingerprint)
+	}
+	if dismissedIssues[0].Reason != manualNote {
+		t.Fatalf("manual note lost: got %q", dismissedIssues[0].Reason)
+	}
+
+	// 编辑问题关联的原始来源文档后，指纹应变化、问题重新打开且保留历史人工备注。
+	if err := s.commitWikiChange(kbID, func(kb *model.KnowledgeBase) error {
+		for i := range kb.Documents {
+			if kb.Documents[i].ID == source.ID {
+				kb.Documents[i].ContentChecksum = hashDocumentContent("退款期限改为十五天。")
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	runLint("lint-after-linked-source-edit")
+
+	reopenedResp, err := s.WikiIssues(kbID, "open", 0, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reopened *model.WikiIssue
+	for _, item := range reopenedResp["items"].([]model.WikiIssue) {
+		if item.ID == issueID {
+			copyItem := item
+			reopened = &copyItem
+			break
+		}
+	}
+	if reopened == nil {
+		t.Fatalf("expected issue %s to reopen after linked source edit, open issues=%+v", issueID, reopenedResp["items"])
+	}
+	if reopened.EvidenceFingerprint == origFingerprint {
+		t.Fatalf("expected fingerprint to change after linked source edit, still %s", reopened.EvidenceFingerprint)
+	}
+	if !strings.Contains(reopened.Reason, manualNote) {
+		t.Fatalf("expected reopened issue reason to preserve manual note %q, got %q", manualNote, reopened.Reason)
+	}
+}

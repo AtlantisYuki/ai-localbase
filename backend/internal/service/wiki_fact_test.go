@@ -993,6 +993,244 @@ func TestWikiFactConfirmPrunesDeletedSourceRef(t *testing.T) {
 	}
 }
 
+// TestUpdateWikiFactResolvesLinkedConflictIssuesAndSurvivesLint 验证人工裁决 conflict 事实为 active 或 archived 时，
+// 同次提交自动将关联的 open 冲突问题单置为 resolved 并刷新指纹，不误关无关结构问题，且后续 runWikiLint 保持 resolved。
+func TestUpdateWikiFactResolvesLinkedConflictIssuesAndSurvivesLint(t *testing.T) {
+	s, kbID, source := wikiFixture(t, func(model.ChatCompletionRequest) (string, int) { return `{"pages":[]}`, 200 })
+
+	rule, _, err := s.UpsertExplicitRule(kbID, model.ExplicitRuleUpsertRequest{
+		Module:        "财务退款",
+		Title:         "退款周期硬口径",
+		Rule:          "标准订单退款期限严格为 7 天。",
+		EffectiveDate: "2026-01-01",
+		ConfirmedBy:   "user",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pageIDs, err := s.publishWikiPlan(kbID, "", model.WikiPlan{Pages: []model.WikiPageChange{
+		{Key: "main", Title: "退款说明", PageType: "question", Markdown: "退款期限为七天。", Links: []string{"dead"}},
+		{Key: "dead", Title: "待删页", PageType: "question", Markdown: "临时"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DeleteDocument(kbID, pageIDs[1]); err != nil {
+		t.Fatal(err)
+	}
+
+	ref := model.WikiSourceRef{DocumentID: source.ID, Checksum: source.ContentChecksum, Quote: "退款期限为七天。"}
+	var factRuleConflictID, factDupConflictID string
+	if err := s.commitWikiChange(kbID, func(kb *model.KnowledgeBase) error {
+		kb.Wiki.Facts = append(kb.Wiki.Facts, model.WikiFact{
+			ID:            "fact-base-active",
+			Entity:        "财务退款",
+			Attribute:     "审批渠道",
+			Statement:     "退款审批统一走财务系统。",
+			Status:        WikiFactStatusActive,
+			Freshness:     "fresh",
+			EffectiveDate: "2026-05-01",
+			SourceRefs:    []model.WikiSourceRef{ref},
+			CreatedAt:     "2026-05-01T00:00:00Z",
+			UpdatedAt:     "2026-05-01T00:00:00Z",
+		})
+		_, keys, err := applyWikiFactOperations(kb, []model.WikiFactOperation{
+			{
+				Op:             WikiFactOpConflict,
+				Key:            "rule-conflict",
+				Entity:         "财务退款",
+				Attribute:      "退款周期",
+				Statement:      "草案建议退款期限改为 15 天。",
+				EffectiveDate:  "2026-06-01",
+				ConflictRuleID: rule.ID,
+				Reason:         "与 L1 硬口径冲突",
+				SourceRefs:     []model.WikiSourceRef{ref},
+			},
+			{
+				Op:            WikiFactOpConflict,
+				Key:           "dup-conflict",
+				TargetFactID:  "fact-base-active",
+				Entity:        "财务退款",
+				Attribute:     "审批渠道",
+				Statement:     "退款审批改为飞书群审批。",
+				EffectiveDate: "2026-06-02",
+				Reason:        "与现行活跃事实矛盾",
+				SourceRefs:    []model.WikiSourceRef{ref},
+			},
+		}, map[string]string{}, map[string]bool{})
+		if err != nil {
+			return err
+		}
+		factRuleConflictID = keys["rule-conflict"]
+		factDupConflictID = keys["dup-conflict"]
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 先运行一次结构 lint，生成无关的 broken-link 结构问题。
+	lint1, _, err := s.StartWikiJob(kbID, model.WikiJobRequest{Kind: "lint", RequestKey: "lint-before-arbitration"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lint1 = waitWikiJob(t, s, kbID, lint1.ID)
+	if lint1.Status != "succeeded" {
+		t.Fatalf("lint1 failed: %+v", lint1)
+	}
+
+	// 1. 将 L1 冲突事实裁决为 archived，应关闭 explicit-rule-conflict。
+	if _, err := s.UpdateWikiFact(kbID, factRuleConflictID, WikiFactStatusArchived, "维持 L1 硬口径，废弃草案", "", "", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	// 2. 将重复事实冲突裁决为 active，应关闭 suspected-contradiction 并刷新指纹。
+	if _, err := s.UpdateWikiFact(kbID, factDupConflictID, WikiFactStatusActive, "人工确认两条口径并行有效", "", "", "", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// 再次运行 lint，验证两条冲突问题仍保持 resolved，而无关的 broken-link 仍保持 open。
+	lint2, _, err := s.StartWikiJob(kbID, model.WikiJobRequest{Kind: "lint", RequestKey: "lint-after-arbitration"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lint2 = waitWikiJob(t, s, kbID, lint2.ID)
+	if lint2.Status != "succeeded" {
+		t.Fatalf("lint2 failed: %+v", lint2)
+	}
+
+	resolvedResp, err := s.WikiIssues(kbID, "resolved", 0, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolvedIssues := resolvedResp["items"].([]model.WikiIssue)
+	if len(resolvedIssues) != 2 {
+		t.Fatalf("expected 2 resolved conflict issues after arbitration and lint, got %+v", resolvedIssues)
+	}
+	byType := map[string]model.WikiIssue{}
+	for _, issue := range resolvedIssues {
+		byType[issue.Type] = issue
+	}
+	if byType["explicit-rule-conflict"].Reason != "维持 L1 硬口径，废弃草案" {
+		t.Fatalf("unexpected explicit-rule-conflict issue: %+v", byType["explicit-rule-conflict"])
+	}
+	if byType["suspected-contradiction"].Reason != "人工确认两条口径并行有效" {
+		t.Fatalf("unexpected suspected-contradiction issue: %+v", byType["suspected-contradiction"])
+	}
+
+	openResp, err := s.WikiIssues(kbID, "open", 0, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	openIssues := openResp["items"].([]model.WikiIssue)
+	if len(openIssues) != 1 || openIssues[0].Type != "broken-link" {
+		t.Fatalf("expected only unrelated broken-link issue to remain open, got %+v", openIssues)
+	}
+}
+
+// TestWikiFactSupersedeRejectsOlderEffectiveDate 验证更早生效日期的事实不能通过 supersede 覆盖更新的活跃事实。
+func TestWikiFactSupersedeRejectsOlderEffectiveDate(t *testing.T) {
+	s, kbID, _ := wikiFixture(t, func(model.ChatCompletionRequest) (string, int) { return `{"pages":[]}`, 200 })
+
+	dir := t.TempDir()
+	oldBody := "旧版规定：编号默认明文返回。"
+	oldPath := filepath.Join(dir, "20250510-old-policy.md")
+	if err := os.WriteFile(oldPath, []byte(oldBody), 0600); err != nil {
+		t.Fatal(err)
+	}
+	oldDoc := s.AddDocument(kbID, model.Document{
+		ID:              "doc-old-2025",
+		KnowledgeBaseID: kbID,
+		Name:            "20250510-old-policy.md",
+		Path:            oldPath,
+		ContentChecksum: hashDocumentContent(oldBody),
+	})
+
+	newBody := "新版规定：编号仅返回后 4 位脱敏值。"
+	newPath := filepath.Join(dir, "20261201-new-policy.md")
+	if err := os.WriteFile(newPath, []byte(newBody), 0600); err != nil {
+		t.Fatal(err)
+	}
+	newDoc := s.AddDocument(kbID, model.Document{
+		ID:              "doc-new-2026",
+		KnowledgeBaseID: kbID,
+		Name:            "20261201-new-policy.md",
+		Path:            newPath,
+		ContentChecksum: hashDocumentContent(newBody),
+	})
+
+	if err := s.commitWikiChange(kbID, func(kb *model.KnowledgeBase) error {
+		kb.Wiki.Facts = append(kb.Wiki.Facts, model.WikiFact{
+			ID:            "fact-newer",
+			Entity:        "开放平台接口",
+			Attribute:     "编号返回口径",
+			Statement:     "编号仅返回后 4 位脱敏值。",
+			Status:        WikiFactStatusActive,
+			Freshness:     "fresh",
+			EffectiveDate: "2026-11-06",
+			SourceRefs:    []model.WikiSourceRef{{DocumentID: newDoc.ID, Checksum: newDoc.ContentChecksum, Quote: "编号仅返回后 4 位脱敏值"}},
+			CreatedAt:     "2026-11-06T00:00:00Z",
+			UpdatedAt:     "2026-11-06T00:00:00Z",
+		})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	kbSnap, err := s.WikiSnapshot(kbID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 显式传入更早的 effectiveDate，应被拒绝且不得覆盖活跃事实。
+	olderExplicitOp := []model.WikiFactOperation{{
+		Op:            WikiFactOpSupersede,
+		TargetFactID:  "fact-newer",
+		Entity:        "开放平台接口",
+		Attribute:     "编号返回口径",
+		Statement:     "编号默认明文返回。",
+		EffectiveDate: "2025-05-10",
+		SourceRefs:    []model.WikiSourceRef{{DocumentID: oldDoc.ID, Checksum: oldDoc.ContentChecksum, Quote: "编号默认明文返回"}},
+	}}
+	if _, _, err := applyWikiFactOperations(&kbSnap, olderExplicitOp, map[string]string{}, map[string]bool{}); err == nil {
+		t.Fatal("expected supersede with older explicit effectiveDate to be rejected")
+	}
+
+	// 2. 省略 effectiveDate 但来源文档日期更早，同样应被拒绝。
+	olderInferredOp := []model.WikiFactOperation{{
+		Op:           WikiFactOpSupersede,
+		TargetFactID: "fact-newer",
+		Entity:       "开放平台接口",
+		Attribute:    "编号返回口径",
+		Statement:    "编号默认明文返回。",
+		SourceRefs:   []model.WikiSourceRef{{DocumentID: oldDoc.ID, Checksum: oldDoc.ContentChecksum, Quote: "编号默认明文返回"}},
+	}}
+	if _, _, err := applyWikiFactOperations(&kbSnap, olderInferredOp, map[string]string{}, map[string]bool{}); err == nil {
+		t.Fatal("expected supersede with older inferred source date to be rejected")
+	}
+
+	// 确认目标活跃事实未被改写。
+	if len(kbSnap.Wiki.Facts) != 1 || kbSnap.Wiki.Facts[0].Status != WikiFactStatusActive || kbSnap.Wiki.Facts[0].SupersededBy != "" {
+		t.Fatalf("newer active fact was unexpectedly modified: %+v", kbSnap.Wiki.Facts)
+	}
+
+	// 3. 更新的 effectiveDate 仍可正常 supersede。
+	newerOp := []model.WikiFactOperation{{
+		Op:            WikiFactOpSupersede,
+		TargetFactID:  "fact-newer",
+		Entity:        "开放平台接口",
+		Attribute:     "编号返回口径",
+		Statement:     "编号仅返回后 4 位脱敏值（2026-12 修订版）。",
+		EffectiveDate: "2026-12-01",
+		SourceRefs:    []model.WikiSourceRef{{DocumentID: newDoc.ID, Checksum: newDoc.ContentChecksum, Quote: "编号仅返回后 4 位脱敏值"}},
+	}}
+	if _, _, err := applyWikiFactOperations(&kbSnap, newerOp, map[string]string{}, map[string]bool{}); err != nil {
+		t.Fatalf("expected supersede with newer effectiveDate to succeed, got %v", err)
+	}
+	if kbSnap.Wiki.Facts[0].Status != WikiFactStatusSuperseded {
+		t.Fatalf("expected target fact to become superseded, got %+v", kbSnap.Wiki.Facts[0])
+	}
+}
+
 func makeMultiBatchSourceDocs(t *testing.T, s *AppService, kbID string, quotes [3]string) []string {
 	t.Helper()
 	dir := t.TempDir()
