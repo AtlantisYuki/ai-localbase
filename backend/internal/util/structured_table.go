@@ -44,7 +44,7 @@ func extractStructuredCSV(path string) ([]StructuredTable, error) {
 	}
 	defer file.Close()
 
-	reader := csv.NewReader(file)
+	reader := csv.NewReader(stripLeadingUTF8BOMReader(file))
 	// 允许尾部缺列的实际业务 CSV，由表格构建阶段补齐空值。
 	reader.FieldsPerRecord = -1
 	records, err := reader.ReadAll()
@@ -94,7 +94,8 @@ func buildStructuredTable(fileName, sheet string, rows [][]string) StructuredTab
 		return StructuredTable{}
 	}
 
-	headers := normalizeTableHeaders(nonEmptyRows[0])
+	maxCols := maxTableWidth(nonEmptyRows)
+	headers := normalizeTableHeadersWithWidth(nonEmptyRows[0], maxCols)
 	tableRows := make([]StructuredTableRow, 0, len(nonEmptyRows)-1)
 	for index, row := range nonEmptyRows[1:] {
 		values := make([]string, len(headers))
