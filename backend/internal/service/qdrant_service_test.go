@@ -342,3 +342,83 @@ func writeQdrantSearchResponse(t *testing.T, w http.ResponseWriter, queryStyle b
 		t.Fatalf("encode qdrant search response: %v", err)
 	}
 }
+
+// TestUpsertDocumentChunksRecreatesMissingCollection 覆盖集合丢失补建、知识库已删不补建、补建途中删库须清理。
+func TestUpsertDocumentChunksRecreatesMissingCollection(t *testing.T) {
+	for _, tc := range []struct {
+		name                       string
+		deleteBefore, deleteDuring bool
+		wantErr, wantExists        bool
+		wantCreates                int
+	}{
+		{name: "recreate", wantExists: true, wantCreates: 1},
+		{name: "deleted before write", deleteBefore: true, wantErr: true},
+		{name: "deleted during recreate", deleteDuring: true, wantErr: true, wantCreates: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewAppService(nil, nil, nil, model.ServerConfig{UploadDir: t.TempDir()})
+			defer s.Close()
+			kbID := s.ListKnowledgeBases()[0].ID
+			removeKB := func() {
+				s.state.Mu.Lock()
+				delete(s.state.KnowledgeBases, kbID)
+				s.state.Mu.Unlock()
+			}
+			exists, creates, upserts := false, 0, 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/points"):
+					upserts++
+				case r.Method == http.MethodPut:
+					if tc.deleteDuring {
+						removeKB()
+					}
+					exists = true
+					creates++
+				case r.Method == http.MethodDelete:
+					exists = false
+				case r.Method == http.MethodGet && exists:
+					writeQdrantNamedCollectionInfo(t, w, 3, "Cosine", true)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			s.qdrant = NewQdrantService(model.ServerConfig{QdrantURL: server.URL, QdrantVectorSize: 3})
+			if tc.deleteBefore {
+				removeKB()
+			}
+			err := s.upsertDocumentChunks(kbID, []DocumentChunk{{ID: "c1", KnowledgeBaseID: kbID, DocumentID: "d1", Text: "hello"}}, [][]float64{{1, 0, 0}})
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if exists != tc.wantExists || creates != tc.wantCreates {
+				t.Fatalf("exists=%v creates=%d", exists, creates)
+			}
+			if !tc.wantErr && upserts != 1 {
+				t.Fatalf("expected one upsert, got %d", upserts)
+			}
+		})
+	}
+}
+
+// TestQdrantDeletePointsByDocumentID 验证等待删除完成、集合缺失视为成功、其他错误照常上报。
+func TestQdrantDeletePointsByDocumentID(t *testing.T) {
+	for status, wantErr := range map[int]bool{
+		http.StatusOK:                  false,
+		http.StatusNotFound:            false,
+		http.StatusInternalServerError: true,
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/collections/kb_kb-1/points/delete" || r.URL.Query().Get("wait") != "true" {
+				t.Errorf("unexpected delete request: %s", r.URL)
+			}
+			w.WriteHeader(status)
+		}))
+		err := newQdrantTestService(server.URL).DeletePointsByDocumentID(context.Background(), "kb-1", "doc-1")
+		server.Close()
+		if (err != nil) != wantErr {
+			t.Errorf("status %d: unexpected error %v", status, err)
+		}
+	}
+}

@@ -209,6 +209,7 @@ type WikiFact struct {
 	SupersededBy    string          `json:"supersededBy,omitempty"`
 	SupersededAt    string          `json:"supersededAt,omitempty"`
 	ConflictRuleID  string          `json:"conflictRuleId,omitempty"`
+	PromotedRuleID  string          `json:"promotedRuleId,omitempty"`
 	ResolutionNote  string          `json:"resolutionNote,omitempty"`
 	SourceRefs      []WikiSourceRef `json:"sourceRefs"`
 	PageID          string          `json:"pageId,omitempty"`

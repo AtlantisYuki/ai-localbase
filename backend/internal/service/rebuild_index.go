@@ -151,6 +151,10 @@ func (s *AppService) RebuildQdrantIndexFromUploads(ctx context.Context, req Rebu
 		return RebuildQdrantIndexResult{}, err
 	}
 
+	if s.rag != nil {
+		s.rag.ClearEmbeddingCache()
+	}
+
 	s.state.Mu.RLock()
 	previousKBs := cloneKnowledgeBases(s.state.KnowledgeBases)
 	s.state.Mu.RUnlock()

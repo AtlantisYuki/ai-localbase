@@ -479,7 +479,7 @@ docker compose up --build
 | `QDRANT_URL` | `http://localhost:6333` | Qdrant 地址 |
 | `QDRANT_API_KEY` | 空 | Qdrant API Key |
 | `QDRANT_COLLECTION_PREFIX` | `kb_` | 知识库集合名前缀 |
-| `QDRANT_VECTOR_SIZE` | `1024`（`docker-compose.yml` 默认 `768`） | 向量维度（必须与嵌入模型输出维度严格一致） |
+| `QDRANT_VECTOR_SIZE` | `1024` | 向量维度（必须与嵌入模型输出维度严格一致） |
 | `QDRANT_DISTANCE` | `Cosine` | 距离算法 |
 | `QDRANT_TIMEOUT_SECONDS` | `5` | Qdrant 超时秒数 |
 | `ENABLE_HYBRID_SEARCH` | `false` | 启用 Hybrid Search |
