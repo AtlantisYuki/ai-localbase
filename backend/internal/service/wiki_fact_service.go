@@ -280,7 +280,22 @@ func applyWikiFactOperations(kb *model.KnowledgeBase, ops []model.WikiFactOperat
 				return nil, nil, &WikiError{409, "conflict", fmt.Sprintf("confirm target fact %q disappeared before publication", targetID)}
 			}
 			fact := kb.Wiki.Facts[idx]
-			fact.SourceRefs = dedupeWikiSourceRefs(append(fact.SourceRefs, refs...))
+			refreshedDocs := make(map[string]struct{}, len(refs))
+			for _, ref := range refs {
+				refreshedDocs[ref.DocumentID] = struct{}{}
+			}
+			retained := make([]model.WikiSourceRef, 0, len(fact.SourceRefs)+len(refs))
+			for _, existing := range fact.SourceRefs {
+				if _, refreshed := refreshedDocs[existing.DocumentID]; refreshed {
+					continue
+				}
+				doc, exists := docs[existing.DocumentID]
+				if !exists || doc.Wiki != nil || existing.Checksum != doc.ContentChecksum {
+					continue
+				}
+				retained = append(retained, existing)
+			}
+			fact.SourceRefs = dedupeWikiSourceRefs(append(retained, refs...))
 			fact.Freshness = "fresh"
 			if pageID != "" && fact.PageID == "" {
 				fact.PageID = pageID
