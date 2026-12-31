@@ -106,6 +106,23 @@ func inferWikiFactEffectiveDate(explicit string, refs []model.WikiSourceRef, doc
 	return time.Now().UTC().Format("2006-01-02")
 }
 
+// resolveSupersedeDate 判断新口径能否取代目标事实：默认不允许更早的资料覆盖较新的口径；
+// 若新引文来自目标事实同一份文档的更新版本，则属于原文修订，允许取代并沿用目标事实的日期（文件名日期不会随修订变化）。
+func resolveSupersedeDate(effectiveDate string, refs []model.WikiSourceRef, target model.WikiFact) (string, bool) {
+	targetDate := strings.TrimSpace(target.EffectiveDate)
+	if targetDate == "" || effectiveDate >= targetDate {
+		return effectiveDate, true
+	}
+	for _, ref := range refs {
+		for _, old := range target.SourceRefs {
+			if ref.DocumentID == old.DocumentID && ref.Checksum != old.Checksum {
+				return targetDate, true
+			}
+		}
+	}
+	return effectiveDate, false
+}
+
 // validateWikiFactOperations 校验模型提出的原子事实迁移与全部逐字来源证据。
 func validateWikiFactOperations(ops []model.WikiFactOperation, kb model.KnowledgeBase, pageKeys map[string]string, seenPages map[string]bool) error {
 	if len(ops) == 0 {
@@ -197,18 +214,16 @@ func validateWikiFactOperations(ops []model.WikiFactOperation, kb model.Knowledg
 			if targetID == "" {
 				return &WikiError{422, "invalid_model_evidence", fmt.Sprintf("supersede fact operation %d requires targetFactId", index+1)}
 			}
-			targetDate := ""
+			target := model.WikiFact{EffectiveDate: batchEffectiveDates[targetID]}
 			if !batchKeys[targetID] {
-				target, ok := existingFacts[targetID]
-				if !ok || target.Status != WikiFactStatusActive {
+				existing, ok := existingFacts[targetID]
+				if !ok || existing.Status != WikiFactStatusActive {
 					return &WikiError{422, "invalid_model_evidence", fmt.Sprintf("supersede targetFactId %q is missing or not active", targetID)}
 				}
-				targetDate = strings.TrimSpace(target.EffectiveDate)
-			} else {
-				targetDate = strings.TrimSpace(batchEffectiveDates[targetID])
+				target = existing
 			}
-			if targetDate != "" && effectiveDate != "" && effectiveDate < targetDate {
-				return &WikiError{422, "invalid_model_evidence", fmt.Sprintf("supersede fact operation %d effectiveDate %q is older than target fact %q effectiveDate %q; use conflict instead", index+1, effectiveDate, targetID, targetDate)}
+			if _, allowed := resolveSupersedeDate(effectiveDate, op.SourceRefs, target); !allowed {
+				return &WikiError{422, "invalid_model_evidence", fmt.Sprintf("supersede fact operation %d effectiveDate %q is older than target fact %q effectiveDate %q; use conflict instead", index+1, effectiveDate, targetID, target.EffectiveDate)}
 			}
 			if supersededInBatch[targetID] {
 				return &WikiError{422, "invalid_model_evidence", fmt.Sprintf("fact %q is superseded more than once in one batch", targetID)}
@@ -351,10 +366,11 @@ func applyWikiFactOperations(kb *model.KnowledgeBase, ops []model.WikiFactOperat
 			if idx < 0 || kb.Wiki.Facts[idx].Status != WikiFactStatusActive {
 				return nil, nil, &WikiError{409, "conflict", fmt.Sprintf("supersede target fact %q is no longer active", targetID)}
 			}
-			targetDate := strings.TrimSpace(kb.Wiki.Facts[idx].EffectiveDate)
-			if targetDate != "" && effectiveDate != "" && effectiveDate < targetDate {
-				return nil, nil, &WikiError{422, "invalid_model_evidence", fmt.Sprintf("supersede effectiveDate %q is older than target fact %q effectiveDate %q; use conflict instead", effectiveDate, targetID, targetDate)}
+			supersedeDate, allowed := resolveSupersedeDate(effectiveDate, refs, kb.Wiki.Facts[idx])
+			if !allowed {
+				return nil, nil, &WikiError{422, "invalid_model_evidence", fmt.Sprintf("supersede effectiveDate %q is older than target fact %q effectiveDate %q; use conflict instead", effectiveDate, targetID, kb.Wiki.Facts[idx].EffectiveDate)}
 			}
+			effectiveDate = supersedeDate
 			newFact := model.WikiFact{
 				ID:            util.NextID("fact"),
 				Entity:        strings.TrimSpace(op.Entity),

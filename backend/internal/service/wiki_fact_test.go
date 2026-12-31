@@ -1656,3 +1656,38 @@ func TestWikiMultiBatchInvalidIssueRejectedInCorrectionLoop(t *testing.T) {
 		t.Fatalf("expected published issue factId to resolve draft key, got %+v", issues[0].FactIDs)
 	}
 }
+
+// TestWikiFactSupersedeAllowsRevisedSourceDocument 验证文件名带旧日期的文档修订后仍可更新自己的事实，其他更早的文档不行。
+func TestWikiFactSupersedeAllowsRevisedSourceDocument(t *testing.T) {
+	body := "退款期限改为十天。"
+	path := filepath.Join(t.TempDir(), "a.md")
+	if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	sum := hashDocumentContent(body)
+	for _, test := range []struct {
+		name, previousDoc string
+		allowed           bool
+	}{{"revised source", "doc-1", true}, {"unrelated older source", "doc-2", false}} {
+		t.Run(test.name, func(t *testing.T) {
+			kb := model.KnowledgeBase{
+				ID:        "kb-1",
+				Documents: []model.Document{{ID: "doc-1", Name: "20260913-退款.md", Path: path, ContentChecksum: sum}},
+				Wiki: &model.WikiState{Enabled: true, Facts: []model.WikiFact{{
+					ID: "fact-old", Status: WikiFactStatusActive, EffectiveDate: "2026-09-16",
+					SourceRefs: []model.WikiSourceRef{{DocumentID: test.previousDoc, Checksum: "old", Quote: "七天"}},
+				}}},
+			}
+			_, _, err := applyWikiFactOperations(&kb, []model.WikiFactOperation{{
+				Op: WikiFactOpSupersede, TargetFactID: "fact-old", Entity: "退款", Attribute: "期限", Statement: "十天", EffectiveDate: "2026-09-13",
+				SourceRefs: []model.WikiSourceRef{{DocumentID: "doc-1", Checksum: sum, Quote: body}},
+			}}, map[string]string{}, map[string]bool{})
+			if (err == nil) != test.allowed {
+				t.Fatalf("allowed=%v, got err=%v", test.allowed, err)
+			}
+			if test.allowed && kb.Wiki.Facts[1].EffectiveDate != "2026-09-16" {
+				t.Fatalf("expected target date to be kept, got %q", kb.Wiki.Facts[1].EffectiveDate)
+			}
+		})
+	}
+}
