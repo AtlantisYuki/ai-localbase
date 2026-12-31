@@ -121,6 +121,146 @@ func TestRagServiceBuildContext(t *testing.T) {
 	}
 }
 
+func TestRagServiceBuildContextPopulatesWikiAndFactSourceRefFields(t *testing.T) {
+	rag := NewRagService()
+	chunks := []RetrievedChunk{
+		{
+			DocumentChunk: DocumentChunk{
+				ID:              "doc-chunk-1",
+				KnowledgeBaseID: "kb-1",
+				DocumentID:      "doc-policy",
+				DocumentName:    "退款政策.md",
+				Text:            "普通文档片段。",
+				Index:           0,
+			},
+			Score: 0.65,
+		},
+		{
+			DocumentChunk: DocumentChunk{
+				ID:              "wiki-chunk-1",
+				KnowledgeBaseID: "kb-1",
+				DocumentID:      "wiki-page-1",
+				DocumentName:    "退款说明",
+				Kind:            "wiki",
+				WikiRevision:    3,
+				Text:            "知识页摘要内容。",
+				SourceRefs: []model.WikiSourceRef{
+					{
+						DocumentID: "doc-policy",
+						Checksum:   "chk-policy-1",
+						Anchor:     "sec-1",
+						Quote:      "标准退款周期为 7 个工作日。",
+					},
+					{
+						DocumentID: "doc-unretrieved",
+						Checksum:   "chk-other-1",
+						Anchor:     "sec-2",
+						Quote:      "加急退款需财务审批。",
+					},
+				},
+			},
+			Score: 0.875,
+		},
+		{
+			DocumentChunk: DocumentChunk{
+				ID:              "fact-chunk-1",
+				KnowledgeBaseID: "kb-1",
+				DocumentID:      "fact-1",
+				DocumentName:    "SLA 事实",
+				Kind:            "fact",
+				Text:            "服务等级协议摘要。",
+				SourceRefs: []model.WikiSourceRef{
+					{
+						DocumentID: "doc-sla",
+						Checksum:   "chk-sla-1",
+						Anchor:     "p-3",
+						Quote:      "核心接口可用性目标为 99.95%。",
+					},
+				},
+			},
+			Score: 0.72,
+		},
+	}
+
+	_, sources := rag.BuildContext(chunks)
+	_, sourcesAgain := rag.BuildContext(chunks)
+
+	var sourceRefs []map[string]string
+	for _, src := range sources {
+		if src["kind"] == "source" {
+			sourceRefs = append(sourceRefs, src)
+		}
+	}
+	if len(sourceRefs) != 3 {
+		t.Fatalf("expected 3 primary-source entries, got %d (%+v)", len(sourceRefs), sources)
+	}
+
+	// First wiki SourceRef resolves documentName from sibling chunk.
+	if sourceRefs[0]["documentName"] != "退款政策.md" {
+		t.Fatalf("expected resolved documentName 退款政策.md, got %q", sourceRefs[0]["documentName"])
+	}
+	if sourceRefs[0]["snippet"] != "标准退款周期为 7 个工作日。" {
+		t.Fatalf("expected snippet from ref.Quote, got %q", sourceRefs[0]["snippet"])
+	}
+	if sourceRefs[0]["score"] != "0.8750" {
+		t.Fatalf("expected parent wiki score 0.8750, got %q", sourceRefs[0]["score"])
+	}
+	if sourceRefs[0]["chunkId"] == "" || sourceRefs[0]["chunkId"] == "wiki-chunk-1" || sourceRefs[0]["chunkId"] == "doc-chunk-1" {
+		t.Fatalf("expected non-empty non-colliding chunkId, got %q", sourceRefs[0]["chunkId"])
+	}
+
+	// Second wiki SourceRef falls back to ref.DocumentID when documentName is unavailable.
+	if sourceRefs[1]["documentName"] != "doc-unretrieved" {
+		t.Fatalf("expected fallback documentName doc-unretrieved, got %q", sourceRefs[1]["documentName"])
+	}
+	if sourceRefs[1]["chunkId"] == sourceRefs[0]["chunkId"] {
+		t.Fatalf("expected distinct chunkIds for distinct SourceRefs, both got %q", sourceRefs[0]["chunkId"])
+	}
+
+	// Fact SourceRef populates all required citation keys and inherits fact score.
+	if sourceRefs[2]["factId"] != "fact-1" || sourceRefs[2]["score"] != "0.7200" || sourceRefs[2]["snippet"] != "核心接口可用性目标为 99.95%。" {
+		t.Fatalf("unexpected fact SourceRef fields: %+v", sourceRefs[2])
+	}
+	if sourceRefs[2]["documentName"] != "doc-sla" {
+		t.Fatalf("expected fallback documentName doc-sla, got %q", sourceRefs[2]["documentName"])
+	}
+
+	// All valid SourceRef entries must pass isCompleteCitationSource and have deterministic chunkId.
+	for i, src := range sourceRefs {
+		if !isCompleteCitationSource(src) {
+			t.Fatalf("sourceRef %d failed isCompleteCitationSource: %+v", i, src)
+		}
+	}
+	var againIndex int
+	for _, src := range sourcesAgain {
+		if src["kind"] != "source" {
+			continue
+		}
+		if src["chunkId"] != sourceRefs[againIndex]["chunkId"] {
+			t.Fatalf("chunkId not deterministic at %d: %q vs %q", againIndex, src["chunkId"], sourceRefs[againIndex]["chunkId"])
+		}
+		againIndex++
+	}
+
+	// Malformed SourceRef without DocumentID must still fail isCompleteCitationSource.
+	_, malformedSources := rag.BuildContext([]RetrievedChunk{
+		{
+			DocumentChunk: DocumentChunk{
+				ID:              "wiki-malformed",
+				KnowledgeBaseID: "kb-1",
+				DocumentID:      "wiki-page-bad",
+				DocumentName:    "坏页",
+				Kind:            "wiki",
+				SourceRefs:      []model.WikiSourceRef{{Quote: "缺少文档ID的引文"}},
+			},
+			Score: 0.9,
+		},
+	})
+	if len(malformedSources) != 2 || isCompleteCitationSource(malformedSources[1]) {
+		t.Fatalf("expected malformed SourceRef to fail isCompleteCitationSource, got %+v", malformedSources)
+	}
+}
+
 func TestExtractDocumentTextFromMarkdown(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "demo.md")
