@@ -103,4 +103,8 @@ logs/
 docs/
 .codex
 .mindfs/
+.ai/
+.grok/
+__pycache__/
+*.pyc
 ollama_storage/
