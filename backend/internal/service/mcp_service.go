@@ -1031,14 +1031,14 @@ func (s *MCPService) CallStructuredDataQuery(arguments map[string]any) (map[stri
 	if query == "" || (knowledgeBaseID == "" && documentID == "") {
 		return nil, fmt.Errorf("invalid params")
 	}
-	content, sources, matched, err := s.appService.TryBuildStructuredDataAnswer(model.ChatCompletionRequest{
+	content, sources, matched, err := s.appService.tryBuildStructuredDataAnswer(model.ChatCompletionRequest{
 		KnowledgeBaseID: knowledgeBaseID,
 		DocumentID:      documentID,
 		Messages: []model.ChatMessage{{
 			Role:    "user",
 			Content: query,
 		}},
-	})
+	}, true)
 	if err != nil {
 		return nil, err
 	}

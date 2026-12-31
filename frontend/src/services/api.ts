@@ -616,6 +616,7 @@ export interface WikiFact {
   supersededBy?: string
   supersededAt?: string
   conflictRuleId?: string
+  promotedRuleId?: string
   resolutionNote?: string
   sourceRefs: WikiSourceRef[]
   pageId?: string
@@ -676,6 +677,24 @@ export async function updateWikiFact(
   },
 ): Promise<{ fact: WikiFact }> {
   return wikiRequest<{ fact: WikiFact }>(knowledgeBaseId, `/facts/${encodeURIComponent(factId)}`, 'PATCH', payload)
+}
+
+/** 服务端一键原子裁决内容冲突：胜出要点激活、落败要点淘汰并回填 supersededBy，同时关闭提醒。 */
+export async function adjudicateWikiIssue(
+  knowledgeBaseId: string,
+  issueId: string,
+  payload: {
+    winnerFactId?: string
+    loserFactIds?: string[]
+    reason: string
+  },
+): Promise<{ issue: WikiIssue; winner?: WikiFact; losers: WikiFact[] }> {
+  return wikiRequest<{ issue: WikiIssue; winner?: WikiFact; losers: WikiFact[] }>(
+    knowledgeBaseId,
+    `/issues/${encodeURIComponent(issueId)}/adjudicate`,
+    'POST',
+    payload,
+  )
 }
 
 /** 将已验证的活跃 L2 原子事实一键升格为 L1 顶层硬口径。 */

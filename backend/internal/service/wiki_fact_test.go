@@ -3,9 +3,13 @@ package service
 import (
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -184,9 +188,12 @@ func TestWikiFactPartialSupersedePreservesSiblingFacts(t *testing.T) {
 	if prev, ok := detail["supersedes"].(model.WikiFact); !ok || prev.ID != oldCodeFact.ID {
 		t.Fatalf("expected supersedes chain to point to %s, got %+v", oldCodeFact.ID, detail["supersedes"])
 	}
-	promotedRule, _, created, err := s.PromoteWikiFactToExplicitRule(kbID, oldCodeFact.SupersededBy, "", "", 10, "user", "")
+	promotedRule, promotedFact, created, err := s.PromoteWikiFactToExplicitRule(kbID, oldCodeFact.SupersededBy, "", "", 10, "user", "")
 	if err != nil || !created || promotedRule.Module != "开放平台接口" || promotedRule.Title != "编号返回口径" {
 		t.Fatalf("promote fact failed: rule=%+v created=%v err=%v", promotedRule, created, err)
+	}
+	if promotedFact.PromotedRuleID != promotedRule.ID || promotedFact.Status != WikiFactStatusArchived {
+		t.Fatalf("expected promoted fact archived with promotedRuleId=%s, got %+v", promotedRule.ID, promotedFact)
 	}
 }
 
@@ -285,9 +292,9 @@ func TestWikiFactConflictProtectsExplicitRule(t *testing.T) {
 		t.Fatalf("expected high explicit-rule-conflict issue, got %+v", issues)
 	}
 
-	// 4. 人工裁决通过后可转为 active 并进入召回
-	resolved, err := s.UpdateWikiFact(kbID, conflicts[0].ID, WikiFactStatusActive, "业务总监已拍板延长至30天", "", "", "", "")
-	if err != nil || resolved.Status != WikiFactStatusActive {
+	// 4. 人工裁决通过后可转为 active 并清空历史 conflictRuleId
+	resolved, err := s.UpdateWikiFact(kbID, conflicts[0].ID, WikiFactStatusActive, "业务负责人已拍板延长至30天", "", "", "", "")
+	if err != nil || resolved.Status != WikiFactStatusActive || resolved.ConflictRuleID != "" {
 		t.Fatalf("manual fact resolution failed: %+v err=%v", resolved, err)
 	}
 
@@ -476,5 +483,512 @@ func TestWikiCompileBudgetsLargeActiveFactsByRelevance(t *testing.T) {
 	}
 	if !hasRelatedTarget {
 		t.Fatalf("expected target baseline page not crowded out by facts, got %v", capturedRelatedPageIDs)
+	}
+}
+
+func TestWikiFactStateMachinePromoteGuardsAndAtomicAdjudicate(t *testing.T) {
+	s, kbID, doc := wikiFixture(t, func(model.ChatCompletionRequest) (string, int) {
+		return `{"pages":[]}`, 200
+	})
+	docChecksum := doc.ContentChecksum
+
+	if err := s.commitWikiChange(kbID, func(kb *model.KnowledgeBase) error {
+		kb.Wiki.Facts = []model.WikiFact{
+			{
+				ID:             "fact-old",
+				Entity:         "审批规则",
+				Attribute:      "回看入口",
+				Statement:      "节点完成后原链接失效。",
+				Status:         WikiFactStatusActive,
+				Freshness:      "fresh",
+				EffectiveDate:  "2026-07-01",
+				SourceRefs:     []model.WikiSourceRef{{DocumentID: doc.ID, Checksum: docChecksum, Quote: "原链接失效"}},
+				CreatedAt:      "2026-07-01T00:00:00Z",
+				UpdatedAt:      "2026-07-01T00:00:00Z",
+			},
+			{
+				ID:             "fact-new",
+				Entity:         "审批规则",
+				Attribute:      "回看入口",
+				Statement:      "节点完成后 7 天内可凭原链接只读回看。",
+				Status:         WikiFactStatusConflict,
+				Freshness:      "fresh",
+				EffectiveDate:  "2026-07-02",
+				ConflictRuleID: "rule-99",
+				SourceRefs:     []model.WikiSourceRef{{DocumentID: doc.ID, Checksum: docChecksum, Quote: "7 天内只读回看"}},
+				CreatedAt:      "2026-07-02T00:00:00Z",
+				UpdatedAt:      "2026-07-02T00:00:00Z",
+			},
+			{
+				ID:         "fact-too-long",
+				Entity:     "超长规则",
+				Attribute:  "正文超限",
+				Statement:  strings.Repeat("规", maxExplicitRuleBodyRunes+5),
+				Status:     WikiFactStatusActive,
+				Freshness:  "fresh",
+				SourceRefs: []model.WikiSourceRef{{DocumentID: doc.ID, Checksum: docChecksum, Quote: "超长"}},
+				CreatedAt:  "2026-07-02T00:00:00Z",
+				UpdatedAt:  "2026-07-02T00:00:00Z",
+			},
+			{
+				ID:         "fact-stale-src",
+				Entity:     "过期来源",
+				Attribute:  "校验不匹配",
+				Statement:  "来源已被修改。",
+				Status:     WikiFactStatusActive,
+				Freshness:  "fresh",
+				SourceRefs: []model.WikiSourceRef{{DocumentID: doc.ID, Checksum: "outdated-checksum", Quote: "旧文"}},
+				CreatedAt:  "2026-07-02T00:00:00Z",
+				UpdatedAt:  "2026-07-02T00:00:00Z",
+			},
+		}
+		kb.Wiki.Issues = []model.WikiIssue{
+			{
+				ID:       "issue-conflict-1",
+				Type:     "suspected-contradiction",
+				Severity: "medium",
+				FactIDs:  []string{"fact-old", "fact-new"},
+				Status:   "open",
+				Reason:   "两份文档对回看入口口径不一致",
+			},
+			{
+				ID:       "issue-retire-1",
+				Type:     "unsupported-claim",
+				Severity: "low",
+				FactIDs:  []string{"fact-stale-src"},
+				Status:   "open",
+				Reason:   "过时要点待淘汰",
+			},
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 升格守卫：超 600 字必须报 422（禁止静默截断），来源校验不匹配必须报 409。
+	if _, _, _, err := s.PromoteWikiFactToExplicitRule(kbID, "fact-too-long", "", "", 0, "user", ""); err == nil || !strings.Contains(err.Error(), "超过权威规则") {
+		t.Fatalf("expected 422 rule_too_long error for >600 rune fact, got %v", err)
+	}
+	if _, _, _, err := s.PromoteWikiFactToExplicitRule(kbID, "fact-stale-src", "", "", 0, "user", ""); err == nil {
+		t.Fatal("expected promote to reject fact with mismatched source checksum")
+	}
+
+	// 2. 服务端一键原子裁决：选 fact-new 胜出、自动淘汰 fact-old 并回填 supersededBy、清空 conflictRuleId 并关闭 issue。
+	adjRes, err := s.AdjudicateWikiIssue(kbID, "issue-conflict-1", "fact-new", nil, "以新版 7 天只读回看为准")
+	if err != nil {
+		t.Fatalf("AdjudicateWikiIssue failed: %v", err)
+	}
+	resolvedIssue := adjRes["issue"].(model.WikiIssue)
+	winner := adjRes["winner"].(model.WikiFact)
+	losers := adjRes["losers"].([]model.WikiFact)
+	if resolvedIssue.Status != "resolved" || winner.Status != WikiFactStatusActive || winner.ConflictRuleID != "" {
+		t.Fatalf("unexpected winner/issue after adjudicate: issue=%+v winner=%+v", resolvedIssue, winner)
+	}
+	if len(losers) != 1 || losers[0].ID != "fact-old" || losers[0].Status != WikiFactStatusSuperseded || losers[0].SupersededBy != "fact-new" || losers[0].SupersededAt != "2026-07-02" {
+		t.Fatalf("unexpected losers after adjudicate: %+v", losers)
+	}
+
+	// 3. 状态转移白名单与关联字段清理：superseded 不可直接跳到 conflict；重新激活后清空 SupersededBy/SupersededAt。
+	if _, err := s.UpdateWikiFact(kbID, "fact-old", WikiFactStatusConflict, "非法跳转", "", "", "", ""); err == nil {
+		t.Fatal("expected superseded -> conflict transition to be rejected")
+	}
+	restored, err := s.UpdateWikiFact(kbID, "fact-old", WikiFactStatusActive, "人工恢复旧口径", "", "", "", "")
+	if err != nil || restored.Status != WikiFactStatusActive || restored.SupersededBy != "" || restored.SupersededAt != "" {
+		t.Fatalf("expected reactivating superseded fact to clear supersededBy/supersededAt, got %+v err=%v", restored, err)
+	}
+
+	// 4. 仅淘汰单要点的原子裁决模式（无 winnerFactId）
+	retireRes, err := s.AdjudicateWikiIssue(kbID, "issue-retire-1", "", []string{"fact-stale-src"}, "确认淘汰过期要点")
+	if err != nil {
+		t.Fatalf("retire-only adjudicate failed: %v", err)
+	}
+	if retireRes["issue"].(model.WikiIssue).Status != "resolved" || len(retireRes["losers"].([]model.WikiFact)) != 1 {
+		t.Fatalf("unexpected retire-only result: %+v", retireRes)
+	}
+
+	// 5. 切换 Embedding 配置时清空内存缓存。
+	s.rag.cache.Set("dummy-key", []float64{1, 0})
+	if s.rag.cache.Len() != 1 {
+		t.Fatalf("expected cache len 1, got %d", s.rag.cache.Len())
+	}
+	cfg := s.GetConfig()
+	cfg.Embedding.Model = "bge-m3-next"
+	if _, err := s.UpdateConfig(model.ConfigUpdateRequest{Chat: cfg.Chat, Embedding: cfg.Embedding}); err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+	if s.rag.cache.Len() != 0 {
+		t.Fatalf("expected embedding cache cleared after embedding config change, got %d", s.rag.cache.Len())
+	}
+}
+
+type recordedQdrantRequests struct {
+	mu           sync.Mutex
+	upserts      []string
+	deleteBodies []string
+}
+
+func (r *recordedQdrantRequests) reset() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.upserts = nil
+	r.deleteBodies = nil
+}
+
+func (r *recordedQdrantRequests) snapshot() ([]string, []string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.upserts...), append([]string(nil), r.deleteBodies...)
+}
+
+func newRecordingQdrantFixture(t *testing.T, dimension int) (*QdrantService, *recordedQdrantRequests) {
+	t.Helper()
+	rec := &recordedQdrantRequests{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bodyBytes, _ := io.ReadAll(r.Body)
+		switch {
+		case r.Method == http.MethodGet:
+			fmt.Fprintf(w, `{"result":{"config":{"params":{"vectors":{"size":%d,"distance":"Cosine"}}}}}`, dimension)
+			return
+		case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/points"):
+			rec.mu.Lock()
+			rec.upserts = append(rec.upserts, string(bodyBytes))
+			rec.mu.Unlock()
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/points/delete"):
+			rec.mu.Lock()
+			rec.deleteBodies = append(rec.deleteBodies, string(bodyBytes))
+			rec.mu.Unlock()
+		}
+		_, _ = w.Write([]byte(`{"result":{"status":"completed"},"status":"ok"}`))
+	}))
+	t.Cleanup(server.Close)
+	return NewQdrantService(model.ServerConfig{QdrantURL: server.URL, QdrantVectorSize: dimension}), rec
+}
+
+func assertConfirmedFactHealthy(t *testing.T, s *AppService, rec *recordedQdrantRequests, kbID, factID, oldGen string) model.WikiFact {
+	t.Helper()
+
+	kb, err := s.WikiSnapshot(kbID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fact *model.WikiFact
+	for i := range kb.Wiki.Facts {
+		if kb.Wiki.Facts[i].ID == factID {
+			copyFact := kb.Wiki.Facts[i]
+			fact = &copyFact
+			break
+		}
+	}
+	if fact == nil {
+		t.Fatalf("fact %s not found", factID)
+	}
+	if !wikiFactUsable(kb, *fact) {
+		t.Fatalf("expected wikiFactUsable=true for confirmed fact, got false: %+v", *fact)
+	}
+
+	rec.reset()
+	if err := s.syncSingleWikiFactIndex(kbID, factID); err != nil {
+		t.Fatalf("syncSingleWikiFactIndex failed: %v", err)
+	}
+	upserts, deletes := rec.snapshot()
+	if len(upserts) != 1 {
+		t.Fatalf("expected 1 Qdrant upsert for confirmed fact, got %d (deletes=%v)", len(upserts), deletes)
+	}
+	for _, delBody := range deletes {
+		if !strings.Contains(delBody, `"index_generation"`) || (oldGen != "" && !strings.Contains(delBody, oldGen)) {
+			t.Fatalf("expected syncSingleWikiFactIndex not to call deleteDocumentChunks for confirmed fact (oldGen=%q), got delete: %s", oldGen, delBody)
+		}
+	}
+
+	kbAfterSync, err := s.WikiSnapshot(kbID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var synced *model.WikiFact
+	for i := range kbAfterSync.Wiki.Facts {
+		if kbAfterSync.Wiki.Facts[i].ID == factID {
+			copyFact := kbAfterSync.Wiki.Facts[i]
+			synced = &copyFact
+			break
+		}
+	}
+	if synced == nil || synced.IndexGeneration == "" || synced.IndexGeneration == oldGen {
+		t.Fatalf("expected new IndexGeneration after sync (old=%q), got %+v", oldGen, synced)
+	}
+
+	kept := s.filterWikiChunks([]RetrievedChunk{{
+		DocumentChunk: buildWikiFactChunk(kbID, *synced, synced.IndexGeneration),
+		Score:         0.95,
+	}}, true)
+	if len(kept) != 1 || kept[0].DocumentID != factID {
+		t.Fatalf("expected filterWikiChunks(evidence=true) to return confirmed fact %s, got %+v", factID, kept)
+	}
+
+	lintJob := model.WikiJob{ID: "lint-" + factID, KnowledgeBaseID: kbID, Kind: "lint", Semantic: false}
+	if err := s.runWikiLint(&lintJob, model.ChatModelConfig{}); err != nil {
+		t.Fatalf("runWikiLint failed: %v", err)
+	}
+	issuesResp, err := s.WikiIssues(kbID, "open", 0, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, issue := range issuesResp["items"].([]model.WikiIssue) {
+		if (issue.Type == "stale-source" || issue.Type == "missing-source") && strings.Contains(strings.Join(issue.FactIDs, ","), factID) {
+			t.Fatalf("unexpected lint issue for confirmed fact %s: %+v", factID, issue)
+		}
+	}
+	return *synced
+}
+
+func TestWikiFactConfirmPrunesStaleSingleSourceRef(t *testing.T) {
+	s, kbID, doc := wikiFixture(t, func(model.ChatCompletionRequest) (string, int) { return `{"pages":[]}`, 200 })
+	qdrant, rec := newRecordingQdrantFixture(t, 768)
+	s.qdrant = qdrant
+
+	var factID string
+	if err := s.commitWikiChange(kbID, func(kb *model.KnowledgeBase) error {
+		changed, _, err := applyWikiFactOperations(kb, []model.WikiFactOperation{{
+			Op:            WikiFactOpAdd,
+			Entity:        "退款政策",
+			Attribute:     "退款期限",
+			Statement:     "标准订单退款期限为七天。",
+			EffectiveDate: "2026-01-01",
+			SourceRefs:    []model.WikiSourceRef{{DocumentID: doc.ID, Checksum: doc.ContentChecksum, Quote: "退款期限为七天。"}},
+		}}, map[string]string{}, map[string]bool{})
+		if err != nil {
+			return err
+		}
+		factID = changed[0]
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.syncSingleWikiFactIndex(kbID, factID); err != nil {
+		t.Fatal(err)
+	}
+	kbInitial, _ := s.WikiSnapshot(kbID)
+	oldGen := kbInitial.Wiki.Facts[0].IndexGeneration
+
+	// 更新源文档到 v2 并记录来源变更（将依赖事实标记为 stale）
+	v2Body := "修订说明：退款期限为七天，自签收日起算。"
+	if err := os.WriteFile(doc.Path, []byte(v2Body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	doc.ContentChecksum = hashDocumentContent(v2Body)
+	if err := s.recordWikiSourceChange(doc); err != nil {
+		t.Fatal(err)
+	}
+
+	// confirm 新版本引文
+	if err := s.commitWikiChange(kbID, func(kb *model.KnowledgeBase) error {
+		_, _, err := applyWikiFactOperations(kb, []model.WikiFactOperation{{
+			Op:            WikiFactOpConfirm,
+			TargetFactID:  factID,
+			EffectiveDate: "2026-02-01",
+			SourceRefs:    []model.WikiSourceRef{{DocumentID: doc.ID, Checksum: doc.ContentChecksum, Quote: "退款期限为七天，自签收日起算。"}},
+		}}, map[string]string{}, map[string]bool{})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	synced := assertConfirmedFactHealthy(t, s, rec, kbID, factID, oldGen)
+	if len(synced.SourceRefs) != 1 || synced.SourceRefs[0].DocumentID != doc.ID || synced.SourceRefs[0].Checksum != doc.ContentChecksum || synced.SourceRefs[0].Quote != "退款期限为七天，自签收日起算。" {
+		t.Fatalf("expected only v2 sourceRef after confirm, got %+v", synced.SourceRefs)
+	}
+}
+
+func TestWikiFactConfirmMultiSourcePartialUpdate(t *testing.T) {
+	s, kbID, docA := wikiFixture(t, func(model.ChatCompletionRequest) (string, int) { return `{"pages":[]}`, 200 })
+	qdrant, rec := newRecordingQdrantFixture(t, 768)
+	s.qdrant = qdrant
+
+	dir := t.TempDir()
+	docBBody := "补充口径：退款期限为七天。客服审批需在 24 小时内完成。"
+	docBPath := filepath.Join(dir, "doc-b.md")
+	if err := os.WriteFile(docBPath, []byte(docBBody), 0600); err != nil {
+		t.Fatal(err)
+	}
+	docB := s.AddDocument(kbID, model.Document{
+		ID:              "source-b",
+		KnowledgeBaseID: kbID,
+		Name:            "补充规则",
+		Path:            docBPath,
+		ContentChecksum: hashDocumentContent(docBBody),
+	})
+	wikiPagePath := filepath.Join(dir, "wiki-page.md")
+	if err := os.WriteFile(wikiPagePath, []byte("# 退款概览"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	wikiDoc := s.AddDocument(kbID, model.Document{
+		ID:              "wiki-page-1",
+		KnowledgeBaseID: kbID,
+		Name:            "退款概览",
+		Path:            wikiPagePath,
+		Kind:            "wiki",
+		ContentChecksum: hashDocumentContent("# 退款概览"),
+		Wiki:            &model.WikiPageMetadata{Revision: 1, PageType: "topic", Freshness: "fresh"},
+	})
+
+	var factID string
+	if err := s.commitWikiChange(kbID, func(kb *model.KnowledgeBase) error {
+		changed, _, err := applyWikiFactOperations(kb, []model.WikiFactOperation{{
+			Op:            WikiFactOpAdd,
+			Entity:        "退款政策",
+			Attribute:     "退款期限",
+			Statement:     "标准订单退款期限为七天。",
+			EffectiveDate: "2026-01-01",
+			SourceRefs: []model.WikiSourceRef{
+				{DocumentID: docA.ID, Checksum: docA.ContentChecksum, Quote: "退款期限为七天。"},
+				{DocumentID: docB.ID, Checksum: docB.ContentChecksum, Quote: "退款期限为七天。"},
+			},
+		}}, map[string]string{}, map[string]bool{})
+		if err != nil {
+			return err
+		}
+		factID = changed[0]
+		// 注入一条指向 wiki 页面的非法历史引文，验证 confirm 时一并清理
+		kb.Wiki.Facts[0].SourceRefs = append(kb.Wiki.Facts[0].SourceRefs, model.WikiSourceRef{
+			DocumentID: wikiDoc.ID,
+			Checksum:   wikiDoc.ContentChecksum,
+			Quote:      "# 退款概览",
+		})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 仅更新 docA 到 v2，docB 保持不变
+	docAV2Body := "2026新版：退款期限为七天，节假日顺延。"
+	if err := os.WriteFile(docA.Path, []byte(docAV2Body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	docA.ContentChecksum = hashDocumentContent(docAV2Body)
+	if err := s.recordWikiSourceChange(docA); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.commitWikiChange(kbID, func(kb *model.KnowledgeBase) error {
+		_, _, err := applyWikiFactOperations(kb, []model.WikiFactOperation{{
+			Op:            WikiFactOpConfirm,
+			TargetFactID:  factID,
+			EffectiveDate: "2026-03-01",
+			SourceRefs:    []model.WikiSourceRef{{DocumentID: docA.ID, Checksum: docA.ContentChecksum, Quote: "退款期限为七天，节假日顺延。"}},
+		}}, map[string]string{}, map[string]bool{})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	synced := assertConfirmedFactHealthy(t, s, rec, kbID, factID, "")
+	if len(synced.SourceRefs) != 2 {
+		t.Fatalf("expected 2 sourceRefs (docB retained + docA v2), got %+v", synced.SourceRefs)
+	}
+	byDoc := map[string]model.WikiSourceRef{}
+	for _, ref := range synced.SourceRefs {
+		byDoc[ref.DocumentID] = ref
+	}
+	if refA, ok := byDoc[docA.ID]; !ok || refA.Checksum != docA.ContentChecksum || refA.Quote != "退款期限为七天，节假日顺延。" {
+		t.Fatalf("expected docA v2 ref, got %+v", synced.SourceRefs)
+	}
+	if refB, ok := byDoc[docB.ID]; !ok || refB.Checksum != docB.ContentChecksum || refB.Quote != "退款期限为七天。" {
+		t.Fatalf("expected docB v1 ref retained, got %+v", synced.SourceRefs)
+	}
+
+	// 再次 confirm 刷新 docB 的引文，验证旧 quote 被新 quote 替换，且 docA 仍保留
+	if err := s.commitWikiChange(kbID, func(kb *model.KnowledgeBase) error {
+		_, _, err := applyWikiFactOperations(kb, []model.WikiFactOperation{{
+			Op:           WikiFactOpConfirm,
+			TargetFactID: factID,
+			SourceRefs:   []model.WikiSourceRef{{DocumentID: docB.ID, Checksum: docB.ContentChecksum, Quote: "补充口径：退款期限为七天。"}},
+		}}, map[string]string{}, map[string]bool{})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	synced2 := assertConfirmedFactHealthy(t, s, rec, kbID, factID, synced.IndexGeneration)
+	if len(synced2.SourceRefs) != 3 {
+		t.Fatalf("expected still-valid docB quote to be kept beside the new one, got %+v", synced2.SourceRefs)
+	}
+	byDoc2 := map[string]model.WikiSourceRef{}
+	for _, ref := range synced2.SourceRefs {
+		byDoc2[ref.DocumentID] = ref
+	}
+	if byDoc2[docB.ID].Quote != "补充口径：退款期限为七天。" || byDoc2[docA.ID].Checksum != docA.ContentChecksum {
+		t.Fatalf("unexpected sourceRefs after refreshing docB quote: %+v", synced2.SourceRefs)
+	}
+}
+
+func TestWikiFactConfirmPrunesDeletedSourceRef(t *testing.T) {
+	s, kbID, docDel := wikiFixture(t, func(model.ChatCompletionRequest) (string, int) { return `{"pages":[]}`, 200 })
+	qdrant, rec := newRecordingQdrantFixture(t, 768)
+	s.qdrant = qdrant
+
+	dir := t.TempDir()
+	keepBody := "长期有效规范：退款期限为七天。"
+	keepPath := filepath.Join(dir, "doc-keep.md")
+	if err := os.WriteFile(keepPath, []byte(keepBody), 0600); err != nil {
+		t.Fatal(err)
+	}
+	docKeep := s.AddDocument(kbID, model.Document{
+		ID:              "source-keep",
+		KnowledgeBaseID: kbID,
+		Name:            "长期有效规范",
+		Path:            keepPath,
+		ContentChecksum: hashDocumentContent(keepBody),
+	})
+
+	var factID string
+	if err := s.commitWikiChange(kbID, func(kb *model.KnowledgeBase) error {
+		changed, _, err := applyWikiFactOperations(kb, []model.WikiFactOperation{{
+			Op:            WikiFactOpAdd,
+			Entity:        "退款政策",
+			Attribute:     "退款期限",
+			Statement:     "标准订单退款期限为七天。",
+			EffectiveDate: "2026-01-01",
+			SourceRefs: []model.WikiSourceRef{
+				{DocumentID: docDel.ID, Checksum: docDel.ContentChecksum, Quote: "退款期限为七天。"},
+				{DocumentID: docKeep.ID, Checksum: docKeep.ContentChecksum, Quote: "退款期限为七天。"},
+			},
+		}}, map[string]string{}, map[string]bool{})
+		if err != nil {
+			return err
+		}
+		factID = changed[0]
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.syncSingleWikiFactIndex(kbID, factID); err != nil {
+		t.Fatal(err)
+	}
+	kbInitial, _ := s.WikiSnapshot(kbID)
+	oldGen := kbInitial.Wiki.Facts[0].IndexGeneration
+
+	// 删除其中一个来源文档
+	if _, err := s.DeleteDocument(kbID, docDel.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 使用剩余现行文档 confirm 该事实
+	if err := s.commitWikiChange(kbID, func(kb *model.KnowledgeBase) error {
+		_, _, err := applyWikiFactOperations(kb, []model.WikiFactOperation{{
+			Op:           WikiFactOpConfirm,
+			TargetFactID: factID,
+			SourceRefs:   []model.WikiSourceRef{{DocumentID: docKeep.ID, Checksum: docKeep.ContentChecksum, Quote: "长期有效规范：退款期限为七天。"}},
+		}}, map[string]string{}, map[string]bool{})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	synced := assertConfirmedFactHealthy(t, s, rec, kbID, factID, oldGen)
+	if len(synced.SourceRefs) != 2 {
+		t.Fatalf("expected deleted sourceRef to be pruned and both docKeep quotes retained, got %+v", synced.SourceRefs)
+	}
+	for _, ref := range synced.SourceRefs {
+		if ref.DocumentID != docKeep.ID || ref.Checksum != docKeep.ContentChecksum {
+			t.Fatalf("unexpected sourceRef after pruning: %+v", ref)
+		}
 	}
 }

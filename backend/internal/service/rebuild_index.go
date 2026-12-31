@@ -89,6 +89,10 @@ func (s *AppService) RebuildQdrantIndexFromUploads(ctx context.Context, req Rebu
 		return RebuildQdrantIndexResult{}, err
 	}
 
+	if s.rag != nil {
+		s.rag.ClearEmbeddingCache()
+	}
+
 	deletedCollections, err := s.deleteOwnedQdrantCollections(ctx)
 	if err != nil {
 		s.recordRebuildIndexLog(correlationID, kbID, kbName, "delete_collections", model.OperationStatusFailed, startedAt, RebuildQdrantIndexResult{

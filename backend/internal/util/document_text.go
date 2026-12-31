@@ -2,19 +2,58 @@ package util
 
 import (
 	"bytes"
+	"context"
 	"encoding/csv"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
+	"time"
 	"unicode"
 
 	pdf "github.com/ledongthuc/pdf"
 	"github.com/xuri/excelize/v2"
 )
+
+const (
+	defaultPDFExtractTimeout = 60 * time.Second
+	maxPDFExtractTextBytes   = 20 * 1024 * 1024
+	maxPDFStderrBytes        = 256 * 1024
+)
+
+var (
+	// ErrPDFExtractLimitExceeded 表示 PDF 解析输出超过安全字节上限，防止超大或异常文件耗尽内存。
+	ErrPDFExtractLimitExceeded = errors.New("pdf extracted text exceeds safety limit")
+	// ErrPDFExtractTimeout 表示外部 PDF 解析器在限定时间内未完成。
+	ErrPDFExtractTimeout = errors.New("pdf extraction timed out")
+)
+
+type limitedBuffer struct {
+	buf   bytes.Buffer
+	limit int
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	if b.limit <= 0 || b.buf.Len() >= b.limit {
+		return len(p), nil
+	}
+	remaining := b.limit - b.buf.Len()
+	if len(p) > remaining {
+		_, _ = b.buf.Write(p[:remaining])
+		return len(p), nil
+	}
+	_, _ = b.buf.Write(p)
+	return len(p), nil
+}
+
+func (b *limitedBuffer) String() string {
+	return b.buf.String()
+}
 
 func ExtractDocumentText(path string) (string, error) {
 	ext := strings.ToLower(filepath.Ext(path))
@@ -128,9 +167,13 @@ func extractPlainTextFile(path string) (string, error) {
 }
 
 func extractPDFText(path string) (string, error) {
-	// 优先使用 pdftotext（poppler），对中文 PDF 支持更好
-	if text, err := extractPDFTextWithPdftotext(path); err == nil && strings.TrimSpace(text) != "" {
+	// 优先使用 pdftotext（poppler），对中文 PDF 支持更好；触发超时或体积上限时直接返回错误，不再回退消耗内存。
+	text, err := extractPDFTextWithPdftotext(path)
+	if err == nil && strings.TrimSpace(text) != "" {
 		return text, nil
+	}
+	if errors.Is(err, ErrPDFExtractLimitExceeded) || errors.Is(err, ErrPDFExtractTimeout) {
+		return "", err
 	}
 
 	// 回退到 Go 库
@@ -142,16 +185,56 @@ func extractPDFTextWithPdftotext(path string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("pdftotext not found")
 	}
+	return runCommandBounded(context.Background(), defaultPDFExtractTimeout, maxPDFExtractTextBytes, pdftotextPath, "-enc", "UTF-8", "-layout", path, "-")
+}
 
-	var stdout, stderr bytes.Buffer
-	cmd := exec.Command(pdftotextPath, "-enc", "UTF-8", "-layout", path, "-")
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("pdftotext: %w: %s", err, stderr.String())
+func runCommandBounded(parent context.Context, timeout time.Duration, maxBytes int64, name string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, name, args...)
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return "", fmt.Errorf("%s stdout pipe: %w", filepath.Base(name), err)
+	}
+	stderr := &limitedBuffer{limit: maxPDFStderrBytes}
+	cmd.Stderr = stderr
+
+	if err := cmd.Start(); err != nil {
+		return "", fmt.Errorf("%s start: %w", filepath.Base(name), err)
 	}
 
-	return normalizeExtractedText(stdout.String()), nil
+	content, readErr := readAllBounded(stdoutPipe, maxBytes)
+	if errors.Is(readErr, ErrPDFExtractLimitExceeded) {
+		cancel()
+		_ = cmd.Wait()
+		return "", readErr
+	}
+	waitErr := cmd.Wait()
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return "", fmt.Errorf("%w (%s)", ErrPDFExtractTimeout, timeout)
+	}
+	if readErr != nil {
+		return "", fmt.Errorf("%s read stdout: %w", filepath.Base(name), readErr)
+	}
+	if waitErr != nil {
+		return "", fmt.Errorf("%s: %w: %s", filepath.Base(name), waitErr, strings.TrimSpace(stderr.String()))
+	}
+	return normalizeExtractedText(string(content)), nil
+}
+
+func readAllBounded(reader io.Reader, maxBytes int64) ([]byte, error) {
+	if maxBytes <= 0 {
+		maxBytes = maxPDFExtractTextBytes
+	}
+	content, err := io.ReadAll(io.LimitReader(reader, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(content)) > maxBytes {
+		return nil, fmt.Errorf("%w (>%d bytes)", ErrPDFExtractLimitExceeded, maxBytes)
+	}
+	return content, nil
 }
 
 func extractPDFTextWithGoLib(path string) (string, error) {
@@ -166,7 +249,7 @@ func extractPDFTextWithGoLib(path string) (string, error) {
 		return "", fmt.Errorf("extract pdf text: %w", err)
 	}
 
-	content, err := io.ReadAll(plainTextReader)
+	content, err := readAllBounded(plainTextReader, maxPDFExtractTextBytes)
 	if err != nil {
 		return "", fmt.Errorf("read pdf text: %w", err)
 	}
@@ -466,7 +549,7 @@ func SemanticChunkWithSections(text string, cfg SemanticChunkConfig) []Sectioned
 
 	cfg = normalizeSemanticChunkConfig(cfg)
 	paragraphs := splitParagraphs(cleaned)
-	chunks := make([]SectionedChunk, 0, len(paragraphs))
+	chunks := make([]pendingChunk, 0, len(paragraphs))
 	tracker := &headingTracker{}
 
 	for _, paragraph := range paragraphs {
@@ -479,13 +562,15 @@ func SemanticChunkWithSections(text string, cfg SemanticChunkConfig) []Sectioned
 		segments := tracker.segments(paragraph)
 		if runeCount(paragraph) <= cfg.MaxChunkSize {
 			var headings []string
+			headingOnly := len(segments) > 0
 			for _, segment := range segments {
 				headings = segment.headings
 				if !segment.isHeading {
+					headingOnly = false
 					break
 				}
 			}
-			chunks = append(chunks, SectionedChunk{Text: paragraph, Headings: headings})
+			chunks = append(chunks, pendingChunk{text: paragraph, headings: headings, headingOnly: headingOnly})
 			continue
 		}
 
@@ -493,6 +578,7 @@ func SemanticChunkWithSections(text string, cfg SemanticChunkConfig) []Sectioned
 		var currentHeadings []string
 		// leadingHeadings 表示当前分块到目前为止只有标题行，章节路径还可以继续向内推进。
 		leadingHeadings := false
+		currentLineIndex := -1
 		for _, segment := range segments {
 			trimmed := strings.TrimSpace(segment.text)
 			if trimmed == "" {
@@ -500,49 +586,135 @@ func SemanticChunkWithSections(text string, cfg SemanticChunkConfig) []Sectioned
 			}
 
 			if current != "" {
-				candidate := current + " " + trimmed
+				separator := " "
+				if cfg.PreserveNewline && segment.lineIndex != currentLineIndex {
+					separator = "\n"
+				}
+				candidate := current + separator + trimmed
 				if runeCount(candidate) <= cfg.MaxChunkSize {
 					current = candidate
+					currentLineIndex = segment.lineIndex
 					if leadingHeadings {
 						currentHeadings, leadingHeadings = segment.headings, segment.isHeading
 					}
 					continue
 				}
-				chunks = append(chunks, SectionedChunk{Text: current, Headings: currentHeadings})
+				chunks = append(chunks, pendingChunk{text: current, headings: currentHeadings, headingOnly: leadingHeadings})
 			}
 
-			current, currentHeadings, leadingHeadings = trimmed, segment.headings, segment.isHeading
+			current, currentHeadings, leadingHeadings, currentLineIndex = trimmed, segment.headings, segment.isHeading, segment.lineIndex
 			if runeCount(current) > cfg.MaxChunkSize {
 				forced := forceWindowSplit(current, cfg.MaxChunkSize)
 				for _, piece := range forced[:len(forced)-1] {
-					chunks = append(chunks, SectionedChunk{Text: piece, Headings: currentHeadings})
+					chunks = append(chunks, pendingChunk{text: piece, headings: currentHeadings, headingOnly: leadingHeadings})
 				}
 				current = forced[len(forced)-1]
 			}
 		}
 
 		if current != "" {
-			chunks = append(chunks, SectionedChunk{Text: current, Headings: currentHeadings})
+			chunks = append(chunks, pendingChunk{text: current, headings: currentHeadings, headingOnly: leadingHeadings})
 		}
 	}
 
-	texts := make([]string, len(chunks))
-	for i, chunk := range chunks {
+	merged := mergeShortChunks(chunks, cfg.MinChunkSize, cfg.MaxChunkSize, cfg.PreserveNewline)
+
+	texts := make([]string, len(merged))
+	for i, chunk := range merged {
 		texts[i] = chunk.Text
 	}
 	// 重叠只改写正文前缀，数量与顺序不变，章节仍按原分块起点计算。
 	texts = applyOverlap(texts, cfg.OverlapSize)
 
-	result := make([]SectionedChunk, 0, len(chunks))
-	for i, chunk := range chunks {
+	result := make([]SectionedChunk, 0, len(merged))
+	for i, chunk := range merged {
 		trimmed := strings.TrimSpace(texts[i])
 		if trimmed == "" {
 			continue
 		}
-		if cfg.MinChunkSize > 0 && runeCount(trimmed) < cfg.MinChunkSize && i != len(chunks)-1 {
+		result = append(result, SectionedChunk{Text: trimmed, Headings: chunk.Headings})
+	}
+	return result
+}
+
+type pendingChunk struct {
+	text        string
+	headings    []string
+	headingOnly bool
+}
+
+// mergeShortChunks 把短于 minSize 的分块并入同章节的相邻分块；没有合适的相邻分块时原样保留，不丢弃内容。
+func mergeShortChunks(chunks []pendingChunk, minSize, maxSize int, preserveNewline bool) []SectionedChunk {
+	cleaned := make([]pendingChunk, 0, len(chunks))
+	for _, chunk := range chunks {
+		trimmed := strings.TrimSpace(chunk.text)
+		if trimmed == "" {
 			continue
 		}
-		result = append(result, SectionedChunk{Text: trimmed, Headings: chunk.Headings})
+		cleaned = append(cleaned, pendingChunk{
+			text:        trimmed,
+			headings:    chunk.headings,
+			headingOnly: chunk.headingOnly,
+		})
+	}
+	if minSize <= 0 || len(cleaned) <= 1 {
+		out := make([]SectionedChunk, len(cleaned))
+		for i, chunk := range cleaned {
+			out[i] = SectionedChunk{Text: chunk.text, Headings: chunk.headings}
+		}
+		return out
+	}
+
+	sep := " "
+	if preserveNewline {
+		sep = "\n\n"
+	}
+	sepLen := runeCount(sep)
+
+	canMerge := func(a, b pendingChunk) bool {
+		return maxSize <= 0 || runeCount(a.text)+sepLen+runeCount(b.text) <= maxSize
+	}
+
+	merged := make([]pendingChunk, 0, len(cleaned))
+	for i := 0; i < len(cleaned); i++ {
+		curr := cleaned[i]
+		if runeCount(curr.text) >= minSize {
+			merged = append(merged, curr)
+			continue
+		}
+
+		// 只在同一章节内合并，避免相邻章节的正文挂到错误的标题路径下；纯标题分块归入它后面的正文。
+		mergeNext := i+1 < len(cleaned) && canMerge(curr, cleaned[i+1]) &&
+			(curr.headingOnly || slices.Equal(curr.headings, cleaned[i+1].headings))
+		mergePrev := !mergeNext && !curr.headingOnly && len(merged) > 0 && canMerge(merged[len(merged)-1], curr) &&
+			slices.Equal(merged[len(merged)-1].headings, curr.headings)
+
+		if mergeNext {
+			nextHeadings := curr.headings
+			nextHeadingOnly := false
+			if curr.headingOnly {
+				nextHeadings = cleaned[i+1].headings
+				nextHeadingOnly = cleaned[i+1].headingOnly
+			}
+			cleaned[i+1] = pendingChunk{
+				text:        curr.text + sep + cleaned[i+1].text,
+				headings:    nextHeadings,
+				headingOnly: nextHeadingOnly,
+			}
+			continue
+		}
+		if mergePrev {
+			last := &merged[len(merged)-1]
+			last.text = last.text + sep + curr.text
+			last.headingOnly = false
+			continue
+		}
+		merged = append(merged, curr)
+	}
+
+	result := make([]SectionedChunk, len(merged))
+	for i, chunk := range merged {
+		result[i] = SectionedChunk{Text: chunk.text, Headings: chunk.headings}
 	}
 	return result
 }
@@ -556,6 +728,7 @@ type headedSegment struct {
 	text      string
 	headings  []string
 	isHeading bool
+	lineIndex int
 }
 
 // headingTracker 按行维护 Markdown 标题栈；围栏代码块内以 # 开头的行是注释，不算标题。
@@ -568,11 +741,11 @@ type headingTracker struct {
 // segments 把段落切成句子，并为每个句子附上所在行的标题路径；切句结果与 splitSentences 按换行切分一致。
 func (t *headingTracker) segments(paragraph string) []headedSegment {
 	var out []headedSegment
-	for _, line := range strings.Split(paragraph, "\n") {
+	for lineIndex, line := range strings.Split(paragraph, "\n") {
 		isHeading := t.observe(line)
 		headings := t.path()
 		for _, sentence := range splitSentences(line, true) {
-			out = append(out, headedSegment{text: sentence, headings: headings, isHeading: isHeading})
+			out = append(out, headedSegment{text: sentence, headings: headings, isHeading: isHeading, lineIndex: lineIndex})
 		}
 	}
 	return out
@@ -666,12 +839,18 @@ func normalizeChunkText(text string) string {
 	text = strings.ReplaceAll(text, "\r", "\n")
 	lines := strings.Split(text, "\n")
 	cleanedLines := make([]string, 0, len(lines))
+	lastBlank := true
 	for _, line := range lines {
 		line = strings.TrimSpace(line)
 		if line == "" {
+			if !lastBlank {
+				cleanedLines = append(cleanedLines, "")
+				lastBlank = true
+			}
 			continue
 		}
 		cleanedLines = append(cleanedLines, line)
+		lastBlank = false
 	}
 	return strings.TrimSpace(strings.Join(cleanedLines, "\n"))
 }
@@ -708,23 +887,37 @@ func splitSentences(text string, preserveNewline bool) []string {
 			continue
 		}
 
-		if !isSentencePunctuation(r) {
+		isCJK := isCJKSentencePunctuation(r)
+		if !isCJK && !isASCIISentencePunctuation(r) {
 			continue
 		}
 
-		next := rune(0)
-		if i+1 < len(runes) {
-			next = runes[i+1]
+		end := i
+		if isCJK {
+			for end+1 < len(runes) && isCJKSentencePunctuation(runes[end+1]) {
+				end++
+			}
 		}
-		if next != 0 && !isSentenceBoundaryAfter(next) {
-			continue
+		for end+1 < len(runes) && isClosingQuoteOrBracket(runes[end+1]) {
+			end++
 		}
 
-		segment := strings.TrimSpace(string(runes[start : i+1]))
+		if !isCJK {
+			next := rune(0)
+			if end+1 < len(runes) {
+				next = runes[end+1]
+			}
+			if next != 0 && !isSentenceBoundaryAfter(next) {
+				continue
+			}
+		}
+
+		segment := strings.TrimSpace(string(runes[start : end+1]))
 		if segment != "" {
 			out = append(out, segment)
 		}
-		start = i + 1
+		i = end
+		start = end + 1
 	}
 
 	tail := strings.TrimSpace(string(runes[start:]))
@@ -734,9 +927,27 @@ func splitSentences(text string, preserveNewline bool) []string {
 	return out
 }
 
-func isSentencePunctuation(r rune) bool {
+func isCJKSentencePunctuation(r rune) bool {
 	switch r {
-	case '。', '！', '？', '.', '!', '?':
+	case '。', '！', '？':
+		return true
+	default:
+		return false
+	}
+}
+
+func isASCIISentencePunctuation(r rune) bool {
+	switch r {
+	case '.', '!', '?':
+		return true
+	default:
+		return false
+	}
+}
+
+func isClosingQuoteOrBracket(r rune) bool {
+	switch r {
+	case '”', '’', '」', '』', '》', '〉', '】', '）', '〕', '〗', '"', '\'', ')', ']', '}':
 		return true
 	default:
 		return false

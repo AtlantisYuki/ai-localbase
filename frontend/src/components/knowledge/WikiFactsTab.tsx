@@ -168,7 +168,7 @@ export default function WikiFactsTab({
   function startEdit(fact: WikiFact) {
     setPromotingFact(null)
     setEditingFact(fact)
-    setEditStatus(fact.status === 'conflict' ? 'active' : fact.status)
+    setEditStatus(fact.status)
     setEditEntity(fact.entity)
     setEditAttribute(fact.attribute)
     setEditStatement(fact.statement)
@@ -244,7 +244,7 @@ export default function WikiFactsTab({
       setPromotingFact(null)
       await loadFacts()
       onChanged?.()
-      setNotice(`已将要点设为权威规则「${result.rule.title}」。`)
+      setNotice(`已将要点升格为权威规则「${result.rule.title}」，原要点已自动归档避免重复占坑。`)
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : '设为权威规则失败')
     } finally {
@@ -421,6 +421,15 @@ export default function WikiFactsTab({
                     <button type="button" className="v2-link-btn" onClick={() => void openDetail(fact.supersededBy!)}>
                       已被 {fact.supersededBy} 取代{fact.supersededAt ? `（${fact.supersededAt}）` : ''}
                     </button>
+                  )}
+                  {fact.promotedRuleId && (
+                    onOpenRule ? (
+                      <button type="button" className="v2-link-btn" onClick={() => onOpenRule(fact.promotedRuleId!)}>
+                        已升格为权威规则 {fact.promotedRuleId}
+                      </button>
+                    ) : (
+                      <span>已升格为权威规则 {fact.promotedRuleId}</span>
+                    )
                   )}
                   <span>更新于 {formatTime(fact.updatedAt)}</span>
                 </div>

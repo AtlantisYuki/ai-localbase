@@ -804,6 +804,9 @@ func (s *AppService) UpdateConfig(req model.ConfigUpdateRequest) (model.AppConfi
 		}
 	}
 	s.state.Config = nextConfig
+	if previousConfig.Embedding != nextConfig.Embedding && s.rag != nil {
+		s.rag.ClearEmbeddingCache()
+	}
 	return nextConfig, nil
 }
 
@@ -1615,7 +1618,7 @@ func (s *AppService) deleteDocumentChunks(knowledgeBaseID, documentID string) er
 		return nil
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
 	if err := s.qdrant.DeletePointsByDocumentID(ctx, knowledgeBaseID, documentID); err != nil {
@@ -2086,10 +2089,37 @@ func (s *AppService) upsertDocumentChunks(knowledgeBaseID string, chunks []Docum
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
-	if err := s.qdrant.UpsertPoints(ctx, knowledgeBaseID, points); err != nil {
+	err := s.qdrant.UpsertPoints(ctx, knowledgeBaseID, points)
+	if isQdrantNotFound(err) && s.knowledgeBaseExists(knowledgeBaseID) {
+		err = s.recreateCollectionAndUpsert(ctx, knowledgeBaseID, points)
+	}
+	if err != nil {
 		return fmt.Errorf("upsert qdrant points: %w", err)
 	}
 	return nil
+}
+
+func (s *AppService) knowledgeBaseExists(knowledgeBaseID string) bool {
+	s.state.Mu.RLock()
+	defer s.state.Mu.RUnlock()
+	_, ok := s.state.KnowledgeBases[knowledgeBaseID]
+	return ok
+}
+
+// recreateCollectionAndUpsert 补建丢失的集合并重试写入。
+// 删除知识库时先移除状态再删集合，因此写入后须复查，避免补建动作留下孤儿集合。
+func (s *AppService) recreateCollectionAndUpsert(ctx context.Context, knowledgeBaseID string, points []QdrantPoint) error {
+	err := s.qdrant.EnsureCollection(ctx, knowledgeBaseID)
+	if err == nil {
+		err = s.qdrant.UpsertPoints(ctx, knowledgeBaseID, points)
+	}
+	if s.knowledgeBaseExists(knowledgeBaseID) {
+		return err
+	}
+	if cleanupErr := s.deleteKnowledgeBaseCollection(knowledgeBaseID); cleanupErr != nil {
+		return fmt.Errorf("knowledge base %s was deleted during indexing: %w", knowledgeBaseID, cleanupErr)
+	}
+	return fmt.Errorf("knowledge base %s was deleted during indexing", knowledgeBaseID)
 }
 
 func (s *AppService) retrieveRelevantChunks(req model.ChatCompletionRequest, queryVector []float64) ([]RetrievedChunk, error) {
