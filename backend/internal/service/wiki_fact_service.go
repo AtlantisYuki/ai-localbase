@@ -3,8 +3,6 @@ package service
 import (
 	"context"
 	"fmt"
-	"net/http"
-	"net/url"
 	"slices"
 	"sort"
 	"strconv"
@@ -417,11 +415,12 @@ func (s *AppService) syncSingleWikiFactIndex(kbID, factID string) error {
 	}
 
 	if target == nil || !wikiFactUsable(kb, *target) {
-		if err := s.deleteDocumentChunks(kbID, factID); err != nil {
-			return err
+		prevGen := ""
+		if target != nil {
+			prevGen = target.IndexGeneration
 		}
 		if target != nil && target.IndexGeneration != "" {
-			return s.commitWikiChange(kbID, func(current *model.KnowledgeBase) error {
+			if err := s.commitWikiChange(kbID, func(current *model.KnowledgeBase) error {
 				for i := range current.Wiki.Facts {
 					if current.Wiki.Facts[i].ID == factID {
 						current.Wiki.Facts[i].IndexGeneration = ""
@@ -429,13 +428,35 @@ func (s *AppService) syncSingleWikiFactIndex(kbID, factID string) error {
 					}
 				}
 				return nil
-			})
+			}); err != nil {
+				return err
+			}
+		}
+		intent := indexGenerationIntent{
+			KnowledgeBaseID: kbID,
+			DocumentID:      factID,
+			TargetKind:      indexTargetFact,
+			Previous:        prevGen,
+			DeleteAll:       true,
+		}
+		if err := s.cleanupIndexGeneration(intent); err != nil {
+			if target == nil || prevGen != "" {
+				s.persistDeleteIntent(intent)
+			}
+			if s.qdrant != nil && s.qdrant.IsEnabled() {
+				return err
+			}
 		}
 		return nil
 	}
 
 	oldGen := target.IndexGeneration
-	newGen := fmt.Sprintf("%d-%s", time.Now().UnixNano(), util.NextID("gen"))
+	newGen, finish, err := s.beginFactIndexGeneration(kbID, factID, oldGen, oldGen != "")
+	if err != nil {
+		return err
+	}
+	defer finish()
+
 	chunk := buildWikiFactChunk(kbID, *target, newGen)
 
 	if s.qdrant != nil && s.qdrant.IsEnabled() {
@@ -452,7 +473,7 @@ func (s *AppService) syncSingleWikiFactIndex(kbID, factID string) error {
 	if err := s.commitWikiChange(kbID, func(current *model.KnowledgeBase) error {
 		for i := range current.Wiki.Facts {
 			if current.Wiki.Facts[i].ID == factID {
-				if current.Wiki.Facts[i].Status != WikiFactStatusActive {
+				if current.Wiki.Facts[i].Status != WikiFactStatusActive || !wikiFactUsable(*current, current.Wiki.Facts[i]) {
 					return nil
 				}
 				current.Wiki.Facts[i].IndexGeneration = newGen
@@ -465,11 +486,6 @@ func (s *AppService) syncSingleWikiFactIndex(kbID, factID string) error {
 		return err
 	}
 
-	if s.qdrant != nil && s.qdrant.IsEnabled() && oldGen != "" && oldGen != newGen {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		_, _ = s.qdrant.doJSON(ctx, http.MethodPost, "/collections/"+url.PathEscape(s.qdrant.CollectionName(kbID))+"/points/delete?wait=true", map[string]any{"filter": generationFilter(factID, oldGen)})
-	}
 	return nil
 }
 

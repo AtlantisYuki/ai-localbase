@@ -16,13 +16,26 @@ import (
 	"ai-localbase/internal/util"
 )
 
+const (
+	indexTargetDocument = "document"
+	indexTargetFact     = "fact"
+)
+
 // indexGenerationIntent 在写入向量之前落盘，重启后据已发布指针决定清理方向。
 type indexGenerationIntent struct {
 	KnowledgeBaseID string
 	DocumentID      string
+	TargetKind      string `json:",omitempty"`
 	Previous        string
 	Candidate       string
 	Existing        bool
+	DeleteAll       bool `json:",omitempty"`
+}
+
+type invalidatedVectorTarget struct {
+	TargetKind string
+	DocumentID string
+	Previous   string
 }
 
 // lockDocument 串行同一文档的正文改写、重建和删除，不阻塞其他文档。
@@ -78,7 +91,42 @@ func writeDurableJSON(path string, value any) error {
 
 // beginIndexGeneration 先登记候选代际；无状态存储的测试实例只在内存中隔离。
 func (s *AppService) beginIndexGeneration(document *model.Document, existing bool) (func(), error) {
-	intent := indexGenerationIntent{document.KnowledgeBaseID, document.ID, document.IndexGeneration, fmt.Sprintf("%d-%s", time.Now().UnixNano(), util.NextID("gen")), existing}
+	candidate := fmt.Sprintf("%d-%s", time.Now().UnixNano(), util.NextID("gen"))
+	intent := indexGenerationIntent{
+		KnowledgeBaseID: document.KnowledgeBaseID,
+		DocumentID:      document.ID,
+		TargetKind:      indexTargetDocument,
+		Previous:        document.IndexGeneration,
+		Candidate:       candidate,
+		Existing:        existing,
+	}
+	finish, err := s.beginTargetIndexGeneration(intent)
+	if err != nil {
+		return nil, err
+	}
+	document.IndexGeneration = candidate
+	return finish, nil
+}
+
+// beginFactIndexGeneration 在写入 L2 原子事实向量前登记候选代际，失败或并发失效时回滚。
+func (s *AppService) beginFactIndexGeneration(kbID, factID, previous string, existing bool) (string, func(), error) {
+	candidate := fmt.Sprintf("%d-%s", time.Now().UnixNano(), util.NextID("gen"))
+	intent := indexGenerationIntent{
+		KnowledgeBaseID: kbID,
+		DocumentID:      factID,
+		TargetKind:      indexTargetFact,
+		Previous:        previous,
+		Candidate:       candidate,
+		Existing:        existing,
+	}
+	finish, err := s.beginTargetIndexGeneration(intent)
+	if err != nil {
+		return "", nil, err
+	}
+	return candidate, finish, nil
+}
+
+func (s *AppService) beginTargetIndexGeneration(intent indexGenerationIntent) (func(), error) {
 	path := ""
 	if s.store != nil && s.store.Path() != "" {
 		path = filepath.Join(s.store.Path()+".indexes", intent.Candidate+".json")
@@ -86,7 +134,6 @@ func (s *AppService) beginIndexGeneration(document *model.Document, existing boo
 			return nil, fmt.Errorf("persist index intent: %w", err)
 		}
 	}
-	document.IndexGeneration = intent.Candidate
 	return func() {
 		if err := s.cleanupIndexGeneration(intent); err != nil {
 			log.Printf("index cleanup pending: %v", err)
@@ -98,6 +145,72 @@ func (s *AppService) beginIndexGeneration(document *model.Document, existing boo
 			}
 		}
 	}, nil
+}
+
+func (s *AppService) persistDeleteIntent(intent indexGenerationIntent) {
+	if s.store == nil || s.store.Path() == "" {
+		return
+	}
+	filename := fmt.Sprintf("delete-%d-%s.json", time.Now().UnixNano(), util.NextID("del"))
+	path := filepath.Join(s.store.Path()+".indexes", filename)
+	if err := writeDurableJSON(path, intent); err != nil {
+		log.Printf("persist delete intent for %s (%s): %v", intent.DocumentID, intent.TargetKind, err)
+	}
+}
+
+// cleanupInvalidatedVectors 在状态锁外清理已失效的 Wiki 页面和原子事实向量；失败或停用时落盘待恢复意图。
+func (s *AppService) cleanupInvalidatedVectors(kbID string, targets []invalidatedVectorTarget) {
+	if len(targets) == 0 {
+		return
+	}
+	seen := make(map[string]struct{}, len(targets))
+	for _, target := range targets {
+		if target.DocumentID == "" {
+			continue
+		}
+		kind := target.TargetKind
+		if kind == "" {
+			kind = indexTargetDocument
+		}
+		key := kind + "\x00" + target.DocumentID
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		intent := indexGenerationIntent{
+			KnowledgeBaseID: kbID,
+			DocumentID:      target.DocumentID,
+			TargetKind:      kind,
+			Previous:        target.Previous,
+			DeleteAll:       true,
+		}
+		if err := s.cleanupIndexGeneration(intent); err != nil {
+			log.Printf("invalidated vector cleanup pending for %s (%s): %v", intent.DocumentID, intent.TargetKind, err)
+			s.persistDeleteIntent(intent)
+		}
+	}
+}
+
+func (s *AppService) currentTargetIndexGeneration(kbID, targetKind, targetID string) (string, bool) {
+	if targetKind == indexTargetFact {
+		s.state.Mu.RLock()
+		defer s.state.Mu.RUnlock()
+		kb, ok := s.state.KnowledgeBases[kbID]
+		if !ok || kb.Wiki == nil {
+			return "", false
+		}
+		for i := range kb.Wiki.Facts {
+			if kb.Wiki.Facts[i].ID == targetID {
+				return kb.Wiki.Facts[i].IndexGeneration, true
+			}
+		}
+		return "", false
+	}
+	doc, err := s.GetDocument(kbID, targetID)
+	if err != nil {
+		return "", false
+	}
+	return doc.IndexGeneration, true
 }
 
 // generationFilter 兼容历史无代际字段的 points，绝不按整个文档清理新版本。
@@ -114,19 +227,49 @@ func generationFilter(docID, generation string) map[string]any {
 
 // cleanupIndexGeneration 以持久发布结果为准回收旧代或未发布候选；失败保留日志待恢复。
 func (s *AppService) cleanupIndexGeneration(intent indexGenerationIntent) error {
-	if s.qdrant == nil || !s.qdrant.IsEnabled() {
-		// 停用只能推迟清理，不能证明远端旧代不存在；调用方保留日志供重新启用后恢复。
-		return fmt.Errorf("index cleanup deferred: qdrant is disabled")
+	currentGen, exists := s.currentTargetIndexGeneration(intent.KnowledgeBaseID, intent.TargetKind, intent.DocumentID)
+	if intent.DeleteAll {
+		if s.qdrant == nil || !s.qdrant.IsEnabled() {
+			return fmt.Errorf("index cleanup deferred: qdrant is disabled")
+		}
+		filter := map[string]any{
+			"must": []any{
+				map[string]any{"key": "document_id", "match": map[string]any{"value": intent.DocumentID}},
+			},
+		}
+		if exists && currentGen != "" {
+			filter["must_not"] = []any{
+				map[string]any{"key": "index_generation", "match": map[string]any{"value": currentGen}},
+			}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, err := s.qdrant.doJSON(ctx, http.MethodPost, "/collections/"+url.PathEscape(s.qdrant.CollectionName(intent.KnowledgeBaseID))+"/points/delete?wait=true", map[string]any{"filter": filter})
+		cancel()
+		if err != nil && !isQdrantNotFound(err) {
+			return err
+		}
+		return nil
 	}
-	doc, lookupErr := s.GetDocument(intent.KnowledgeBaseID, intent.DocumentID)
+
 	generations := []string{intent.Candidate}
 	if intent.Existing {
 		generations = append(generations, intent.Previous)
 	}
+	pending := make([]string, 0, len(generations))
 	for _, generation := range generations {
-		if lookupErr == nil && doc.IndexGeneration == generation {
+		if exists && currentGen == generation {
 			continue
 		}
+		pending = append(pending, generation)
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+	if s.qdrant == nil || !s.qdrant.IsEnabled() {
+		// 停用只能推迟清理，不能证明远端旧代不存在；调用方保留日志供重新启用后恢复。
+		return fmt.Errorf("index cleanup deferred: qdrant is disabled")
+	}
+	for _, generation := range pending {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_, err := s.qdrant.doJSON(ctx, http.MethodPost, "/collections/"+url.PathEscape(s.qdrant.CollectionName(intent.KnowledgeBaseID))+"/points/delete?wait=true", map[string]any{"filter": generationFilter(intent.DocumentID, generation)})
 		cancel()
@@ -153,7 +296,7 @@ func (s *AppService) recoverIndexGenerations() {
 		if err == nil {
 			err = json.Unmarshal(body, &intent)
 		}
-		if err == nil && (intent.DocumentID == "" || intent.KnowledgeBaseID == "" || intent.Candidate == "") {
+		if err == nil && (intent.DocumentID == "" || intent.KnowledgeBaseID == "" || (!intent.DeleteAll && intent.Candidate == "")) {
 			err = fmt.Errorf("invalid index intent")
 		}
 		if err == nil {

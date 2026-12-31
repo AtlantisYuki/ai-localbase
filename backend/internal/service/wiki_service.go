@@ -466,7 +466,9 @@ func (s *AppService) recordWikiSourceChange(document model.Document) error {
 		return nil
 	}
 	autoCompileReady := wikiAutoCompileReady(s.GetConfig().Chat)
-	return s.commitWikiChange(document.KnowledgeBaseID, func(kb *model.KnowledgeBase) error {
+	var invalidated []invalidatedVectorTarget
+	err = s.commitWikiChange(document.KnowledgeBaseID, func(kb *model.KnowledgeBase) error {
+		invalidated = invalidated[:0]
 		found := false
 		for i := range kb.Documents {
 			current := &kb.Documents[i]
@@ -480,6 +482,13 @@ func (s *AppService) recordWikiSourceChange(document model.Document) error {
 				for _, ref := range current.Wiki.SourceRefs {
 					if ref.DocumentID == document.ID && ref.Checksum != document.ContentChecksum {
 						current.Wiki.Freshness = "stale"
+						invalidated = append(invalidated, invalidatedVectorTarget{
+							TargetKind: indexTargetDocument,
+							DocumentID: current.ID,
+							Previous:   current.IndexGeneration,
+						})
+						current.IndexGeneration = ""
+						break
 					}
 				}
 			}
@@ -488,6 +497,13 @@ func (s *AppService) recordWikiSourceChange(document model.Document) error {
 			for _, ref := range kb.Wiki.Facts[i].SourceRefs {
 				if ref.DocumentID == document.ID && ref.Checksum != document.ContentChecksum {
 					kb.Wiki.Facts[i].Freshness = "stale"
+					invalidated = append(invalidated, invalidatedVectorTarget{
+						TargetKind: indexTargetFact,
+						DocumentID: kb.Wiki.Facts[i].ID,
+						Previous:   kb.Wiki.Facts[i].IndexGeneration,
+					})
+					kb.Wiki.Facts[i].IndexGeneration = ""
+					break
 				}
 			}
 		}
@@ -502,6 +518,11 @@ func (s *AppService) recordWikiSourceChange(document model.Document) error {
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	s.cleanupInvalidatedVectors(document.KnowledgeBaseID, invalidated)
+	return nil
 }
 
 // WikiSourceContent 只读取仍存在于本库的来源版本，并分页返回正文而非文件路径。
