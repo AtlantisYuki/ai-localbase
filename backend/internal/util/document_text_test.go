@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -38,8 +39,11 @@ func TestSemanticChunkOverlap(t *testing.T) {
 	cfg.OverlapSize = 2
 
 	chunks := SemanticChunk(text, cfg)
-	if len(chunks) < 2 {
-		t.Fatalf("expected multiple chunks, got %d", len(chunks))
+	if len(chunks) != 3 {
+		t.Fatalf("expected 3 sentence-aligned chunks, got %d: %#v", len(chunks), chunks)
+	}
+	if chunks[0] != "句子一。" {
+		t.Fatalf("expected clean first sentence chunk without mid-word split, got %q", chunks[0])
 	}
 	prevTail := []rune(strings.TrimSpace(chunks[0]))
 	if len(prevTail) < cfg.OverlapSize {
@@ -48,6 +52,12 @@ func TestSemanticChunkOverlap(t *testing.T) {
 	prefix := string(prevTail[len(prevTail)-cfg.OverlapSize:])
 	if !strings.HasPrefix(chunks[1], prefix) {
 		t.Fatalf("expected overlap prefix %q, got %q", prefix, chunks[1])
+	}
+	if chunks[1] != "一。 句子二。" {
+		t.Fatalf("unexpected second chunk: %q", chunks[1])
+	}
+	if chunks[2] != "二。 句子三。" {
+		t.Fatalf("unexpected third chunk: %q", chunks[2])
 	}
 }
 
@@ -78,7 +88,10 @@ func TestSemanticChunkMinSize(t *testing.T) {
 
 	chunks := SemanticChunk(text, cfg)
 	if len(chunks) != 1 {
-		t.Fatalf("expected short chunk to be filtered, got %d", len(chunks))
+		t.Fatalf("expected short chunk to merge into neighbor, got %d: %#v", len(chunks), chunks)
+	}
+	if !strings.Contains(chunks[0], "短句。") {
+		t.Fatalf("expected short chunk text to be preserved, got %q", chunks[0])
 	}
 	if !strings.Contains(chunks[0], "这是一个足够长的句子") {
 		t.Fatalf("unexpected chunk: %q", chunks[0])
@@ -156,15 +169,14 @@ func TestSemanticChunkWithSectionsTracksHeadingPath(t *testing.T) {
 	cfg.OverlapSize = 0
 
 	want := []struct{ text, section string }{
-		{"# 对外员工查询接口", "对外员工查询接口"},
-		{"背景说明第一句话写在这里。背景说明第二句话写在这里。", "对外员工查询接口"},
-		{"## 1. 鉴权 ##", "对外员工查询接口 > 1. 鉴权"},
-		{"调用方使用签名访问接口。签名包含时间戳。 ```bash", "对外员工查询接口 > 1. 鉴权"},
+		{"# 对外员工查询接口\n背景说明第一句话写在这里。", "对外员工查询接口"},
+		{"背景说明第二句话写在这里。\n## 1. 鉴权 ##", "对外员工查询接口"},
+		{"调用方使用签名访问接口。 签名包含时间戳。\n```bash", "对外员工查询接口 > 1. 鉴权"},
 		{"# 这是代码注释，不是标题", "对外员工查询接口 > 1. 鉴权"},
-		{"curl -X POST /api/query ```", "对外员工查询接口 > 1. 鉴权"},
-		{"### 1.1 防重放 随机串在有效期内只能使用一次。", "对外员工查询接口 > 1. 鉴权 > 1.1 防重放"},
-		{"## 2. 数据来源", "对外员工查询接口 > 2. 数据来源"},
-		{"岗位来自标准岗位表。部门来自组织节点表。", "对外员工查询接口 > 2. 数据来源"},
+		{"curl -X POST /api/query\n```", "对外员工查询接口 > 1. 鉴权"},
+		{"### 1.1 防重放\n随机串在有效期内只能使用一次。", "对外员工查询接口 > 1. 鉴权 > 1.1 防重放"},
+		{"## 2. 数据来源\n岗位来自标准岗位表。", "对外员工查询接口 > 2. 数据来源"},
+		{"部门来自组织节点表。", "对外员工查询接口 > 2. 数据来源"},
 	}
 	got := SemanticChunkWithSections(text, cfg)
 	if len(got) != len(want) {
@@ -191,7 +203,7 @@ func TestSemanticChunkWithSectionsTracksHeadingPath(t *testing.T) {
 			t.Fatalf("chunk %d with overlap: got %q in %q", index, chunk.Text, strings.Join(chunk.Headings, " > "))
 		}
 	}
-	if overlapped[1].Text != "员工查询接口 "+want[1].text {
+	if overlapped[1].Text != "话写在这里。 "+want[1].text {
 		t.Fatalf("expected overlap prefix on second chunk, got %q", overlapped[1].Text)
 	}
 }
@@ -245,6 +257,195 @@ func TestSemanticChunkWithSectionsHeadingEdgeCases(t *testing.T) {
 			if len([]rune(heading)) > maxHeadingRunes {
 				t.Fatalf("heading not truncated: %d runes", len([]rune(heading)))
 			}
+		}
+	}
+}
+
+func TestNormalizeChunkTextPreservesParagraphBoundaries(t *testing.T) {
+	input := "\n\n  第一段第一行  \r\n第一段第二行\r\n\r\n\r\n   \n第二段内容\n\n\n第三段内容  \n\n"
+	cleaned := normalizeChunkText(input)
+	want := "第一段第一行\n第一段第二行\n\n第二段内容\n\n第三段内容"
+	if cleaned != want {
+		t.Fatalf("unexpected normalized text:\ngot:  %q\nwant: %q", cleaned, want)
+	}
+
+	paragraphs := splitParagraphs(cleaned)
+	if len(paragraphs) != 3 {
+		t.Fatalf("expected 3 paragraphs, got %d: %#v", len(paragraphs), paragraphs)
+	}
+	if paragraphs[0] != "第一段第一行\n第一段第二行" || paragraphs[1] != "第二段内容" || paragraphs[2] != "第三段内容" {
+		t.Fatalf("unexpected paragraphs: %#v", paragraphs)
+	}
+}
+
+func TestSplitSentencesCJKAndASCIIRules(t *testing.T) {
+	cjk := "第一句没有空格。第二句感叹！第三句反问？他说：“引号应保留。”（参见“附录。”）还有吗？！继续。"
+	gotCJK := splitSentences(cjk, true)
+	wantCJK := []string{
+		"第一句没有空格。",
+		"第二句感叹！",
+		"第三句反问？",
+		"他说：“引号应保留。”",
+		"（参见“附录。”）",
+		"还有吗？！",
+		"继续。",
+	}
+	if len(gotCJK) != len(wantCJK) {
+		t.Fatalf("expected %d CJK sentences, got %d: %#v", len(wantCJK), len(gotCJK), gotCJK)
+	}
+	for i := range wantCJK {
+		if gotCJK[i] != wantCJK[i] {
+			t.Fatalf("CJK sentence %d: got %q, want %q", i, gotCJK[i], wantCJK[i])
+		}
+	}
+
+	ascii := `Version v1.2.3 uses pi=3.14 on example.com. He said "Hello." (Really?) Next!`
+	gotASCII := splitSentences(ascii, true)
+	wantASCII := []string{
+		"Version v1.2.3 uses pi=3.14 on example.com.",
+		`He said "Hello."`,
+		"(Really?)",
+		"Next!",
+	}
+	if len(gotASCII) != len(wantASCII) {
+		t.Fatalf("expected %d ASCII sentences, got %d: %#v", len(wantASCII), len(gotASCII), gotASCII)
+	}
+	for i := range wantASCII {
+		if gotASCII[i] != wantASCII[i] {
+			t.Fatalf("ASCII sentence %d: got %q, want %q", i, gotASCII[i], wantASCII[i])
+		}
+	}
+}
+
+func TestSemanticChunkChineseProseSplitsAtSentences(t *testing.T) {
+	text := "向量检索依赖高质量的分块。如果中文句子不能按句号切分！那么就会被强行按固定窗口截断？这会破坏语义完整性。"
+	cfg := DefaultSemanticChunkConfig()
+	cfg.MaxChunkSize = 20
+	cfg.MinChunkSize = 1
+	cfg.OverlapSize = 0
+
+	chunks := SemanticChunk(text, cfg)
+	want := []string{
+		"向量检索依赖高质量的分块。",
+		"如果中文句子不能按句号切分！",
+		"那么就会被强行按固定窗口截断？",
+		"这会破坏语义完整性。",
+	}
+	if len(chunks) != len(want) {
+		t.Fatalf("expected %d chunks, got %d: %#v", len(want), len(chunks), chunks)
+	}
+	for i := range want {
+		if chunks[i] != want[i] {
+			t.Fatalf("chunk %d: got %q, want %q", i, chunks[i], want[i])
+		}
+	}
+}
+
+func TestSemanticChunkPreservesNewlinesAcrossLines(t *testing.T) {
+	text := "第一行内容。\n第二行第一句。第二行第二句。\n第三行内容非常长用来触发段落内切分逻辑。"
+	cfg := DefaultSemanticChunkConfig()
+	cfg.MaxChunkSize = 24
+	cfg.MinChunkSize = 1
+	cfg.OverlapSize = 0
+	cfg.PreserveNewline = true
+
+	chunks := SemanticChunk(text, cfg)
+	if len(chunks) != 2 {
+		t.Fatalf("expected 2 chunks, got %d: %#v", len(chunks), chunks)
+	}
+	wantFirst := "第一行内容。\n第二行第一句。 第二行第二句。"
+	if chunks[0] != wantFirst {
+		t.Fatalf("expected newline between lines and space within line:\ngot:  %q\nwant: %q", chunks[0], wantFirst)
+	}
+	if chunks[1] != "第三行内容非常长用来触发段落内切分逻辑。" {
+		t.Fatalf("unexpected second chunk: %q", chunks[1])
+	}
+}
+
+func TestSemanticChunkRetainsAndMergesShortHeadings(t *testing.T) {
+	text := strings.Join([]string{
+		"# 第一章",
+		"",
+		"第一章的正文内容足够长，用于验证短标题会被合并到对应正文。",
+		"",
+		"# 第二章",
+		"",
+		"第二章的正文内容也足够长，用于验证跨章节时短标题向前合并。",
+	}, "\n")
+	cfg := DefaultSemanticChunkConfig()
+	cfg.MaxChunkSize = 60
+	cfg.MinChunkSize = 15
+	cfg.OverlapSize = 0
+
+	chunks := SemanticChunkWithSections(text, cfg)
+	if len(chunks) != 2 {
+		t.Fatalf("expected 2 merged chunks, got %d: %#v", len(chunks), chunks)
+	}
+	if !strings.Contains(chunks[0].Text, "# 第一章") || !strings.Contains(chunks[0].Text, "第一章的正文内容") {
+		t.Fatalf("unexpected first chunk: %q", chunks[0].Text)
+	}
+	if got := strings.Join(chunks[0].Headings, " > "); got != "第一章" {
+		t.Fatalf("unexpected first section: %q", got)
+	}
+	if !strings.Contains(chunks[1].Text, "# 第二章") || !strings.Contains(chunks[1].Text, "第二章的正文内容") {
+		t.Fatalf("unexpected second chunk: %q", chunks[1].Text)
+	}
+	if got := strings.Join(chunks[1].Headings, " > "); got != "第二章" {
+		t.Fatalf("unexpected second section: %q", got)
+	}
+
+	// 当相邻分块都已经接近 MaxChunkSize 无法合并时，短分块应原样保留而不是被静默丢弃。
+	unmergeable := strings.Repeat("甲", 18) + "\n\n## 短标题\n\n" + strings.Repeat("乙", 18)
+	tightCfg := DefaultSemanticChunkConfig()
+	tightCfg.MaxChunkSize = 20
+	tightCfg.MinChunkSize = 10
+	tightCfg.OverlapSize = 0
+
+	tightChunks := SemanticChunkWithSections(unmergeable, tightCfg)
+	if len(tightChunks) != 3 {
+		t.Fatalf("expected short chunk to be retained standalone, got %d: %#v", len(tightChunks), tightChunks)
+	}
+	if tightChunks[1].Text != "## 短标题" || strings.Join(tightChunks[1].Headings, " > ") != "短标题" {
+		t.Fatalf("unexpected retained short chunk: %#v", tightChunks[1])
+	}
+	for i, chunk := range tightChunks {
+		if len([]rune(chunk.Text)) > tightCfg.MaxChunkSize {
+			t.Fatalf("chunk %d exceeded MaxChunkSize: %d > %d", i, len([]rune(chunk.Text)), tightCfg.MaxChunkSize)
+		}
+	}
+}
+
+// TestSemanticChunkKeepsShortSectionsSeparate 验证短章节不会与相邻章节合并，每段正文都保留自己的标题路径。
+func TestSemanticChunkKeepsShortSectionsSeparate(t *testing.T) {
+	long := strings.Repeat("正文", 30)
+	text := "# 手册\n\n" + long + "\n\n## 负责人\n\n张三。\n\n电话一二三。\n\n## 流程\n\n" + long + "\n\n补充一句。\n\n## 附录"
+	cfg := DefaultSemanticChunkConfig()
+	cfg.OverlapSize = 0
+
+	want := []SectionedChunk{
+		{Text: "# 手册\n\n" + long, Headings: []string{"手册"}},
+		{Text: "## 负责人\n\n张三。\n\n电话一二三。", Headings: []string{"手册", "负责人"}},
+		{Text: "## 流程\n\n" + long + "\n\n补充一句。", Headings: []string{"手册", "流程"}},
+		{Text: "## 附录", Headings: []string{"手册", "附录"}},
+	}
+	if got := SemanticChunkWithSections(text, cfg); !reflect.DeepEqual(got, want) {
+		t.Fatalf("unexpected chunks:\ngot:  %#v\nwant: %#v", got, want)
+	}
+}
+
+func TestFixedWindowChunkCompatibility(t *testing.T) {
+	text := "第一段内容。\n\n第二段内容。"
+	cfg := DefaultSemanticChunkConfig()
+	cfg.MaxChunkSize = 8
+	cfg.OverlapSize = 2
+
+	chunks := FixedWindowChunk(text, cfg)
+	if len(chunks) < 2 {
+		t.Fatalf("expected multiple fixed-window chunks, got %d", len(chunks))
+	}
+	for i, chunk := range chunks {
+		if len([]rune(chunk)) > cfg.MaxChunkSize {
+			t.Fatalf("fixed chunk %d exceeded MaxChunkSize: %d", i, len([]rune(chunk)))
 		}
 	}
 }
