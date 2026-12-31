@@ -105,9 +105,6 @@ func looksLikeStructuredDataQuery(query string) bool {
 	if query == "" {
 		return false
 	}
-	if strings.Contains(query, "=") {
-		return true
-	}
 	return containsAnyStructuredText(query, []string{
 		"表格", "数据", "记录", "行", "条", "字段", "列", "名单", "展示", "列出", "筛选",
 		"查找", "查询", "统计", "分布", "多少", "数量", "总数", "总共有", "员工", "人员", "教师", "老师", "用户",
@@ -208,7 +205,7 @@ func isStructuredDocumentPath(path string) bool {
 
 func buildStructuredQueryPlan(query string, documents []structuredTableDocument, requireGrounding bool) structuredQueryPlan {
 	query = strings.TrimSpace(query)
-	filterField, filterValue := detectStructuredFilter(query, documents, requireGrounding)
+	filterField, filterValue := detectStructuredFilter(query, documents)
 	if filterField != "" && filterValue != "" {
 		return structuredQueryPlan{Intent: structuredIntentFilter, FilterField: filterField, FilterValue: filterValue}
 	}
@@ -281,7 +278,7 @@ func matchesStructuredNameToken(normalizedQuery, rawName string) bool {
 	return stem != "" && strings.Contains(normalizedQuery, stem)
 }
 
-func detectStructuredFilter(query string, documents []structuredTableDocument, requireGrounding bool) (string, string) {
+func detectStructuredFilter(query string, documents []structuredTableDocument) (string, string) {
 	for _, header := range allStructuredHeaders(documents) {
 		index := strings.Index(query, header)
 		if index < 0 {
@@ -298,27 +295,18 @@ func detectStructuredFilter(query string, documents []structuredTableDocument, r
 			}
 		}
 	}
-	if requireGrounding && !containsAnyStructuredText(query, []string{"筛选", "过滤"}) && !hasStructuredQueryGrounding(query, documents) {
-		return "", ""
-	}
 	return detectExplicitStructuredFilter(query)
 }
 
+// detectExplicitStructuredFilter 识别表中不存在的筛选列；仅接受“筛选/过滤”这类明确指令，避免把普通提问误答成零条结果。
 func detectExplicitStructuredFilter(query string) (string, string) {
-	if eqIndex := strings.Index(query, "="); eqIndex > 0 {
-		field := extractStructuredFilterField(query[:eqIndex])
-		value := trimStructuredQueryValue(strings.TrimSpace(query[eqIndex+1:]))
-		if field != "" && value != "" && !isStructuredQuestionValue(value) {
-			return field, value
-		}
-	}
-	for _, verb := range []string{"筛选", "过滤", "查找", "查询"} {
+	for _, verb := range []string{"筛选", "过滤"} {
 		verbIndex := strings.Index(query, verb)
 		if verbIndex < 0 {
 			continue
 		}
 		remainder := strings.TrimSpace(query[verbIndex+len(verb):])
-		for _, marker := range []string{"等于", "为", "是", "：", ":"} {
+		for _, marker := range []string{"=", "等于", "为", "是", "：", ":"} {
 			markerIndex := strings.Index(remainder, marker)
 			if markerIndex <= 0 {
 				continue

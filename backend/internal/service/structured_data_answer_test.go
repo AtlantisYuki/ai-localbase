@@ -236,7 +236,7 @@ func TestTryBuildStructuredDataAnswerMultiTableFilterExcludesTablesWithoutColumn
 		t.Fatalf("expected only matched document in sources, got %#v", sources)
 	}
 
-	for _, missingColQuery := range []string{"筛选地区 = 华东的数据", "地区 = 华东"} {
+	for _, missingColQuery := range []string{"筛选地区 = 华东的数据", "过滤地区为华东的数据"} {
 		zeroContent, zeroSources, ok, err := service.TryBuildStructuredDataAnswer(model.ChatCompletionRequest{
 			KnowledgeBaseID: "kb-multi",
 			Messages:        []model.ChatMessage{{Role: "user", Content: missingColQuery}},
@@ -517,6 +517,20 @@ func TestTryBuildStructuredDataAnswerTabularOnlyKBAndMCPDirectCall(t *testing.T)
 	filterSources, _ := filterResp["sources"].([]map[string]string)
 	if len(filterSources) != 1 || filterSources[0]["documentId"] != "doc-emp-mixed" {
 		t.Fatalf("expected MCP filter query to cite only matched document, got %#v", filterSources)
+	}
+}
+
+// TestTryBuildStructuredDataAnswerOrdinaryQuestionsFallThrough 验证普通提问不会被当成筛选条件并误答为零条结果。
+func TestTryBuildStructuredDataAnswerOrdinaryQuestionsFallThrough(t *testing.T) {
+	service := newStructuredAnswerTestService(t)
+	for _, question := range []string{"查询哪些员工是经理", "代码里 status=1 是什么意思", "接口返回 code=500 怎么处理"} {
+		_, _, ok, err := service.TryBuildStructuredDataAnswer(model.ChatCompletionRequest{
+			DocumentID: "doc-users",
+			Messages:   []model.ChatMessage{{Role: "user", Content: question}},
+		})
+		if err != nil || ok {
+			t.Fatalf("expected %q to fall through, ok=%v err=%v", question, ok, err)
+		}
 	}
 }
 
