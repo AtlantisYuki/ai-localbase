@@ -2645,7 +2645,7 @@ func TestRouterRebuildQdrantIndexCreatesKBZeroFromUploads(t *testing.T) {
 
 	rebuildResp := performJSONRequest(t, engine, http.MethodPost, "/api/admin/rebuild-qdrant-index", map[string]any{
 		"confirm":           true,
-		"knowledgeBaseId":   "kb-0",
+		"knowledgeBaseId":   kbID,
 		"knowledgeBaseName": "初始知识库",
 	})
 	if rebuildResp.Code != http.StatusOK {
@@ -2663,14 +2663,17 @@ func TestRouterRebuildQdrantIndexCreatesKBZeroFromUploads(t *testing.T) {
 	if len(listBody.Items) != 1 {
 		t.Fatalf("expected one rebuilt knowledge base, got %#v", listBody.Items)
 	}
-	if listBody.Items[0].ID != "kb-0" {
-		t.Fatalf("expected rebuilt knowledge base kb-0, got %#v", listBody.Items[0])
+	if listBody.Items[0].ID != kbID {
+		t.Fatalf("expected rebuilt knowledge base %s, got %#v", kbID, listBody.Items[0])
 	}
 	if len(listBody.Items[0].Documents) != 1 {
 		t.Fatalf("expected one rebuilt document, got %#v", listBody.Items[0].Documents)
 	}
-	if listBody.Items[0].Documents[0].KnowledgeBaseID != "kb-0" {
-		t.Fatalf("expected rebuilt document to belong to kb-0, got %#v", listBody.Items[0].Documents[0])
+	if listBody.Items[0].Documents[0].KnowledgeBaseID != kbID {
+		t.Fatalf("expected rebuilt document to belong to %s, got %#v", kbID, listBody.Items[0].Documents[0])
+	}
+	if listBody.Items[0].Documents[0].ContentChecksum == "" || listBody.Items[0].Documents[0].IndexGeneration == "" || listBody.Items[0].Documents[0].ChunkCount == 0 {
+		t.Fatalf("expected rebuilt document metadata to be populated, got %#v", listBody.Items[0].Documents[0])
 	}
 
 	logResp := performRequest(t, engine, http.MethodGet, "/api/operation-logs?operation=rebuild_index&limit=5", nil, "")
@@ -2686,8 +2689,8 @@ func TestRouterRebuildQdrantIndexCreatesKBZeroFromUploads(t *testing.T) {
 	if rebuildLog.Operation != model.OperationRebuildIndex || rebuildLog.Status != model.OperationStatusSuccess {
 		t.Fatalf("expected rebuild success log, got %#v", rebuildLog)
 	}
-	if rebuildLog.Source != model.OperationSourceAdminRebuild || rebuildLog.KnowledgeBaseID != "kb-0" {
-		t.Fatalf("expected admin rebuild kb-0 log, got %#v", rebuildLog)
+	if rebuildLog.Source != model.OperationSourceAdminRebuild || rebuildLog.KnowledgeBaseID != kbID {
+		t.Fatalf("expected admin rebuild %s log, got %#v", kbID, rebuildLog)
 	}
 }
 
