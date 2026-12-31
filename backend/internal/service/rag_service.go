@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"ai-localbase/internal/model"
 	"ai-localbase/internal/util"
@@ -219,7 +220,23 @@ type SparseVector struct {
 
 type RetrievedChunk struct {
 	DocumentChunk
-	Score float64
+	Score             float64
+	RetrievalChannels []string
+	RetrievalChannel  string
+	DenseScore        float64
+	RRFScore          float64
+}
+
+func (c RetrievedChunk) HasSparseSupport() bool {
+	if c.RetrievalChannel == qdrantSparseVectorName || c.RetrievalChannel == qdrantRetrievalChannelBoth {
+		return true
+	}
+	for _, channel := range c.RetrievalChannels {
+		if channel == qdrantSparseVectorName {
+			return true
+		}
+	}
+	return false
 }
 
 type openAIEmbeddingRequest struct {
@@ -820,9 +837,27 @@ func float64ToFloat32(input []float64) []float32 {
 	return output
 }
 
-// BuildSparseVector 从文本构建 BM25 风格的稀疏向量
-// 使用 TF-IDF 近似：对文本分词后，计算每个词的 TF 权重
-// 不引入外部依赖，仅用标准库实现
+var chineseSingleCharStopwords = map[rune]struct{}{
+	'的': {}, '了': {}, '在': {}, '是': {}, '和': {}, '与': {}, '及': {}, '或': {},
+	'等': {}, '为': {}, '以': {}, '于': {}, '对': {}, '把': {}, '被': {}, '让': {},
+	'从': {}, '向': {}, '而': {}, '但': {}, '却': {}, '并': {}, '且': {}, '则': {},
+	'其': {}, '所': {}, '这': {}, '那': {}, '之': {}, '着': {}, '过': {}, '吗': {},
+	'呢': {}, '吧': {}, '啊': {}, '呀': {}, '哦': {}, '嘛': {}, '么': {}, '个': {},
+	'些': {}, '我': {}, '你': {}, '他': {}, '她': {}, '它': {}, '您': {}, '谁': {},
+	'哪': {}, '就': {}, '也': {}, '都': {}, '很': {}, '到': {}, '给': {}, '往': {},
+	'跟': {}, '又': {}, '再': {}, '已': {}, '将': {}, '还': {}, '只': {}, '才': {},
+	'有': {}, '无': {}, '没': {}, '不': {}, '上': {}, '下': {}, '里': {}, '中': {},
+}
+
+var chineseMultiCharStopwords = map[string]struct{}{
+	"什么": {}, "怎么": {}, "如何": {}, "哪些": {}, "哪里": {}, "请问": {}, "关于": {},
+	"以及": {}, "或者": {}, "但是": {}, "因为": {}, "所以": {}, "如果": {}, "虽然": {},
+	"还是": {}, "可以": {}, "需要": {}, "进行": {}, "通过": {}, "使用": {}, "没有": {},
+	"一个": {}, "自己": {}, "这个": {}, "那个": {}, "这些": {}, "那些": {},
+}
+
+// BuildSparseVector 从文本构建 BM25 风格的稀疏向量。
+// 使用中文字符 bigram + 停用词过滤 + 对数次线性 TF（1 + ln(tf)），仅依赖 Go 标准库。
 func BuildSparseVector(text string) SparseVector {
 	tokens := splitSparseTokens(text)
 	if len(tokens) == 0 {
@@ -830,11 +865,15 @@ func BuildSparseVector(text string) SparseVector {
 	}
 
 	counts := make(map[uint32]int)
+	hasNonSingleCJK := make(map[uint32]bool)
 	for _, token := range tokens {
 		h := fnv.New32a()
 		_, _ = h.Write([]byte(token))
 		idx := h.Sum32()
 		counts[idx]++
+		if !isSingleCJKToken(token) {
+			hasNonSingleCJK[idx] = true
+		}
 	}
 
 	indices := make([]uint32, 0, len(counts))
@@ -844,13 +883,23 @@ func BuildSparseVector(text string) SparseVector {
 	sort.Slice(indices, func(i, j int) bool { return indices[i] < indices[j] })
 
 	values := make([]float32, 0, len(indices))
-	total := float32(len(tokens))
 	for _, idx := range indices {
-		tf := float32(counts[idx]) / total
-		values = append(values, tf)
+		tf := 1.0 + math.Log(float64(counts[idx]))
+		if !hasNonSingleCJK[idx] {
+			tf *= 0.5
+		}
+		values = append(values, float32(tf))
 	}
 
 	return SparseVector{Indices: indices, Values: values}
+}
+
+func isSingleCJKToken(token string) bool {
+	if utf8.RuneCountInString(token) != 1 {
+		return false
+	}
+	r, _ := utf8.DecodeRuneInString(token)
+	return isCJK(r)
 }
 
 func splitSparseTokens(text string) []string {
@@ -860,28 +909,58 @@ func splitSparseTokens(text string) []string {
 	}
 
 	var tokens []string
-	var current []rune
-	flush := func() {
-		if len(current) == 0 {
+	var alnum []rune
+	var cjkRun []rune
+
+	flushAlnum := func() {
+		if len(alnum) == 0 {
 			return
 		}
-		tokens = append(tokens, strings.ToLower(string(current)))
-		current = current[:0]
+		tokens = append(tokens, strings.ToLower(string(alnum)))
+		alnum = alnum[:0]
+	}
+
+	flushCJK := func() {
+		if len(cjkRun) == 0 {
+			return
+		}
+		if len(cjkRun) == 1 {
+			tokens = append(tokens, string(cjkRun[0]))
+			cjkRun = cjkRun[:0]
+			return
+		}
+		for i := 0; i < len(cjkRun)-1; i++ {
+			bigram := string(cjkRun[i : i+2])
+			if _, stop := chineseMultiCharStopwords[bigram]; stop {
+				continue
+			}
+			tokens = append(tokens, bigram)
+		}
+		for _, r := range cjkRun {
+			tokens = append(tokens, string(r))
+		}
+		cjkRun = cjkRun[:0]
 	}
 
 	for _, r := range text {
 		if isCJK(r) {
-			flush()
-			tokens = append(tokens, string(r))
+			flushAlnum()
+			if _, stop := chineseSingleCharStopwords[r]; stop {
+				flushCJK()
+				continue
+			}
+			cjkRun = append(cjkRun, r)
 			continue
 		}
+		flushCJK()
 		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '-' {
-			current = append(current, r)
+			alnum = append(alnum, r)
 			continue
 		}
-		flush()
+		flushAlnum()
 	}
-	flush()
+	flushAlnum()
+	flushCJK()
 
 	return tokens
 }

@@ -489,6 +489,8 @@ docker compose up --build
 | `ENABLE_CONTEXT_COMPRESSION` | `false` | 启用上下文压缩 |
 
 > 注意：`QDRANT_VECTOR_SIZE` 必须与所使用的嵌入模型输出维度一致（例如 `nomic-embed-text` 为 `768`，`qwen3-embedding:0.6b` / `bge-m3` 为 `1024`）。切换嵌入模型时，如果维度变化，请更新配置并重建对应集合或创建新的知识库。
+>
+> 混合检索升级提示：新建知识库集合会自动为稀疏向量启用 Qdrant `modifier: "idf"`，并使用中文 bigram 与停用词过滤生成稀疏向量；已有历史知识库仍保持兼容可读，但需要重建索引（若需启用集合级 IDF 权重，需在重建集合后重新索引）以写入新版稀疏向量与 IDF 配置。
 
 ## 对外接口概览
 

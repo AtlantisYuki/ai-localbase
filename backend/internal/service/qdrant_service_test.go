@@ -267,8 +267,169 @@ func TestRRFFusionAddsRetrievalChannelMetadata(t *testing.T) {
 	if !ok || strings.Join(channels, ",") != "dense,sparse" {
 		t.Fatalf("unexpected retrieval channels: %#v", results[0].Payload)
 	}
+	if results[0].Payload[qdrantPayloadRetrievalChannel] != qdrantRetrievalChannelBoth {
+		t.Fatalf("unexpected retrieval channel provenance: %#v", results[0].Payload)
+	}
 	if results[0].Payload[qdrantPayloadDenseRank] != 1 || results[0].Payload[qdrantPayloadSparseRank] != 1 {
 		t.Fatalf("unexpected rank metadata: %#v", results[0].Payload)
+	}
+}
+
+func TestQdrantEnsureCollectionSetsSparseIDFModifierAndAcceptsLegacySchema(t *testing.T) {
+	var requestBody map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/collections/kb_new":
+			http.NotFound(w, r)
+		case r.Method == http.MethodPut && r.URL.Path == "/collections/kb_new":
+			if err := json.NewDecoder(r.Body).Decode(&requestBody); err != nil {
+				t.Fatalf("decode collection request: %v", err)
+			}
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodGet && r.URL.Path == "/collections/kb_legacy_named":
+			writeQdrantNamedCollectionInfo(t, w, 1024, "Cosine", true)
+		case r.Method == http.MethodGet && r.URL.Path == "/collections/kb_legacy_unnamed":
+			writeQdrantCollectionInfo(t, w, 1024, "Cosine")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	qdrant := newQdrantTestService(server.URL)
+	if err := qdrant.EnsureCollection(context.Background(), "new"); err != nil {
+		t.Fatalf("ensure new collection: %v", err)
+	}
+
+	sparseVectors, ok := requestBody["sparse_vectors"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected sparse_vectors in create payload, got %#v", requestBody)
+	}
+	sparseCfg, ok := sparseVectors["sparse"].(map[string]any)
+	if !ok || sparseCfg["modifier"] != "idf" {
+		t.Fatalf("expected sparse vector modifier=idf, got %#v", sparseVectors)
+	}
+
+	// 历史具名集合（无 modifier）与历史未命名集合均应保持兼容可读。
+	legacyNamed, err := qdrant.getCollectionSchema(context.Background(), "kb_legacy_named")
+	if err != nil || legacyNamed.Mode != qdrantCollectionNamed || !legacyNamed.HasSparse {
+		t.Fatalf("expected legacy named collection without IDF to be accepted, got schema=%+v err=%v", legacyNamed, err)
+	}
+	if err := qdrant.EnsureCollection(context.Background(), "legacy_named"); err != nil {
+		t.Fatalf("ensure legacy named collection: %v", err)
+	}
+	legacyUnnamed, err := qdrant.getCollectionSchema(context.Background(), "kb_legacy_unnamed")
+	if err != nil || legacyUnnamed.Mode != qdrantCollectionLegacyUnnamed || legacyUnnamed.HasSparse {
+		t.Fatalf("expected legacy unnamed collection to be accepted, got schema=%+v err=%v", legacyUnnamed, err)
+	}
+	if err := qdrant.EnsureCollection(context.Background(), "legacy_unnamed"); err != nil {
+		t.Fatalf("ensure legacy unnamed collection: %v", err)
+	}
+}
+
+func TestQdrantHybridSlicesDenseResultsToTopKOnSparseFallback(t *testing.T) {
+	densePoints := []map[string]any{
+		{"id": "point-1", "score": 0.95, "payload": map[string]any{"text": "doc 1"}},
+		{"id": "point-2", "score": 0.90, "payload": map[string]any{"text": "doc 2"}},
+		{"id": "point-3", "score": 0.85, "payload": map[string]any{"text": "doc 3"}},
+		{"id": "point-4", "score": 0.80, "payload": map[string]any{"text": "doc 4"}},
+		{"id": "point-5", "score": 0.75, "payload": map[string]any{"text": "doc 5"}},
+		{"id": "point-6", "score": 0.70, "payload": map[string]any{"text": "doc 6"}},
+	}
+
+	for _, tc := range []struct {
+		name        string
+		sparseError bool
+	}{
+		{name: "sparse error", sparseError: true},
+		{name: "empty sparse results", sparseError: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body qdrantQueryRequest
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Fatalf("decode query request: %v", err)
+				}
+				if body.Using == qdrantSparseVectorName {
+					if tc.sparseError {
+						http.Error(w, "sparse query failed", http.StatusBadRequest)
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{"result": map[string]any{"points": []map[string]any{}}})
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"result": map[string]any{"points": densePoints}})
+			}))
+			t.Cleanup(server.Close)
+
+			results, err := newQdrantTestService(server.URL).SearchHybrid(context.Background(), HybridSearchParams{
+				CollectionName: "kb-1",
+				DenseVector:    make([]float32, 1024),
+				SparseVector:   SparseVector{Indices: []uint32{1}, Values: []float32{1}},
+				TopK:           3,
+			})
+			if err != nil {
+				t.Fatalf("hybrid search fallback failed: %v", err)
+			}
+			if len(results) != 3 {
+				t.Fatalf("expected fallback results truncated to topK=3, got %d", len(results))
+			}
+			if results[0].ID != "point-1" || results[2].ID != "point-3" {
+				t.Fatalf("unexpected fallback result order: %#v", results)
+			}
+		})
+	}
+}
+
+func TestRRFFusionCalibratesScoresAndRecordsProvenance(t *testing.T) {
+	dense := []SearchResult{
+		{ID: "both", Score: 0.80, Payload: map[string]any{"text": "dual hit"}},
+		{ID: "dense-only", Score: 0.78, Payload: map[string]any{"text": "dense hit"}},
+	}
+	sparse := []SearchResult{
+		{ID: "both", Score: 8.5, Payload: map[string]any{"text": "dual hit"}},
+		{ID: "sparse-only", Score: 7.2, Payload: map[string]any{"text": "sparse hit"}},
+	}
+
+	merged := rrfFusion(dense, sparse, 5)
+	if len(merged) != 3 {
+		t.Fatalf("expected 3 fused results, got %d", len(merged))
+	}
+	if merged[0].ID != "both" {
+		t.Fatalf("expected dual-channel hit to rank first, got %s", merged[0].ID)
+	}
+
+	byID := make(map[string]SearchResult, len(merged))
+	for _, item := range merged {
+		byID[item.ID] = item
+		if item.Score <= 0 || item.Score > 1 {
+			t.Fatalf("expected calibrated score in (0, 1] for %s, got %f", item.ID, item.Score)
+		}
+		rrfScore, ok := item.Payload[qdrantPayloadRRFScore].(float64)
+		if !ok || rrfScore <= 0 {
+			t.Fatalf("expected positive retrieval_rrf_score for %s, got %#v", item.ID, item.Payload[qdrantPayloadRRFScore])
+		}
+	}
+
+	if byID["both"].Payload[qdrantPayloadRetrievalChannel] != qdrantRetrievalChannelBoth {
+		t.Fatalf("expected both channel provenance, got %#v", byID["both"].Payload)
+	}
+	if byID["dense-only"].Payload[qdrantPayloadRetrievalChannel] != qdrantDenseVectorName {
+		t.Fatalf("expected dense channel provenance, got %#v", byID["dense-only"].Payload)
+	}
+	if byID["sparse-only"].Payload[qdrantPayloadRetrievalChannel] != qdrantSparseVectorName {
+		t.Fatalf("expected sparse channel provenance, got %#v", byID["sparse-only"].Payload)
+	}
+	if byID["sparse-only"].Payload[qdrantPayloadDenseScore] != 0.0 {
+		t.Fatalf("expected sparse-only retrieval_dense_score=0.0, got %#v", byID["sparse-only"].Payload[qdrantPayloadDenseScore])
+	}
+	if byID["sparse-only"].Score <= 0.4 {
+		t.Fatalf("expected non-zero calibrated score for sparse-only hit, got %f", byID["sparse-only"].Score)
+	}
+	if byID["both"].Score <= byID["dense-only"].Score {
+		t.Fatalf("expected dual-channel score (%f) > dense-only score (%f)", byID["both"].Score, byID["dense-only"].Score)
 	}
 }
 

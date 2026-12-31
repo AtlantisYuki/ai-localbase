@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"path"
@@ -82,7 +83,9 @@ type qdrantVectorConfig struct {
 	Distance string `json:"distance"`
 }
 
-type qdrantSparseVectorConfig struct{}
+type qdrantSparseVectorConfig struct {
+	Modifier string `json:"modifier,omitempty"`
+}
 
 type qdrantCollectionMode string
 
@@ -246,7 +249,9 @@ func (s *QdrantService) EnsureCollection(ctx context.Context, knowledgeBaseID st
 			},
 		},
 		SparseVectors: map[string]qdrantSparseVectorConfig{
-			qdrantSparseVectorName: {},
+			qdrantSparseVectorName: {
+				Modifier: "idf",
+			},
 		},
 	}
 
@@ -372,7 +377,11 @@ const (
 	qdrantUpsertBatchSize          = 100
 	qdrantDenseVectorName          = "dense"
 	qdrantSparseVectorName         = "sparse"
+	qdrantRetrievalChannelBoth     = "both"
 	qdrantPayloadRetrievalChannels = "_retrieval_channels"
+	qdrantPayloadRetrievalChannel  = "retrieval_channel"
+	qdrantPayloadDenseScore        = "retrieval_dense_score"
+	qdrantPayloadRRFScore          = "retrieval_rrf_score"
 	qdrantPayloadDenseRank         = "_dense_rank"
 	qdrantPayloadSparseRank        = "_sparse_rank"
 )
@@ -623,24 +632,24 @@ func (s *QdrantService) SearchHybrid(ctx context.Context, params HybridSearchPar
 	if denseErr != nil {
 		return nil, denseErr
 	}
-	if sparseErr != nil {
-		return denseResults, nil
-	}
-	if len(sparseResults) == 0 {
+	if sparseErr != nil || len(sparseResults) == 0 {
+		if len(denseResults) > topK {
+			return denseResults[:topK], nil
+		}
 		return denseResults, nil
 	}
 
 	return rrfFusion(denseResults, sparseResults, topK), nil
 }
 
-// rrfFusion 使用 RRF 融合
+// rrfFusion 使用 RRF 融合，并在 [0, 1] 区间内校准混合分数以保留 RRF 排序与稀疏召回信号。
 func rrfFusion(denseResults []SearchResult, sparseResults []SearchResult, topK int) []SearchResult {
 	const k = 60.0
 	if topK <= 0 {
 		topK = 5
 	}
 
-	scores := make(map[string]float64)
+	rawScores := make(map[string]float64)
 	payloads := make(map[string]map[string]any)
 	denseScores := make(map[string]float64)
 	for _, item := range denseResults {
@@ -652,7 +661,7 @@ func rrfFusion(denseResults []SearchResult, sparseResults []SearchResult, topK i
 	addResults := func(results []SearchResult, channel string, ranks map[string]int) {
 		for idx, item := range results {
 			rank := float64(idx + 1)
-			scores[item.ID] += 1.0 / (k + rank)
+			rawScores[item.ID] += 1.0 / (k + rank)
 			ranks[item.ID] = idx + 1
 			if _, ok := channels[item.ID]; !ok {
 				channels[item.ID] = make(map[string]struct{})
@@ -667,17 +676,20 @@ func rrfFusion(denseResults []SearchResult, sparseResults []SearchResult, topK i
 	addResults(denseResults, qdrantDenseVectorName, denseRanks)
 	addResults(sparseResults, qdrantSparseVectorName, sparseRanks)
 
-	merged := make([]SearchResult, 0, len(scores))
-	for id, score := range scores {
+	merged := make([]SearchResult, 0, len(rawScores))
+	for id, rawRRF := range rawScores {
 		payload := payloads[id]
-		payload[qdrantPayloadRetrievalChannels] = sortedChannelList(channels[id])
-		// 保留绝对余弦分数，避免后续把 RRF 排名分当成语义相似度。
-		payload["retrieval_dense_score"] = denseScores[id]
+		channelList := sortedChannelList(channels[id])
+		payload[qdrantPayloadRetrievalChannels] = channelList
+		payload[qdrantPayloadRetrievalChannel] = retrievalChannelProvenance(channels[id])
+		// 保留原始稠密余弦分数与原始 RRF 分数，供下游重排、调试和审计使用。
+		payload[qdrantPayloadDenseScore] = denseScores[id]
+		payload[qdrantPayloadRRFScore] = rawRRF
 		payload[qdrantPayloadDenseRank] = denseRanks[id]
 		payload[qdrantPayloadSparseRank] = sparseRanks[id]
 		merged = append(merged, SearchResult{
 			ID:      id,
-			Score:   score,
+			Score:   calibrateRRFScore(rawRRF, k),
 			Payload: payload,
 		})
 	}
@@ -695,8 +707,38 @@ func rrfFusion(denseResults []SearchResult, sparseResults []SearchResult, topK i
 	return merged
 }
 
+func calibrateRRFScore(rawRRF, k float64) float64 {
+	if rawRRF <= 0 || math.IsNaN(rawRRF) || math.IsInf(rawRRF, 0) {
+		return 0
+	}
+	maxPossibleRRF := 2.0 / (k + 1.0)
+	normalized := rawRRF / maxPossibleRRF
+	if normalized <= 0 {
+		return 0
+	}
+	if normalized >= 1 {
+		return 1
+	}
+	return math.Sqrt(normalized)
+}
+
+func retrievalChannelProvenance(channels map[string]struct{}) string {
+	_, hasDense := channels[qdrantDenseVectorName]
+	_, hasSparse := channels[qdrantSparseVectorName]
+	switch {
+	case hasDense && hasSparse:
+		return qdrantRetrievalChannelBoth
+	case hasSparse:
+		return qdrantSparseVectorName
+	case hasDense:
+		return qdrantDenseVectorName
+	default:
+		return ""
+	}
+}
+
 func clonePayload(payload map[string]any) map[string]any {
-	cloned := make(map[string]any, len(payload)+3)
+	cloned := make(map[string]any, len(payload)+6)
 	for key, value := range payload {
 		cloned[key] = value
 	}
