@@ -745,7 +745,16 @@ func projectWikiFactOperations(kb *model.KnowledgeBase, ops []model.WikiFactOper
 				continue
 			}
 			fact := kb.Wiki.Facts[idx]
-			fact.SourceRefs = dedupeWikiSourceRefs(append(append([]model.WikiSourceRef(nil), fact.SourceRefs...), refs...))
+			// 与 applyWikiFactOperations 一致，清掉原文已删除或已改版的旧引文，保留仍与当前原文一致的引文。
+			retained := make([]model.WikiSourceRef, 0, len(fact.SourceRefs)+len(refs))
+			for _, existing := range fact.SourceRefs {
+				doc, exists := docs[existing.DocumentID]
+				if !exists || doc.Wiki != nil || existing.Checksum != doc.ContentChecksum {
+					continue
+				}
+				retained = append(retained, existing)
+			}
+			fact.SourceRefs = dedupeWikiSourceRefs(append(retained, refs...))
 			fact.Freshness = "fresh"
 			if pageID != "" && fact.PageID == "" {
 				fact.PageID = pageID
