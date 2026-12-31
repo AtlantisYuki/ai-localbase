@@ -84,7 +84,7 @@ type rebuildQdrantIndexRequest struct {
 	IncludeArchives   bool   `json:"includeArchives"`
 }
 
-// RebuildQdrantIndex 清空本应用 Qdrant 索引，并从 uploads 目录重建 kb-0 初始知识库。
+// RebuildQdrantIndex 按知识库隔离重建 Qdrant 索引；指定 knowledgeBaseId 时仅重建目标库，否则重建全部知识库。
 func (h *AppHandler) RebuildQdrantIndex(c *gin.Context) {
 	var req rebuildQdrantIndexRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -94,8 +94,8 @@ func (h *AppHandler) RebuildQdrantIndex(c *gin.Context) {
 
 	result, err := h.appService.RebuildQdrantIndexFromUploads(c.Request.Context(), service.RebuildQdrantIndexRequest{
 		Confirm:           req.Confirm,
-		KnowledgeBaseID:   req.KnowledgeBaseID,
-		KnowledgeBaseName: req.KnowledgeBaseName,
+		KnowledgeBaseID:   strings.TrimSpace(req.KnowledgeBaseID),
+		KnowledgeBaseName: strings.TrimSpace(req.KnowledgeBaseName),
 		IncludeArchives:   req.IncludeArchives,
 	})
 	if err != nil {

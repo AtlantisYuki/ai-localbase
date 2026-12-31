@@ -32,12 +32,13 @@ type RebuildQdrantIndexRequest struct {
 
 // RebuildQdrantIndexResult 汇总恢复结果，供 API 和脚本输出核对。
 type RebuildQdrantIndexResult struct {
-	KnowledgeBase      model.KnowledgeBase  `json:"knowledgeBase"`
-	IndexedDocuments   int                  `json:"indexedDocuments"`
-	SkippedFiles       []RebuildSkippedFile `json:"skippedFiles"`
-	DeletedCollections []string             `json:"deletedCollections"`
-	StateBackupPath    string               `json:"stateBackupPath,omitempty"`
-	UploadDir          string               `json:"uploadDir"`
+	KnowledgeBase      model.KnowledgeBase   `json:"knowledgeBase"`
+	KnowledgeBases     []model.KnowledgeBase `json:"knowledgeBases,omitempty"`
+	IndexedDocuments   int                   `json:"indexedDocuments"`
+	SkippedFiles       []RebuildSkippedFile  `json:"skippedFiles"`
+	DeletedCollections []string              `json:"deletedCollections"`
+	StateBackupPath    string                `json:"stateBackupPath,omitempty"`
+	UploadDir          string                `json:"uploadDir"`
 }
 
 // RebuildSkippedFile 记录恢复过程中未导入的文件和原因。
@@ -46,22 +47,83 @@ type RebuildSkippedFile struct {
 	Reason string `json:"reason"`
 }
 
-// RebuildQdrantIndexFromUploads 清空本应用拥有的 Qdrant collections，并从 uploads 目录重建 kb-0。
+type rebuildDocumentLookup struct {
+	byKBAndPath map[string]map[string]model.Document
+	byPath      map[string]model.Document
+}
+
+func newRebuildDocumentLookup(previous map[string]model.KnowledgeBase) rebuildDocumentLookup {
+	lookup := rebuildDocumentLookup{
+		byKBAndPath: make(map[string]map[string]model.Document, len(previous)),
+		byPath:      map[string]model.Document{},
+	}
+	for kbID, kb := range previous {
+		kbMap := make(map[string]model.Document, len(kb.Documents)*2)
+		for _, doc := range kb.Documents {
+			for _, key := range rebuildPathKeys(doc.Path) {
+				if _, exists := kbMap[key]; !exists {
+					kbMap[key] = doc
+				}
+				if _, exists := lookup.byPath[key]; !exists {
+					lookup.byPath[key] = doc
+				}
+			}
+		}
+		lookup.byKBAndPath[kbID] = kbMap
+	}
+	return lookup
+}
+
+func (l rebuildDocumentLookup) find(kbID, path string) (model.Document, bool) {
+	keys := rebuildPathKeys(path)
+	if kbMap, ok := l.byKBAndPath[kbID]; ok {
+		for _, key := range keys {
+			if doc, found := kbMap[key]; found {
+				return doc, true
+			}
+		}
+	}
+	for _, key := range keys {
+		if doc, found := l.byPath[key]; found {
+			return doc, true
+		}
+	}
+	return model.Document{}, false
+}
+
+func rebuildPathKeys(path string) []string {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return nil
+	}
+	cleaned := filepath.Clean(trimmed)
+	keys := []string{cleaned}
+	if abs, err := filepath.Abs(cleaned); err == nil && abs != cleaned {
+		keys = append(keys, abs)
+	}
+	return keys
+}
+
+// RebuildQdrantIndexFromUploads 按知识库隔离重建 Qdrant 索引；指定 KnowledgeBaseID 时仅重建目标库，否则按目录重建全部知识库。
 func (s *AppService) RebuildQdrantIndexFromUploads(ctx context.Context, req RebuildQdrantIndexRequest) (RebuildQdrantIndexResult, error) {
 	startedAt := time.Now().UTC()
 	correlationID := util.NextID("op")
-	kbID := strings.TrimSpace(req.KnowledgeBaseID)
-	if kbID == "" {
-		kbID = defaultRebuildKnowledgeBaseID
+	targetKBID := strings.TrimSpace(req.KnowledgeBaseID)
+	requestedKBName := strings.TrimSpace(req.KnowledgeBaseName)
+	scopedRebuild := targetKBID != ""
+
+	logKBID := targetKBID
+	if logKBID == "" {
+		logKBID = defaultRebuildKnowledgeBaseID
 	}
-	kbName := strings.TrimSpace(req.KnowledgeBaseName)
-	if kbName == "" {
-		kbName = defaultRebuildKnowledgeBaseName
+	logKBName := requestedKBName
+	if logKBName == "" && !scopedRebuild {
+		logKBName = defaultRebuildKnowledgeBaseName
 	}
 
 	if !req.Confirm {
 		if s != nil {
-			s.recordRebuildIndexLog(correlationID, kbID, kbName, "confirm", model.OperationStatusFailed, startedAt, RebuildQdrantIndexResult{}, ErrRebuildConfirmationRequired, nil)
+			s.recordRebuildIndexLog(correlationID, logKBID, logKBName, "confirm", model.OperationStatusFailed, startedAt, RebuildQdrantIndexResult{}, ErrRebuildConfirmationRequired, nil)
 		}
 		return RebuildQdrantIndexResult{}, ErrRebuildConfirmationRequired
 	}
@@ -70,20 +132,20 @@ func (s *AppService) RebuildQdrantIndexFromUploads(ctx context.Context, req Rebu
 	}
 	if s.qdrant == nil || !s.qdrant.IsEnabled() {
 		err := fmt.Errorf("qdrant is not enabled")
-		s.recordRebuildIndexLog(correlationID, kbID, kbName, "qdrant_check", model.OperationStatusFailed, startedAt, RebuildQdrantIndexResult{}, err, nil)
+		s.recordRebuildIndexLog(correlationID, logKBID, logKBName, "qdrant_check", model.OperationStatusFailed, startedAt, RebuildQdrantIndexResult{}, err, nil)
 		return RebuildQdrantIndexResult{}, err
 	}
 
 	uploadDir := strings.TrimSpace(s.serverConfig.UploadDir)
 	if uploadDir == "" {
 		err := fmt.Errorf("upload dir is empty")
-		s.recordRebuildIndexLog(correlationID, kbID, kbName, "upload_dir", model.OperationStatusFailed, startedAt, RebuildQdrantIndexResult{}, err, nil)
+		s.recordRebuildIndexLog(correlationID, logKBID, logKBName, "upload_dir", model.OperationStatusFailed, startedAt, RebuildQdrantIndexResult{}, err, nil)
 		return RebuildQdrantIndexResult{}, err
 	}
 
 	backupPath, err := s.backupStateFile()
 	if err != nil {
-		s.recordRebuildIndexLog(correlationID, kbID, kbName, "backup_state", model.OperationStatusFailed, startedAt, RebuildQdrantIndexResult{
+		s.recordRebuildIndexLog(correlationID, logKBID, logKBName, "backup_state", model.OperationStatusFailed, startedAt, RebuildQdrantIndexResult{
 			UploadDir: uploadDir,
 		}, err, nil)
 		return RebuildQdrantIndexResult{}, err
@@ -93,84 +155,214 @@ func (s *AppService) RebuildQdrantIndexFromUploads(ctx context.Context, req Rebu
 		s.rag.ClearEmbeddingCache()
 	}
 
-	deletedCollections, err := s.deleteOwnedQdrantCollections(ctx)
+	s.state.Mu.RLock()
+	previousKBs := cloneKnowledgeBases(s.state.KnowledgeBases)
+	s.state.Mu.RUnlock()
+
+	docLookup := newRebuildDocumentLookup(previousKBs)
+	sanitizedToKBID := make(map[string]string, len(previousKBs))
+	for id := range previousKBs {
+		sanitized := util.SanitizeFilename(id)
+		if _, exists := sanitizedToKBID[sanitized]; !exists {
+			sanitizedToKBID[sanitized] = id
+		}
+	}
+
+	var deletedCollections []string
+	if scopedRebuild {
+		deletedCollections, err = s.deleteTargetQdrantCollection(ctx, targetKBID)
+	} else {
+		deletedCollections, err = s.deleteOwnedQdrantCollections(ctx)
+	}
 	if err != nil {
-		s.recordRebuildIndexLog(correlationID, kbID, kbName, "delete_collections", model.OperationStatusFailed, startedAt, RebuildQdrantIndexResult{
+		s.recordRebuildIndexLog(correlationID, logKBID, logKBName, "delete_collections", model.OperationStatusFailed, startedAt, RebuildQdrantIndexResult{
 			DeletedCollections: deletedCollections,
 			StateBackupPath:    backupPath,
 			UploadDir:          uploadDir,
 		}, err, nil)
 		return RebuildQdrantIndexResult{}, err
 	}
-	if err := s.qdrant.EnsureCollection(ctx, kbID); err != nil {
-		wrappedErr := fmt.Errorf("ensure rebuild collection %s: %w", kbID, err)
-		s.recordRebuildIndexLog(correlationID, kbID, kbName, "ensure_collection", model.OperationStatusFailed, startedAt, RebuildQdrantIndexResult{
-			DeletedCollections: deletedCollections,
-			StateBackupPath:    backupPath,
-			UploadDir:          uploadDir,
-		}, wrappedErr, nil)
-		return RebuildQdrantIndexResult{}, wrappedErr
+
+	var filesByKB map[string][]string
+	discoveredCount := 0
+	var targetKBIDs []string
+
+	if scopedRebuild {
+		files, discoverErr := discoverUploadFilesForKnowledgeBase(uploadDir, targetKBID, req.IncludeArchives)
+		if discoverErr != nil {
+			s.recordRebuildIndexLog(correlationID, logKBID, logKBName, "discover_files", model.OperationStatusFailed, startedAt, RebuildQdrantIndexResult{
+				DeletedCollections: deletedCollections,
+				StateBackupPath:    backupPath,
+				UploadDir:          uploadDir,
+			}, discoverErr, map[string]any{
+				"includeArchives": req.IncludeArchives,
+			})
+			return RebuildQdrantIndexResult{}, discoverErr
+		}
+		filesByKB = map[string][]string{targetKBID: files}
+		discoveredCount = len(files)
+		targetKBIDs = []string{targetKBID}
+	} else {
+		files, discoverErr := discoverUploadFiles(uploadDir, req.IncludeArchives)
+		if discoverErr != nil {
+			s.recordRebuildIndexLog(correlationID, logKBID, logKBName, "discover_files", model.OperationStatusFailed, startedAt, RebuildQdrantIndexResult{
+				DeletedCollections: deletedCollections,
+				StateBackupPath:    backupPath,
+				UploadDir:          uploadDir,
+			}, discoverErr, map[string]any{
+				"includeArchives": req.IncludeArchives,
+			})
+			return RebuildQdrantIndexResult{}, discoverErr
+		}
+		discoveredCount = len(files)
+		filesByKB = groupUploadFilesByKnowledgeBase(uploadDir, files, sanitizedToKBID)
+
+		kbIDSet := map[string]struct{}{}
+		for id := range previousKBs {
+			kbIDSet[id] = struct{}{}
+		}
+		for id := range filesByKB {
+			kbIDSet[id] = struct{}{}
+		}
+		if len(kbIDSet) == 0 {
+			kbIDSet[defaultRebuildKnowledgeBaseID] = struct{}{}
+		}
+		targetKBIDs = make([]string, 0, len(kbIDSet))
+		for id := range kbIDSet {
+			targetKBIDs = append(targetKBIDs, id)
+		}
+		sort.Strings(targetKBIDs)
 	}
 
-	files, err := discoverUploadFiles(uploadDir, req.IncludeArchives)
-	if err != nil {
-		s.recordRebuildIndexLog(correlationID, kbID, kbName, "discover_files", model.OperationStatusFailed, startedAt, RebuildQdrantIndexResult{
-			DeletedCollections: deletedCollections,
-			StateBackupPath:    backupPath,
-			UploadDir:          uploadDir,
-		}, err, map[string]any{
-			"includeArchives": req.IncludeArchives,
-		})
-		return RebuildQdrantIndexResult{}, err
+	rebuiltMap := make(map[string]model.KnowledgeBase, len(targetKBIDs))
+	rebuiltList := make([]model.KnowledgeBase, 0, len(targetKBIDs))
+	allSkipped := make([]RebuildSkippedFile, 0)
+	totalIndexed := 0
+	usedDocIDs := map[string]struct{}{}
+	if scopedRebuild {
+		for id, kb := range previousKBs {
+			if id == targetKBID {
+				continue
+			}
+			for _, doc := range kb.Documents {
+				if trimmed := strings.TrimSpace(doc.ID); trimmed != "" {
+					usedDocIDs[trimmed] = struct{}{}
+				}
+			}
+		}
 	}
+	nextDocSequence := 1
 
-	documents, skipped := s.rebuildDocumentsFromFiles(ctx, kbID, files)
-	knowledgeBase := model.KnowledgeBase{
-		ID:          kbID,
-		Name:        kbName,
-		Description: "从 backend/data/uploads 重建的初始知识库",
-		Documents:   documents,
-		CreatedAt:   time.Now().UTC().Format(time.RFC3339),
+	for _, id := range targetKBIDs {
+		if err := s.qdrant.EnsureCollection(ctx, id); err != nil {
+			wrappedErr := fmt.Errorf("ensure rebuild collection %s: %w", id, err)
+			s.recordRebuildIndexLog(correlationID, id, logKBName, "ensure_collection", model.OperationStatusFailed, startedAt, RebuildQdrantIndexResult{
+				DeletedCollections: deletedCollections,
+				StateBackupPath:    backupPath,
+				UploadDir:          uploadDir,
+			}, wrappedErr, nil)
+			return RebuildQdrantIndexResult{}, wrappedErr
+		}
+
+		documents, skipped := s.rebuildDocumentsFromFiles(ctx, id, filesByKB[id], docLookup, usedDocIDs, &nextDocSequence)
+		allSkipped = append(allSkipped, skipped...)
+		totalIndexed += len(documents)
+
+		nameOverride := ""
+		if scopedRebuild || id == defaultRebuildKnowledgeBaseID {
+			nameOverride = requestedKBName
+		}
+		kb := buildRebuiltKnowledgeBase(id, nameOverride, previousKBs[id], documents)
+		rebuiltMap[id] = kb
+		rebuiltList = append(rebuiltList, kb)
 	}
 
 	s.state.Mu.Lock()
-	s.state.KnowledgeBases = map[string]model.KnowledgeBase{kbID: knowledgeBase}
-	s.state.Mu.Unlock()
-	syncIDCounterFromState(s.state)
-
-	if err := s.saveState(); err != nil {
-		wrappedErr := fmt.Errorf("save rebuilt app state: %w", err)
-		s.recordRebuildIndexLog(correlationID, kbID, kbName, "save_state", model.OperationStatusFailed, startedAt, RebuildQdrantIndexResult{
-			KnowledgeBase:      knowledgeBase,
-			IndexedDocuments:   len(documents),
-			SkippedFiles:       skipped,
-			DeletedCollections: deletedCollections,
-			StateBackupPath:    backupPath,
-			UploadDir:          uploadDir,
-		}, wrappedErr, map[string]any{
-			"includeArchives": req.IncludeArchives,
-			"discoveredFiles": len(files),
-		})
-		return RebuildQdrantIndexResult{}, wrappedErr
+	if scopedRebuild {
+		if s.state.KnowledgeBases == nil {
+			s.state.KnowledgeBases = map[string]model.KnowledgeBase{}
+		}
+		s.state.KnowledgeBases[targetKBID] = rebuiltMap[targetKBID]
+	} else {
+		s.state.KnowledgeBases = rebuiltMap
 	}
+	syncIDCounterFromState(s.state)
+	s.state.Mu.Unlock()
 
+	primaryKB := selectPrimaryRebuiltKnowledgeBase(rebuiltList, targetKBID)
 	result := RebuildQdrantIndexResult{
-		KnowledgeBase:      knowledgeBase,
-		IndexedDocuments:   len(documents),
-		SkippedFiles:       skipped,
+		KnowledgeBase:      primaryKB,
+		KnowledgeBases:     rebuiltList,
+		IndexedDocuments:   totalIndexed,
+		SkippedFiles:       allSkipped,
 		DeletedCollections: deletedCollections,
 		StateBackupPath:    backupPath,
 		UploadDir:          uploadDir,
 	}
+
+	finalLogKBID := primaryKB.ID
+	finalLogKBName := primaryKB.Name
+	if err := s.saveState(); err != nil {
+		wrappedErr := fmt.Errorf("save rebuilt app state: %w", err)
+		s.recordRebuildIndexLog(correlationID, finalLogKBID, finalLogKBName, "save_state", model.OperationStatusFailed, startedAt, result, wrappedErr, map[string]any{
+			"includeArchives": req.IncludeArchives,
+			"discoveredFiles": discoveredCount,
+		})
+		return RebuildQdrantIndexResult{}, wrappedErr
+	}
+
 	status := model.OperationStatusSuccess
-	if len(skipped) > 0 {
+	if len(allSkipped) > 0 {
 		status = model.OperationStatusPartialSuccess
 	}
-	s.recordRebuildIndexLog(correlationID, kbID, kbName, "complete", status, startedAt, result, nil, map[string]any{
+	s.recordRebuildIndexLog(correlationID, finalLogKBID, finalLogKBName, "complete", status, startedAt, result, nil, map[string]any{
 		"includeArchives": req.IncludeArchives,
-		"discoveredFiles": len(files),
+		"discoveredFiles": discoveredCount,
 	})
 	return result, nil
+}
+
+func buildRebuiltKnowledgeBase(kbID string, nameOverride string, previous model.KnowledgeBase, documents []model.Document) model.KnowledgeBase {
+	kb := previous
+	kb.ID = kbID
+	kb.Documents = documents
+
+	if strings.TrimSpace(nameOverride) != "" {
+		kb.Name = strings.TrimSpace(nameOverride)
+	} else if strings.TrimSpace(kb.Name) == "" {
+		if kbID == defaultRebuildKnowledgeBaseID {
+			kb.Name = defaultRebuildKnowledgeBaseName
+		} else {
+			kb.Name = kbID
+		}
+	}
+
+	if strings.TrimSpace(kb.Description) == "" {
+		kb.Description = "从 backend/data/uploads 重建的知识库"
+	}
+	if strings.TrimSpace(kb.CreatedAt) == "" {
+		kb.CreatedAt = time.Now().UTC().Format(time.RFC3339)
+	}
+	return kb
+}
+
+func selectPrimaryRebuiltKnowledgeBase(rebuilt []model.KnowledgeBase, targetKBID string) model.KnowledgeBase {
+	if len(rebuilt) == 0 {
+		return model.KnowledgeBase{}
+	}
+	if targetKBID != "" {
+		for _, kb := range rebuilt {
+			if kb.ID == targetKBID {
+				return kb
+			}
+		}
+	}
+	for _, kb := range rebuilt {
+		if kb.ID == defaultRebuildKnowledgeBaseID {
+			return kb
+		}
+	}
+	return rebuilt[0]
 }
 
 func (s *AppService) recordRebuildIndexLog(correlationID string, kbID string, kbName string, stage string, status string, startedAt time.Time, result RebuildQdrantIndexResult, rebuildErr error, extraMetadata map[string]any) {
@@ -187,13 +379,20 @@ func (s *AppService) recordRebuildIndexLog(correlationID string, kbID string, kb
 		message = "重建索引部分完成"
 	}
 
+	rebuiltKBIDs := make([]string, 0, len(result.KnowledgeBases))
+	for _, kb := range result.KnowledgeBases {
+		rebuiltKBIDs = append(rebuiltKBIDs, kb.ID)
+	}
+
 	metadata := map[string]any{
-		"indexedDocuments":   result.IndexedDocuments,
-		"skippedFiles":       result.SkippedFiles,
-		"skippedFileCount":   len(result.SkippedFiles),
-		"deletedCollections": result.DeletedCollections,
-		"stateBackupPath":    result.StateBackupPath,
-		"uploadDir":          result.UploadDir,
+		"indexedDocuments":          result.IndexedDocuments,
+		"skippedFiles":              result.SkippedFiles,
+		"skippedFileCount":          len(result.SkippedFiles),
+		"deletedCollections":        result.DeletedCollections,
+		"rebuiltKnowledgeBaseCount": len(result.KnowledgeBases),
+		"rebuiltKnowledgeBaseIds":   rebuiltKBIDs,
+		"stateBackupPath":           result.StateBackupPath,
+		"uploadDir":                 result.UploadDir,
 	}
 	for key, value := range extraMetadata {
 		metadata[key] = value
@@ -217,13 +416,23 @@ func (s *AppService) recordRebuildIndexLog(correlationID string, kbID string, kb
 	})
 }
 
-func (s *AppService) rebuildDocumentsFromFiles(ctx context.Context, kbID string, files []string) ([]model.Document, []RebuildSkippedFile) {
+func (s *AppService) rebuildDocumentsFromFiles(
+	ctx context.Context,
+	kbID string,
+	files []string,
+	lookup rebuildDocumentLookup,
+	usedDocIDs map[string]struct{},
+	nextDocSequence *int,
+) ([]model.Document, []RebuildSkippedFile) {
 	documents := make([]model.Document, 0, len(files))
 	skipped := make([]RebuildSkippedFile, 0)
 
 	for _, path := range files {
-		document, skip, ok := s.rebuildDocumentFromFile(ctx, kbID, len(documents)+1, path)
+		prevDoc, hasPrev := lookup.find(kbID, path)
+		docID := allocateRebuildDocumentID(prevDoc, hasPrev, usedDocIDs, nextDocSequence)
+		document, skip, ok := s.rebuildDocumentFromFile(ctx, kbID, docID, path, prevDoc, hasPrev)
 		if !ok {
+			delete(usedDocIDs, docID)
 			skipped = append(skipped, skip)
 			continue
 		}
@@ -233,7 +442,34 @@ func (s *AppService) rebuildDocumentsFromFiles(ctx context.Context, kbID string,
 	return documents, skipped
 }
 
-func (s *AppService) rebuildDocumentFromFile(ctx context.Context, kbID string, sequence int, path string) (model.Document, RebuildSkippedFile, bool) {
+func allocateRebuildDocumentID(prevDoc model.Document, hasPrev bool, usedDocIDs map[string]struct{}, nextSequence *int) string {
+	if hasPrev {
+		candidate := strings.TrimSpace(prevDoc.ID)
+		if candidate != "" {
+			if _, exists := usedDocIDs[candidate]; !exists {
+				usedDocIDs[candidate] = struct{}{}
+				return candidate
+			}
+		}
+	}
+	for {
+		candidate := fmt.Sprintf("doc-%d", *nextSequence)
+		*nextSequence++
+		if _, exists := usedDocIDs[candidate]; !exists {
+			usedDocIDs[candidate] = struct{}{}
+			return candidate
+		}
+	}
+}
+
+func (s *AppService) rebuildDocumentFromFile(
+	ctx context.Context,
+	kbID string,
+	docID string,
+	path string,
+	prevDoc model.Document,
+	hasPrev bool,
+) (model.Document, RebuildSkippedFile, bool) {
 	info, err := os.Stat(path)
 	if err != nil {
 		return model.Document{}, RebuildSkippedFile{Path: path, Reason: "stat file: " + err.Error()}, false
@@ -247,16 +483,32 @@ func (s *AppService) rebuildDocumentFromFile(ctx context.Context, kbID string, s
 		return model.Document{}, RebuildSkippedFile{Path: path, Reason: "extract text: " + err.Error()}, false
 	}
 
+	displayName := originalUploadName(path)
+	uploadedAt := util.NowRFC3339()
+	if hasPrev {
+		if strings.TrimSpace(prevDoc.Name) != "" {
+			displayName = prevDoc.Name
+		}
+		if strings.TrimSpace(prevDoc.UploadedAt) != "" {
+			uploadedAt = prevDoc.UploadedAt
+		}
+	}
+
+	checksum := hashDocumentContent(content)
+	generation := fmt.Sprintf("%d-%s", time.Now().UnixNano(), util.NextID("gen"))
+
 	document := model.Document{
-		ID:              fmt.Sprintf("doc-%d", sequence),
+		ID:              docID,
 		KnowledgeBaseID: kbID,
-		Name:            originalUploadName(path),
+		Name:            displayName,
 		Size:            info.Size(),
 		SizeLabel:       util.FormatFileSize(info.Size()),
-		UploadedAt:      time.Now().UTC().Format(time.RFC3339),
+		UploadedAt:      uploadedAt,
 		Status:          "processing",
 		Path:            path,
 		ContentPreview:  util.BuildContentPreviewFromText(content),
+		ContentChecksum: checksum,
+		IndexGeneration: generation,
 	}
 
 	markdownPath, err := s.writeMarkdownArchive(document, content)
@@ -268,6 +520,8 @@ func (s *AppService) rebuildDocumentFromFile(ctx context.Context, kbID string, s
 	chunks := s.rag.BuildDocumentChunks(document, content)
 	if len(chunks) == 0 {
 		document.Status = "ready"
+		document.ChunkCount = 0
+		document.IndexedAt = util.NowRFC3339()
 		return document, RebuildSkippedFile{}, true
 	}
 
@@ -283,7 +537,27 @@ func (s *AppService) rebuildDocumentFromFile(ctx context.Context, kbID string, s
 
 	document.Status = "indexed"
 	document.ContentPreview = previewFromChunks(chunks)
+	document.ChunkCount = len(chunks)
+	document.IndexedAt = util.NowRFC3339()
 	return document, RebuildSkippedFile{}, true
+}
+
+func (s *AppService) deleteTargetQdrantCollection(ctx context.Context, kbID string) ([]string, error) {
+	collections, err := s.qdrant.ListCollections(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list qdrant collections: %w", err)
+	}
+
+	target := s.qdrant.CollectionName(kbID)
+	for _, collection := range collections {
+		if collection == target {
+			if err := s.qdrant.DeleteCollectionByName(ctx, target); err != nil {
+				return []string{target}, fmt.Errorf("delete qdrant collection %s: %w", target, err)
+			}
+			return []string{target}, nil
+		}
+	}
+	return []string{}, nil
 }
 
 func (s *AppService) deleteOwnedQdrantCollections(ctx context.Context) ([]string, error) {
@@ -364,6 +638,137 @@ func discoverUploadFiles(root string, includeArchives bool) ([]string, error) {
 	return files, nil
 }
 
+func discoverUploadFilesForKnowledgeBase(root string, kbID string, includeArchives bool) ([]string, error) {
+	root = strings.TrimSpace(root)
+	if root == "" {
+		return nil, fmt.Errorf("upload dir is empty")
+	}
+
+	files := make([]string, 0)
+	seen := map[string]struct{}{}
+	appendFile := func(path string) {
+		if !isSupportedRebuildFile(path) {
+			return
+		}
+		if _, exists := seen[path]; exists {
+			return
+		}
+		seen[path] = struct{}{}
+		files = append(files, path)
+	}
+
+	kbDir := util.KnowledgeBaseUploadDir(root, kbID)
+	if info, err := os.Stat(kbDir); err == nil && info.IsDir() {
+		walkErr := filepath.WalkDir(kbDir, func(path string, entry fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if entry.IsDir() {
+				if path != kbDir && entry.Name() == "wiki" {
+					return filepath.SkipDir
+				}
+				if !includeArchives && path != kbDir && entry.Name() == "md" {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			appendFile(path)
+			return nil
+		})
+		if walkErr != nil {
+			return nil, fmt.Errorf("scan knowledge base upload dir: %w", walkErr)
+		}
+	} else if err != nil && !os.IsNotExist(err) {
+		return nil, fmt.Errorf("stat knowledge base upload dir: %w", err)
+	}
+
+	// 兼容旧版直接落在 uploads 根目录的上传文件，归属 kb-0。
+	if kbID == defaultRebuildKnowledgeBaseID {
+		entries, err := os.ReadDir(root)
+		if err != nil && !os.IsNotExist(err) {
+			return nil, fmt.Errorf("scan root upload dir: %w", err)
+		}
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			appendFile(filepath.Join(root, entry.Name()))
+		}
+	}
+
+	if includeArchives {
+		archiveKBDir := filepath.Join(root, "md", util.SanitizeFilename(kbID))
+		if info, err := os.Stat(archiveKBDir); err == nil && info.IsDir() {
+			walkErr := filepath.WalkDir(archiveKBDir, func(path string, entry fs.DirEntry, err error) error {
+				if err != nil {
+					return err
+				}
+				if entry.IsDir() {
+					return nil
+				}
+				appendFile(path)
+				return nil
+			})
+			if walkErr != nil {
+				return nil, fmt.Errorf("scan markdown archive dir: %w", walkErr)
+			}
+		} else if err != nil && !os.IsNotExist(err) {
+			return nil, fmt.Errorf("stat markdown archive dir: %w", err)
+		}
+
+		if kbID == defaultRebuildKnowledgeBaseID {
+			mdRoot := filepath.Join(root, "md")
+			entries, err := os.ReadDir(mdRoot)
+			if err != nil && !os.IsNotExist(err) {
+				return nil, fmt.Errorf("scan markdown archive root: %w", err)
+			}
+			for _, entry := range entries {
+				if entry.IsDir() {
+					continue
+				}
+				appendFile(filepath.Join(mdRoot, entry.Name()))
+			}
+		}
+	}
+
+	sort.Strings(files)
+	return files, nil
+}
+
+func groupUploadFilesByKnowledgeBase(root string, files []string, sanitizedToKBID map[string]string) map[string][]string {
+	grouped := map[string][]string{}
+	resolveKBID := func(folder string) string {
+		if id, ok := sanitizedToKBID[folder]; ok && strings.TrimSpace(id) != "" {
+			return id
+		}
+		return folder
+	}
+
+	for _, path := range files {
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			grouped[defaultRebuildKnowledgeBaseID] = append(grouped[defaultRebuildKnowledgeBaseID], path)
+			continue
+		}
+		parts := strings.Split(filepath.ToSlash(rel), "/")
+		var kbID string
+		switch {
+		case len(parts) <= 1:
+			kbID = defaultRebuildKnowledgeBaseID
+		case parts[0] == "md":
+			if len(parts) >= 3 {
+				kbID = resolveKBID(parts[1])
+			} else {
+				kbID = defaultRebuildKnowledgeBaseID
+			}
+		default:
+			kbID = resolveKBID(parts[0])
+		}
+		grouped[kbID] = append(grouped[kbID], path)
+	}
+	return grouped
+}
+
 func isMarkdownArchivePath(root, path string) bool {
 	relative, err := filepath.Rel(root, path)
 	if err != nil {
@@ -389,10 +794,23 @@ func originalUploadName(path string) string {
 		return name
 	}
 	prefix := name[:underscore]
-	for _, r := range prefix {
+	if isNumericPrefix(prefix) {
+		return name[underscore+1:]
+	}
+	if strings.HasPrefix(prefix, "doc-") && isNumericPrefix(strings.TrimPrefix(prefix, "doc-")) {
+		return name[underscore+1:]
+	}
+	return name
+}
+
+func isNumericPrefix(value string) bool {
+	if value == "" {
+		return false
+	}
+	for _, r := range value {
 		if r < '0' || r > '9' {
-			return name
+			return false
 		}
 	}
-	return name[underscore+1:]
+	return true
 }
