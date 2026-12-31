@@ -291,7 +291,16 @@ func applyWikiFactOperations(kb *model.KnowledgeBase, ops []model.WikiFactOperat
 				return nil, nil, &WikiError{409, "conflict", fmt.Sprintf("confirm target fact %q disappeared before publication", targetID)}
 			}
 			fact := kb.Wiki.Facts[idx]
-			fact.SourceRefs = dedupeWikiSourceRefs(append(fact.SourceRefs, refs...))
+			// 清掉原文已删除或已改版的旧引文，否则要点会一直被判为不可用；仍与当前原文一致的引文全部保留。
+			retained := make([]model.WikiSourceRef, 0, len(fact.SourceRefs)+len(refs))
+			for _, existing := range fact.SourceRefs {
+				doc, exists := docs[existing.DocumentID]
+				if !exists || doc.Wiki != nil || existing.Checksum != doc.ContentChecksum {
+					continue
+				}
+				retained = append(retained, existing)
+			}
+			fact.SourceRefs = dedupeWikiSourceRefs(append(retained, refs...))
 			fact.Freshness = "fresh"
 			if pageID != "" && fact.PageID == "" {
 				fact.PageID = pageID
