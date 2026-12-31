@@ -12,17 +12,18 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"ai-localbase/internal/model"
 )
 
 type stubQueryRewriter struct {
-	mu           sync.Mutex
-	calls        int
-	lastQuery    string
-	lastHistory  []string
-	lastChatCfg  model.ChatModelConfig
-	rewriteFunc  func(ctx context.Context, query string, history []string, chatConfig model.ChatModelConfig) (QueryRewriteResult, error)
+	mu          sync.Mutex
+	calls       int
+	lastQuery   string
+	lastHistory []string
+	lastChatCfg model.ChatModelConfig
+	rewriteFunc func(ctx context.Context, query string, history []string, chatConfig model.ChatModelConfig) (QueryRewriteResult, error)
 }
 
 func (r *stubQueryRewriter) Rewrite(ctx context.Context, query string, history []string, chatConfig model.ChatModelConfig) (QueryRewriteResult, error) {
@@ -817,5 +818,74 @@ func TestLLMQueryRewriterConcurrentRequestsRaceFree(t *testing.T) {
 	close(errCh)
 	for err := range errCh {
 		t.Fatal(err)
+	}
+}
+
+func TestQueryRewriteFailureFallsBackToOriginalQueryWithoutCaching(t *testing.T) {
+	embeddingServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req openAIEmbeddingRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		data := make([]map[string]any, 0, len(req.Input))
+		for i := range req.Input {
+			data = append(data, map[string]any{"index": i, "embedding": []float64{1, 0, 0}})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+	}))
+	defer embeddingServer.Close()
+	qdrantServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"result": []map[string]any{{
+			"id": "c1", "score": 0.9,
+			"payload": map[string]any{"chunk_id": "c1", "document_id": "doc-1", "document_name": "a.md", "knowledge_base_id": "kb-1", "text": "退款审批流程说明", "chunk_index": 0},
+		}}})
+	}))
+	defer qdrantServer.Close()
+
+	svc := NewAppService(nil, nil, nil, model.ServerConfig{UploadDir: t.TempDir()})
+	defer svc.Close()
+	svc.qdrant = NewQdrantService(model.ServerConfig{QdrantURL: qdrantServer.URL, QdrantVectorSize: 3})
+	svc.SetSemanticCache(NewSemanticCache(0.95, 10, time.Minute))
+	svc.state.Mu.Lock()
+	svc.state.Config.Embedding = model.EmbeddingConfig{Provider: "openai-compatible", BaseURL: embeddingServer.URL, Model: "fixture-embed"}
+	svc.state.KnowledgeBases["kb-1"] = model.KnowledgeBase{
+		ID: "kb-1", Name: "KB 1",
+		Documents: []model.Document{{ID: "doc-1", KnowledgeBaseID: "kb-1", Name: "a.md", Status: "indexed"}},
+	}
+	svc.state.Mu.Unlock()
+	rewriter := &stubQueryRewriter{
+		rewriteFunc: func(ctx context.Context, query string, history []string, chatConfig model.ChatModelConfig) (QueryRewriteResult, error) {
+			return QueryRewriteResult{OriginalQuery: query}, fmt.Errorf("model unavailable")
+		},
+	}
+	svc.SetQueryRewriter(rewriter)
+
+	for attempt := 1; attempt <= 2; attempt++ {
+		chunks, err := svc.EvaluateRetrieve(model.ChatCompletionRequest{
+			KnowledgeBaseID: "kb-1",
+			Messages:        []model.ChatMessage{{Role: "user", Content: "退款审批流程"}},
+		})
+		if err != nil || len(chunks) != 1 || chunks[0].ID != "c1" {
+			t.Fatalf("attempt %d: expected fallback to original query, got chunks=%+v err=%v", attempt, chunks, err)
+		}
+		if rewriter.calls != attempt {
+			t.Fatalf("attempt %d: degraded result must not be cached, rewriter calls=%d", attempt, rewriter.calls)
+		}
+	}
+}
+
+func TestMergeCandidatesByChunkIDKeepsSparseEvidence(t *testing.T) {
+	chunk := DocumentChunk{ID: "c1", DocumentID: "doc-1", Text: "XK-2041 设备参数"}
+	dense := RetrievedChunk{DocumentChunk: chunk, Score: 0.21, DenseScore: 0.21, RRFScore: 0.016, RetrievalChannels: []string{"dense"}, RetrievalChannel: "dense"}
+	sparse := RetrievedChunk{DocumentChunk: chunk, Score: 0.15, RRFScore: 0.015, RetrievalChannels: []string{qdrantSparseVectorName}, RetrievalChannel: qdrantSparseVectorName}
+	for _, batches := range [][][]RetrievedChunk{{{dense}, {sparse}}, {{sparse}, {dense}}} {
+		merged := mergeCandidatesByChunkID(batches)
+		if len(merged) != 1 || merged[0].Score != 0.21 || !merged[0].HasSparseSupport() {
+			t.Fatalf("expected max score with sparse evidence, got %+v", merged)
+		}
+		if ranked := (*AppService)(nil).rerankCandidates(context.Background(), merged, "完全不同的提问"); len(ranked) != 1 {
+			t.Fatalf("keyword-supported chunk was dropped after merge: %+v", ranked)
+		}
+	}
+	if len(dense.RetrievalChannels) != 1 {
+		t.Fatalf("source evidence must not be mutated: %+v", dense)
 	}
 }

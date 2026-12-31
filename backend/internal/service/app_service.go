@@ -2169,7 +2169,10 @@ func (s *AppService) retrieveRelevantChunks(req model.ChatCompletionRequest, que
 	if s.queryRewriter != nil {
 		rewriteResult, err := s.queryRewriter.Rewrite(ctx, query, rewriteHistory, s.resolveChatConfig(req))
 		if err != nil {
-			return nil, err
+			// 改写只是增强手段，失败时退回原问题检索；降级结果不写入语义缓存，避免恢复后仍被复用。
+			log.Printf("query rewrite failed, fallback to original query: %v", err)
+			rewriteResult = QueryRewriteResult{}
+			queryEmbedding = nil
 		}
 		queries = deduplicateQueryVariants(rewriteResult.RewrittenQueries)
 		if len(queries) == 0 {
@@ -2368,9 +2371,7 @@ func mergeCandidatesByChunkID(batches [][]RetrievedChunk) []RetrievedChunk {
 				key = fmt.Sprintf("%s#%d", item.DocumentID, item.Index)
 			}
 			if idx, exists := dedup[key]; exists {
-				if item.Score > merged[idx].Score {
-					merged[idx] = item
-				}
+				merged[idx] = mergeRetrievalEvidence(merged[idx], item)
 				continue
 			}
 			dedup[key] = len(merged)
@@ -2378,6 +2379,21 @@ func mergeCandidatesByChunkID(batches [][]RetrievedChunk) []RetrievedChunk {
 		}
 	}
 	return merged
+}
+
+// mergeRetrievalEvidence 保留得分较高的一条，并合并两次命中的召回证据，避免关键词命中标记随低分项丢失。
+func mergeRetrievalEvidence(current, other RetrievedChunk) RetrievedChunk {
+	best := current
+	if other.Score > current.Score {
+		best = other
+	}
+	if !best.HasSparseSupport() && (current.HasSparseSupport() || other.HasSparseSupport()) {
+		// 复制后再追加，避免改动原切片。
+		best.RetrievalChannels = append(append([]string{}, best.RetrievalChannels...), qdrantSparseVectorName)
+	}
+	best.DenseScore = math.Max(current.DenseScore, other.DenseScore)
+	best.RRFScore = math.Max(current.RRFScore, other.RRFScore)
+	return best
 }
 
 func recentConversationHistory(messages []model.ChatMessage, maxItems int) []string {
