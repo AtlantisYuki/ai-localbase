@@ -30,6 +30,8 @@ type indexGenerationIntent struct {
 	Candidate       string
 	Existing        bool
 	DeleteAll       bool `json:",omitempty"`
+	// PreviousOnly 目标仍存在时只清理失效前的代际，避免误删正在写入、尚未发布的新代际。
+	PreviousOnly bool `json:",omitempty"`
 }
 
 type invalidatedVectorTarget struct {
@@ -183,6 +185,7 @@ func (s *AppService) cleanupInvalidatedVectors(kbID string, targets []invalidate
 			TargetKind:      kind,
 			Previous:        target.Previous,
 			DeleteAll:       true,
+			PreviousOnly:    true,
 		}
 		if err := s.cleanupIndexGeneration(intent); err != nil {
 			log.Printf("invalidated vector cleanup pending for %s (%s): %v", intent.DocumentID, intent.TargetKind, err)
@@ -236,6 +239,9 @@ func (s *AppService) cleanupIndexGeneration(intent indexGenerationIntent) error 
 			"must": []any{
 				map[string]any{"key": "document_id", "match": map[string]any{"value": intent.DocumentID}},
 			},
+		}
+		if exists && intent.PreviousOnly {
+			filter = generationFilter(intent.DocumentID, intent.Previous)
 		}
 		if exists && currentGen != "" {
 			filter["must_not"] = []any{

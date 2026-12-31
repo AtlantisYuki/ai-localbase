@@ -15,7 +15,7 @@ import (
 	"ai-localbase/internal/model"
 )
 
-type mockQdrantPoint struct {
+type scoredMockPoint struct {
 	ID      string         `json:"id"`
 	Payload map[string]any `json:"payload"`
 	Score   float64        `json:"score"`
@@ -24,9 +24,9 @@ type mockQdrantPoint struct {
 type statefulMockQdrant struct {
 	mu           sync.Mutex
 	vectorSize   int
-	points       map[string]mockQdrantPoint
+	points       map[string]scoredMockPoint
 	failDelete   bool
-	onUpsertHook func(points []mockQdrantPoint)
+	onUpsertHook func(points []scoredMockPoint)
 	deleteCount  int
 	server       *httptest.Server
 }
@@ -35,7 +35,7 @@ func newStatefulMockQdrant(t *testing.T, vectorSize int) *statefulMockQdrant {
 	t.Helper()
 	m := &statefulMockQdrant{
 		vectorSize: vectorSize,
-		points:     make(map[string]mockQdrantPoint),
+		points:     make(map[string]scoredMockPoint),
 	}
 	m.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -54,7 +54,7 @@ func newStatefulMockQdrant(t *testing.T, vectorSize int) *statefulMockQdrant {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
-			upserted := make([]mockQdrantPoint, 0, len(req.Points))
+			upserted := make([]scoredMockPoint, 0, len(req.Points))
 			m.mu.Lock()
 			for _, pt := range req.Points {
 				id := fmt.Sprint(pt.ID)
@@ -62,7 +62,7 @@ func newStatefulMockQdrant(t *testing.T, vectorSize int) *statefulMockQdrant {
 				if rawScore, ok := pt.Payload["_test_score"].(float64); ok {
 					score = rawScore
 				}
-				mp := mockQdrantPoint{ID: id, Payload: pt.Payload, Score: score}
+				mp := scoredMockPoint{ID: id, Payload: pt.Payload, Score: score}
 				m.points[id] = mp
 				upserted = append(upserted, mp)
 			}
@@ -109,7 +109,7 @@ func newStatefulMockQdrant(t *testing.T, vectorSize int) *statefulMockQdrant {
 				return
 			}
 			m.mu.Lock()
-			matched := make([]mockQdrantPoint, 0, len(m.points))
+			matched := make([]scoredMockPoint, 0, len(m.points))
 			for _, pt := range m.points {
 				if mockMatchesFilter(pt.Payload, req.Filter) {
 					matched = append(matched, pt)
@@ -149,13 +149,13 @@ func (m *statefulMockQdrant) qdrantService() *QdrantService {
 func (m *statefulMockQdrant) putPoint(id string, payload map[string]any, score float64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.points[id] = mockQdrantPoint{ID: id, Payload: payload, Score: score}
+	m.points[id] = scoredMockPoint{ID: id, Payload: payload, Score: score}
 }
 
-func (m *statefulMockQdrant) pointsForDoc(docID string) []mockQdrantPoint {
+func (m *statefulMockQdrant) pointsForDoc(docID string) []scoredMockPoint {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	var out []mockQdrantPoint
+	var out []scoredMockPoint
 	for _, pt := range m.points {
 		if fmt.Sprint(pt.Payload["document_id"]) == docID {
 			out = append(out, pt)
@@ -164,10 +164,10 @@ func (m *statefulMockQdrant) pointsForDoc(docID string) []mockQdrantPoint {
 	return out
 }
 
-func (m *statefulMockQdrant) allPoints() []mockQdrantPoint {
+func (m *statefulMockQdrant) allPoints() []scoredMockPoint {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	out := make([]mockQdrantPoint, 0, len(m.points))
+	out := make([]scoredMockPoint, 0, len(m.points))
 	for _, pt := range m.points {
 		out = append(out, pt)
 	}
@@ -558,7 +558,7 @@ func TestSyncSingleWikiFactIndexRollbackOnCommitFailure(t *testing.T) {
 	}
 	origStore := s.store
 	mockQ.mu.Lock()
-	mockQ.onUpsertHook = func(_ []mockQdrantPoint) {
+	mockQ.onUpsertHook = func(_ []scoredMockPoint) {
 		s.stateSaveMu.Lock()
 		s.store = NewAppStateStore(filepath.Join(blocker, "state.json"))
 		s.stateSaveMu.Unlock()
@@ -606,7 +606,7 @@ func TestSyncSingleWikiFactIndexRollbackOnConcurrentStatusChange(t *testing.T) {
 
 	// 在 Qdrant upsert 期间并发将事实改为 superseded 并清空代际（也同时验证 Qdrant 网络请求期间未持有 state.Mu）。
 	mockQ.mu.Lock()
-	mockQ.onUpsertHook = func(_ []mockQdrantPoint) {
+	mockQ.onUpsertHook = func(_ []scoredMockPoint) {
 		if err := s.commitWikiChange(kbID, func(kb *model.KnowledgeBase) error {
 			for i := range kb.Wiki.Facts {
 				if kb.Wiki.Facts[i].ID == "fact-concurrent" {
@@ -826,5 +826,30 @@ func TestAutoModeFactRecallNotCrowdedOutAfterEditsAndDeletions(t *testing.T) {
 	}
 	if liveWikis != 3 {
 		t.Fatalf("expected all 3 active wiki pages recalled in auto mode without crowding out, got %d", liveWikis)
+	}
+}
+
+// TestInvalidatedVectorCleanupKeepsInFlightGeneration 验证清理失效向量时，不误删另一任务已写入但尚未发布的新代际。
+func TestInvalidatedVectorCleanupKeepsInFlightGeneration(t *testing.T) {
+	mockQ := newStatefulMockQdrant(t, 3)
+	embedSrv := newStaticEmbeddingServer(t, []float64{1, 0, 0})
+	s, kbID := newVectorTestService(t, mockQ, embedSrv.URL)
+	if err := s.commitWikiChange(kbID, func(kb *model.KnowledgeBase) error {
+		kb.Documents = append(kb.Documents, model.Document{
+			ID: "wiki-x", KnowledgeBaseID: kbID, Name: "Wiki X", Kind: "wiki", Status: "processing",
+			Wiki: &model.WikiPageMetadata{PageType: "topic", Revision: 2, IndexedRevision: 1, Freshness: "fresh"},
+		})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mockQ.putPoint("pt-old", map[string]any{"document_id": "wiki-x", "index_generation": "gen-old"}, 0.9)
+	mockQ.putPoint("pt-new", map[string]any{"document_id": "wiki-x", "index_generation": "gen-new"}, 0.9)
+
+	s.cleanupInvalidatedVectors(kbID, []invalidatedVectorTarget{{TargetKind: indexTargetDocument, DocumentID: "wiki-x", Previous: "gen-old"}})
+
+	points := mockQ.pointsForDoc("wiki-x")
+	if len(points) != 1 || points[0].ID != "pt-new" {
+		t.Fatalf("expected only in-flight generation to survive, got %+v", points)
 	}
 }
