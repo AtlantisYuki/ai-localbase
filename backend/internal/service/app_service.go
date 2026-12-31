@@ -1420,6 +1420,21 @@ func (s *AppService) BuildRetrievalContext(req model.ChatCompletionRequest) (str
 	chunks = deduplicateRetrievedChunks(chunks)
 	query := latestUserMessage(req.Messages)
 	contextText, sources := s.rag.BuildContext(chunks)
+	for _, source := range sources {
+		if source["kind"] != "source" {
+			continue
+		}
+		kbID := strings.TrimSpace(source["knowledgeBaseId"])
+		docID := strings.TrimSpace(source["documentId"])
+		if kbID == "" || docID == "" {
+			continue
+		}
+		if doc, docErr := s.GetDocument(kbID, docID); docErr == nil {
+			if name := strings.TrimSpace(doc.Name); name != "" {
+				source["documentName"] = name
+			}
+		}
+	}
 	// 带 Wiki 或 L2 原子事实的上下文必须保留逐条原始引文，不能被通用摘要压缩丢失。
 	hasDistilled := false
 	for _, chunk := range chunks {

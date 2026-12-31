@@ -1,8 +1,10 @@
 package service
 
 import (
+	"math"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 )
@@ -37,7 +39,7 @@ type CitationClaimSupport struct {
 type citationSourceSupport struct {
 	source          map[string]string
 	index           int
-	score           int
+	score           float64
 	supportedClaims int
 	excerpts        []string
 }
@@ -96,8 +98,8 @@ func AssessCitationSupport(question, answer string, sources []map[string]string,
 			RequiredTermCount: len(claim.terms),
 		}
 		bestSourceIndex := -1
-		bestScore := -1
-		bestMatched := 0
+		bestScore := -1.0
+		bestMatched := -1
 		bestMissing := []string(nil)
 		for index := range scoredSources {
 			sourceText := strings.TrimSpace(scoredSources[index].source["snippet"])
@@ -108,13 +110,16 @@ func AssessCitationSupport(question, answer string, sources []map[string]string,
 				}
 				continue
 			}
-			score := matched*10 + scoredSources[index].score
-			if score > bestScore {
+			retrievalScore := scoredSources[index].score
+			if bestSourceIndex < 0 || matched > bestMatched || (matched == bestMatched && retrievalScore > bestScore) {
 				bestSourceIndex = index
-				bestScore = score
+				bestScore = retrievalScore
 				bestMatched = matched
 				bestMissing = missing
 			}
+		}
+		if bestMatched < 0 {
+			bestMatched = 0
 		}
 
 		claimResult.MatchedTermCount = bestMatched
@@ -641,18 +646,22 @@ func cloneEvidenceSource(source map[string]string) map[string]string {
 	return clone
 }
 
-func parseEvidenceScore(value string) int {
+func parseEvidenceScore(value string) float64 {
 	value = strings.TrimSpace(value)
 	if value == "" {
 		return 0
 	}
-	var score int
-	for _, r := range value {
-		if r >= '0' && r <= '9' {
-			score = score*10 + int(r-'0')
-		}
+	parsed, err := strconv.ParseFloat(value, 64)
+	if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) {
+		return 0
 	}
-	return minEvidenceInt(score, 10000)
+	if parsed < 0 {
+		return 0
+	}
+	if parsed > 1 {
+		return 1
+	}
+	return parsed
 }
 
 func formatEvidenceInt(value int) string {

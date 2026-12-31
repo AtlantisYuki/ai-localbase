@@ -375,15 +375,26 @@ func (s *RagService) BuildContext(chunks []RetrievedChunk) (string, []map[string
 	lines := make([]string, 0, len(chunks))
 	sources := make([]map[string]string, 0, len(chunks))
 	seenRefs := make(map[[7]string]bool)
+	docNames := make(map[string]string, len(chunks))
+	for _, chunk := range chunks {
+		if docID := strings.TrimSpace(chunk.DocumentID); docID != "" {
+			if docName := strings.TrimSpace(chunk.DocumentName); docName != "" {
+				if _, exists := docNames[docID]; !exists {
+					docNames[docID] = docName
+				}
+			}
+		}
+	}
 	for _, chunk := range chunks {
 		lines = append(lines, chunk.contextLine())
+		chunkScore := fmt.Sprintf("%.4f", chunk.Score)
 		sourceEntry := map[string]string{
 			"knowledgeBaseId": chunk.KnowledgeBaseID,
 			"documentId":      chunk.DocumentID,
 			"documentName":    chunk.DocumentName,
 			"section":         chunk.Section,
 			"chunkId":         chunk.ID,
-			"score":           fmt.Sprintf("%.4f", chunk.Score),
+			"score":           chunkScore,
 			"kind":            chunk.Kind,
 			"sourceChecksum":  chunk.SourceChecksum,
 			"quote":           chunk.Text,
@@ -417,7 +428,23 @@ func (s *RagService) BuildContext(chunks []RetrievedChunk) (string, []map[string
 				}
 				seenRefs[key] = true
 				lines = append(lines, fmt.Sprintf("[原始证据 %s] %s", ref.DocumentID, ref.Quote))
-				evidenceSource := map[string]string{"knowledgeBaseId": chunk.KnowledgeBaseID, "documentId": ref.DocumentID, "sourceChecksum": ref.Checksum, "quote": ref.Quote, "anchor": ref.Anchor, "kind": "source"}
+				refDocID := strings.TrimSpace(ref.DocumentID)
+				refDocName := docNames[refDocID]
+				if refDocName == "" {
+					refDocName = refDocID
+				}
+				evidenceSource := map[string]string{
+					"knowledgeBaseId": chunk.KnowledgeBaseID,
+					"documentId":      ref.DocumentID,
+					"documentName":    refDocName,
+					"chunkId":         sourceRefChunkID(ref),
+					"score":           chunkScore,
+					"sourceChecksum":  ref.Checksum,
+					"quote":           ref.Quote,
+					"snippet":         ref.Quote,
+					"anchor":          ref.Anchor,
+					"kind":            "source",
+				}
 				if chunk.Kind == "wiki" {
 					evidenceSource["pageId"], evidenceSource["wikiRevision"] = chunk.DocumentID, fmt.Sprint(chunk.WikiRevision)
 				} else {
@@ -429,6 +456,20 @@ func (s *RagService) BuildContext(chunks []RetrievedChunk) (string, []map[string
 	}
 
 	return strings.Join(lines, "\n\n"), sources
+}
+
+func sourceRefChunkID(ref model.WikiSourceRef) string {
+	docID := strings.TrimSpace(ref.DocumentID)
+	if docID == "" {
+		return ""
+	}
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(docID))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(strings.TrimSpace(ref.Anchor)))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(strings.TrimSpace(ref.Checksum)))
+	return fmt.Sprintf("source-ref:%s:%016x", docID, h.Sum64())
 }
 
 func buildQueryRewritePrompt(query string, history []string, maxVariants int) string {

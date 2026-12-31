@@ -1,6 +1,11 @@
 package service
 
-import "testing"
+import (
+	"math"
+	"testing"
+
+	"ai-localbase/internal/model"
+)
 
 func TestAssessCitationSupportRequiresAnswerSpecificEvidence(t *testing.T) {
 	sources := []map[string]string{
@@ -165,5 +170,307 @@ func TestAssessCitationSupportMarksAbstentionAndScopesSources(t *testing.T) {
 	report = AssessCitationSupport("负责人是谁？", "负责人是成员甲。", sources, "kb-1", "")
 	if report.Status != "unsupported" || len(report.SupportedSources) != 0 {
 		t.Fatalf("expected out-of-scope source to be rejected, got %+v", report)
+	}
+}
+
+func TestParseEvidenceScore(t *testing.T) {
+	cases := []struct {
+		input string
+		want  float64
+	}{
+		{input: "0.8500", want: 0.85},
+		{input: "0.7000", want: 0.70},
+		{input: "0", want: 0},
+		{input: "1", want: 1},
+		{input: " 0.425 ", want: 0.425},
+		{input: "", want: 0},
+		{input: "   ", want: 0},
+		{input: "not-a-number", want: 0},
+		{input: "NaN", want: 0},
+		{input: "+Inf", want: 0},
+		{input: "-Inf", want: 0},
+		{input: "1e500", want: 0},
+		{input: "-0.25", want: 0},
+		{input: "1.75", want: 1},
+	}
+	for _, tc := range cases {
+		got := parseEvidenceScore(tc.input)
+		if math.IsNaN(got) || math.Abs(got-tc.want) > 1e-9 {
+			t.Errorf("parseEvidenceScore(%q) = %v, want %v", tc.input, got, tc.want)
+		}
+	}
+}
+
+func TestAssessCitationSupportSupportsWikiAndFactPrimarySourceRefs(t *testing.T) {
+	rag := NewRagService()
+
+	t.Run("wiki primary source only", func(t *testing.T) {
+		_, sources := rag.BuildContext([]RetrievedChunk{
+			{
+				DocumentChunk: DocumentChunk{
+					ID:              "wiki-chunk-1",
+					KnowledgeBaseID: "kb-1",
+					DocumentID:      "wiki-refund",
+					DocumentName:    "退款政策页",
+					Kind:            "wiki",
+					WikiRevision:    2,
+					Text:            "本页整理了售后退款的基本流程。",
+					SourceRefs: []model.WikiSourceRef{
+						{
+							DocumentID: "doc-origin-1",
+							Checksum:   "chk-origin-1",
+							Anchor:     "clause-4",
+							Quote:      "退款审核通过后 7 个工作日内原路退回至支付账户。",
+						},
+					},
+				},
+				Score: 0.88,
+			},
+		})
+
+		report := AssessCitationSupport(
+			"退款多久原路退回？",
+			"退款审核通过后 7 个工作日内原路退回至支付账户。",
+			sources,
+			"kb-1",
+			"",
+		)
+		if report.Status != "supported" || report.Coverage != 1 {
+			t.Fatalf("expected wiki primary-source quote to support claim, got %+v", report)
+		}
+		if len(report.SupportedSources) != 1 || report.SupportedSources[0]["kind"] != "source" || report.SupportedSources[0]["documentId"] != "doc-origin-1" {
+			t.Fatalf("expected primary-source entry in SupportedSources, got %#v", report.SupportedSources)
+		}
+	})
+
+	t.Run("fact primary source only", func(t *testing.T) {
+		_, sources := rag.BuildContext([]RetrievedChunk{
+			{
+				DocumentChunk: DocumentChunk{
+					ID:              "fact-chunk-1",
+					KnowledgeBaseID: "kb-1",
+					DocumentID:      "fact-port",
+					DocumentName:    "网关端口事实",
+					Kind:            "fact",
+					Text:            "网关配置说明。",
+					SourceRefs: []model.WikiSourceRef{
+						{
+							DocumentID: "doc-ops-1",
+							Checksum:   "chk-ops-1",
+							Anchor:     "port-table",
+							Quote:      "生产环境网关监听端口为 8443。",
+						},
+					},
+				},
+				Score: 0.81,
+			},
+		})
+
+		report := AssessCitationSupport(
+			"生产环境网关监听端口是多少？",
+			"生产环境网关监听端口为 8443。",
+			sources,
+			"kb-1",
+			"",
+		)
+		if report.Status != "supported" || report.Coverage != 1 {
+			t.Fatalf("expected fact primary-source quote to support claim, got %+v", report)
+		}
+		if len(report.SupportedSources) != 1 || report.SupportedSources[0]["kind"] != "source" || report.SupportedSources[0]["factId"] != "fact-port" {
+			t.Fatalf("expected fact primary-source entry in SupportedSources, got %#v", report.SupportedSources)
+		}
+	})
+
+	t.Run("parent chunk and primary source coexist without chunkId collision", func(t *testing.T) {
+		_, sources := rag.BuildContext([]RetrievedChunk{
+			{
+				DocumentChunk: DocumentChunk{
+					ID:              "wiki-chunk-2",
+					KnowledgeBaseID: "kb-1",
+					DocumentID:      "wiki-sla",
+					DocumentName:    "SLA 规范",
+					Kind:            "wiki",
+					WikiRevision:    1,
+					Text:            "核心网关可用性目标为 99.95%。",
+					SourceRefs: []model.WikiSourceRef{
+						{
+							DocumentID: "doc-sla-origin",
+							Checksum:   "chk-sla-1",
+							Anchor:     "sec-2",
+							Quote:      "故障响应时间不超过 15 分钟。",
+						},
+					},
+				},
+				Score: 0.91,
+			},
+		})
+
+		report := AssessCitationSupport(
+			"SLA 可用性目标和故障响应时间是多少？",
+			"核心网关可用性目标为 99.95%。故障响应时间不超过 15 分钟。",
+			sources,
+			"kb-1",
+			"",
+		)
+		if report.Status != "supported" || report.SupportedClaimCount != 2 {
+			t.Fatalf("expected both claims supported, got %+v", report)
+		}
+		if len(report.SupportedSources) != 2 {
+			t.Fatalf("expected both parent wiki chunk and primary-source entry in SupportedSources, got %#v", report.SupportedSources)
+		}
+	})
+
+	t.Run("duplicate SourceRefs across pages deduplicate by deterministic chunkId", func(t *testing.T) {
+		sharedRef := model.WikiSourceRef{
+			DocumentID: "doc-shared",
+			Checksum:   "chk-shared",
+			Anchor:     "sec-shared",
+			Quote:      "年度审计报告于 2026 年发布。",
+		}
+		_, sources := rag.BuildContext([]RetrievedChunk{
+			{
+				DocumentChunk: DocumentChunk{
+					ID:              "wiki-a",
+					KnowledgeBaseID: "kb-1",
+					DocumentID:      "page-a",
+					DocumentName:    "页面A",
+					Kind:            "wiki",
+					WikiRevision:    1,
+					Text:            "摘要A",
+					SourceRefs:      []model.WikiSourceRef{sharedRef},
+				},
+				Score: 0.80,
+			},
+			{
+				DocumentChunk: DocumentChunk{
+					ID:              "wiki-b",
+					KnowledgeBaseID: "kb-1",
+					DocumentID:      "page-b",
+					DocumentName:    "页面B",
+					Kind:            "wiki",
+					WikiRevision:    1,
+					Text:            "摘要B",
+					SourceRefs:      []model.WikiSourceRef{sharedRef},
+				},
+				Score: 0.85,
+			},
+		})
+
+		report := AssessCitationSupport(
+			"年度审计报告什么时候发布？",
+			"年度审计报告于 2026 年发布。",
+			sources,
+			"kb-1",
+			"",
+		)
+		if report.Status != "supported" || len(report.SupportedSources) != 1 {
+			t.Fatalf("expected duplicate SourceRef to deduplicate to 1 SupportedSource, got %+v", report)
+		}
+	})
+}
+
+func TestAssessCitationSupportPrefersHigherLexicalMatchOverRetrievalScore(t *testing.T) {
+	sources := []map[string]string{
+		{
+			"knowledgeBaseId": "kb-1",
+			"documentId":      "doc-high-score",
+			"documentName":    "高召回分片段.md",
+			"chunkId":         "chunk-high-score",
+			"score":           "0.8500",
+			"snippet":         "apollo 2026",
+		},
+		{
+			"knowledgeBaseId": "kb-1",
+			"documentId":      "doc-high-lexical",
+			"documentName":    "高词项匹配片段.md",
+			"chunkId":         "chunk-high-lexical",
+			"score":           "0.7000",
+			"snippet":         "apollo gateway latency 2026",
+		},
+	}
+
+	report := AssessCitationSupport(
+		"apollo release?",
+		"apollo gateway latency 2026",
+		sources,
+		"kb-1",
+		"",
+	)
+	if report.Status != "supported" || len(report.SupportedSources) != 1 {
+		t.Fatalf("expected single best source, got %+v", report)
+	}
+	if got := report.SupportedSources[0]["chunkId"]; got != "chunk-high-lexical" {
+		t.Fatalf("expected higher lexical match source chunk-high-lexical to outrank higher retrieval score, got %q", got)
+	}
+
+	// Tie-breaker: when matched term counts are identical, higher parsed float score wins.
+	tieSources := []map[string]string{
+		{
+			"knowledgeBaseId": "kb-1",
+			"documentId":      "doc-low-tie",
+			"documentName":    "低分并列.md",
+			"chunkId":         "chunk-low-tie",
+			"score":           "0.7000",
+			"snippet":         "apollo gateway latency 2026",
+		},
+		{
+			"knowledgeBaseId": "kb-1",
+			"documentId":      "doc-high-tie",
+			"documentName":    "高分并列.md",
+			"chunkId":         "chunk-high-tie",
+			"score":           "0.8500",
+			"snippet":         "apollo gateway latency 2026",
+		},
+	}
+	tieReport := AssessCitationSupport(
+		"apollo release?",
+		"apollo gateway latency 2026",
+		tieSources,
+		"kb-1",
+		"",
+	)
+	if tieReport.Status != "supported" || len(tieReport.SupportedSources) != 1 {
+		t.Fatalf("expected single tie-broken source, got %+v", tieReport)
+	}
+	if got := tieReport.SupportedSources[0]["chunkId"]; got != "chunk-high-tie" {
+		t.Fatalf("expected higher parsed float score chunk-high-tie to win tie-break, got %q", got)
+	}
+}
+
+func TestAssessCitationSupportKeepsStrictCompletenessCheck(t *testing.T) {
+	malformed := []map[string]string{
+		{
+			"knowledgeBaseId": "kb-1",
+			"documentId":      "doc-1",
+			"chunkId":         "chunk-1",
+			"snippet":         "示例学校成立于 1893 年。",
+			// missing documentName
+		},
+		{
+			"knowledgeBaseId": "kb-1",
+			"documentId":      "doc-2",
+			"documentName":    "学校简介.md",
+			"snippet":         "示例学校成立于 1893 年。",
+			// missing chunkId
+		},
+		{
+			"knowledgeBaseId": "kb-1",
+			"documentId":      "doc-3",
+			"documentName":    "学校简介.md",
+			"chunkId":         "chunk-3",
+			"quote":           "示例学校成立于 1893 年。",
+			// missing snippet
+		},
+	}
+
+	report := AssessCitationSupport(
+		"示例学校的成立时间是什么？",
+		"示例学校成立于 1893 年。",
+		malformed,
+		"kb-1",
+		"",
+	)
+	if report.Status != "unsupported" || len(report.SupportedSources) != 0 {
+		t.Fatalf("expected malformed sources to be rejected strictly, got %+v", report)
 	}
 }
