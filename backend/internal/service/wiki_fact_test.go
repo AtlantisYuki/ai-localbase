@@ -188,9 +188,12 @@ func TestWikiFactPartialSupersedePreservesSiblingFacts(t *testing.T) {
 	if prev, ok := detail["supersedes"].(model.WikiFact); !ok || prev.ID != oldCodeFact.ID {
 		t.Fatalf("expected supersedes chain to point to %s, got %+v", oldCodeFact.ID, detail["supersedes"])
 	}
-	promotedRule, _, created, err := s.PromoteWikiFactToExplicitRule(kbID, oldCodeFact.SupersededBy, "", "", 10, "user", "")
+	promotedRule, promotedFact, created, err := s.PromoteWikiFactToExplicitRule(kbID, oldCodeFact.SupersededBy, "", "", 10, "user", "")
 	if err != nil || !created || promotedRule.Module != "开放平台接口" || promotedRule.Title != "编号返回口径" {
 		t.Fatalf("promote fact failed: rule=%+v created=%v err=%v", promotedRule, created, err)
+	}
+	if promotedFact.PromotedRuleID != promotedRule.ID || promotedFact.Status != WikiFactStatusArchived {
+		t.Fatalf("expected promoted fact archived with promotedRuleId=%s, got %+v", promotedRule.ID, promotedFact)
 	}
 }
 
@@ -289,9 +292,9 @@ func TestWikiFactConflictProtectsExplicitRule(t *testing.T) {
 		t.Fatalf("expected high explicit-rule-conflict issue, got %+v", issues)
 	}
 
-	// 4. 人工裁决通过后可转为 active 并进入召回
-	resolved, err := s.UpdateWikiFact(kbID, conflicts[0].ID, WikiFactStatusActive, "业务总监已拍板延长至30天", "", "", "", "")
-	if err != nil || resolved.Status != WikiFactStatusActive {
+	// 4. 人工裁决通过后可转为 active 并清空历史 conflictRuleId
+	resolved, err := s.UpdateWikiFact(kbID, conflicts[0].ID, WikiFactStatusActive, "业务负责人已拍板延长至30天", "", "", "", "")
+	if err != nil || resolved.Status != WikiFactStatusActive || resolved.ConflictRuleID != "" {
 		t.Fatalf("manual fact resolution failed: %+v err=%v", resolved, err)
 	}
 
@@ -483,6 +486,141 @@ func TestWikiCompileBudgetsLargeActiveFactsByRelevance(t *testing.T) {
 	}
 }
 
+func TestWikiFactStateMachinePromoteGuardsAndAtomicAdjudicate(t *testing.T) {
+	s, kbID, doc := wikiFixture(t, func(model.ChatCompletionRequest) (string, int) {
+		return `{"pages":[]}`, 200
+	})
+	docChecksum := doc.ContentChecksum
+
+	if err := s.commitWikiChange(kbID, func(kb *model.KnowledgeBase) error {
+		kb.Wiki.Facts = []model.WikiFact{
+			{
+				ID:             "fact-old",
+				Entity:         "审批规则",
+				Attribute:      "回看入口",
+				Statement:      "节点完成后原链接失效。",
+				Status:         WikiFactStatusActive,
+				Freshness:      "fresh",
+				EffectiveDate:  "2026-07-01",
+				SourceRefs:     []model.WikiSourceRef{{DocumentID: doc.ID, Checksum: docChecksum, Quote: "原链接失效"}},
+				CreatedAt:      "2026-07-01T00:00:00Z",
+				UpdatedAt:      "2026-07-01T00:00:00Z",
+			},
+			{
+				ID:             "fact-new",
+				Entity:         "审批规则",
+				Attribute:      "回看入口",
+				Statement:      "节点完成后 7 天内可凭原链接只读回看。",
+				Status:         WikiFactStatusConflict,
+				Freshness:      "fresh",
+				EffectiveDate:  "2026-07-02",
+				ConflictRuleID: "rule-99",
+				SourceRefs:     []model.WikiSourceRef{{DocumentID: doc.ID, Checksum: docChecksum, Quote: "7 天内只读回看"}},
+				CreatedAt:      "2026-07-02T00:00:00Z",
+				UpdatedAt:      "2026-07-02T00:00:00Z",
+			},
+			{
+				ID:         "fact-too-long",
+				Entity:     "超长规则",
+				Attribute:  "正文超限",
+				Statement:  strings.Repeat("规", maxExplicitRuleBodyRunes+5),
+				Status:     WikiFactStatusActive,
+				Freshness:  "fresh",
+				SourceRefs: []model.WikiSourceRef{{DocumentID: doc.ID, Checksum: docChecksum, Quote: "超长"}},
+				CreatedAt:  "2026-07-02T00:00:00Z",
+				UpdatedAt:  "2026-07-02T00:00:00Z",
+			},
+			{
+				ID:         "fact-stale-src",
+				Entity:     "过期来源",
+				Attribute:  "校验不匹配",
+				Statement:  "来源已被修改。",
+				Status:     WikiFactStatusActive,
+				Freshness:  "fresh",
+				SourceRefs: []model.WikiSourceRef{{DocumentID: doc.ID, Checksum: "outdated-checksum", Quote: "旧文"}},
+				CreatedAt:  "2026-07-02T00:00:00Z",
+				UpdatedAt:  "2026-07-02T00:00:00Z",
+			},
+		}
+		kb.Wiki.Issues = []model.WikiIssue{
+			{
+				ID:       "issue-conflict-1",
+				Type:     "suspected-contradiction",
+				Severity: "medium",
+				FactIDs:  []string{"fact-old", "fact-new"},
+				Status:   "open",
+				Reason:   "两份文档对回看入口口径不一致",
+			},
+			{
+				ID:       "issue-retire-1",
+				Type:     "unsupported-claim",
+				Severity: "low",
+				FactIDs:  []string{"fact-stale-src"},
+				Status:   "open",
+				Reason:   "过时要点待淘汰",
+			},
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 升格守卫：超 600 字必须报 422（禁止静默截断），来源校验不匹配必须报 409。
+	if _, _, _, err := s.PromoteWikiFactToExplicitRule(kbID, "fact-too-long", "", "", 0, "user", ""); err == nil || !strings.Contains(err.Error(), "超过权威规则") {
+		t.Fatalf("expected 422 rule_too_long error for >600 rune fact, got %v", err)
+	}
+	if _, _, _, err := s.PromoteWikiFactToExplicitRule(kbID, "fact-stale-src", "", "", 0, "user", ""); err == nil {
+		t.Fatal("expected promote to reject fact with mismatched source checksum")
+	}
+
+	// 2. 服务端一键原子裁决：选 fact-new 胜出、自动淘汰 fact-old 并回填 supersededBy、清空 conflictRuleId 并关闭 issue。
+	adjRes, err := s.AdjudicateWikiIssue(kbID, "issue-conflict-1", "fact-new", nil, "以新版 7 天只读回看为准")
+	if err != nil {
+		t.Fatalf("AdjudicateWikiIssue failed: %v", err)
+	}
+	resolvedIssue := adjRes["issue"].(model.WikiIssue)
+	winner := adjRes["winner"].(model.WikiFact)
+	losers := adjRes["losers"].([]model.WikiFact)
+	if resolvedIssue.Status != "resolved" || winner.Status != WikiFactStatusActive || winner.ConflictRuleID != "" {
+		t.Fatalf("unexpected winner/issue after adjudicate: issue=%+v winner=%+v", resolvedIssue, winner)
+	}
+	if len(losers) != 1 || losers[0].ID != "fact-old" || losers[0].Status != WikiFactStatusSuperseded || losers[0].SupersededBy != "fact-new" || losers[0].SupersededAt != "2026-07-02" {
+		t.Fatalf("unexpected losers after adjudicate: %+v", losers)
+	}
+
+	// 3. 状态转移白名单与关联字段清理：superseded 不可直接跳到 conflict；重新激活后清空 SupersededBy/SupersededAt。
+	if _, err := s.UpdateWikiFact(kbID, "fact-old", WikiFactStatusConflict, "非法跳转", "", "", "", ""); err == nil {
+		t.Fatal("expected superseded -> conflict transition to be rejected")
+	}
+	restored, err := s.UpdateWikiFact(kbID, "fact-old", WikiFactStatusActive, "人工恢复旧口径", "", "", "", "")
+	if err != nil || restored.Status != WikiFactStatusActive || restored.SupersededBy != "" || restored.SupersededAt != "" {
+		t.Fatalf("expected reactivating superseded fact to clear supersededBy/supersededAt, got %+v err=%v", restored, err)
+	}
+
+	// 4. 仅淘汰单要点的原子裁决模式（无 winnerFactId）
+	retireRes, err := s.AdjudicateWikiIssue(kbID, "issue-retire-1", "", []string{"fact-stale-src"}, "确认淘汰过期要点")
+	if err != nil {
+		t.Fatalf("retire-only adjudicate failed: %v", err)
+	}
+	if retireRes["issue"].(model.WikiIssue).Status != "resolved" || len(retireRes["losers"].([]model.WikiFact)) != 1 {
+		t.Fatalf("unexpected retire-only result: %+v", retireRes)
+	}
+
+	// 5. 切换 Embedding 配置时清空内存缓存。
+	s.rag.cache.Set("dummy-key", []float64{1, 0})
+	if s.rag.cache.Len() != 1 {
+		t.Fatalf("expected cache len 1, got %d", s.rag.cache.Len())
+	}
+	cfg := s.GetConfig()
+	cfg.Embedding.Model = "bge-m3-next"
+	if _, err := s.UpdateConfig(model.ConfigUpdateRequest{Chat: cfg.Chat, Embedding: cfg.Embedding}); err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+	if s.rag.cache.Len() != 0 {
+		t.Fatalf("expected embedding cache cleared after embedding config change, got %d", s.rag.cache.Len())
+	}
+}
+
 type recordedQdrantRequests struct {
 	mu           sync.Mutex
 	upserts      []string
@@ -602,8 +740,6 @@ func assertConfirmedFactHealthy(t *testing.T, s *AppService, rec *recordedQdrant
 	return *synced
 }
 
-// TestWikiFactConfirmPrunesStaleSingleSourceRef 验证单来源文档更新并 confirm 后，旧版本 checksum 引文被清理，
-// 事实保持可用、可写入新代际 Qdrant 向量、通过 evidence 过滤且无 stale-source/missing-source 体检告警。
 func TestWikiFactConfirmPrunesStaleSingleSourceRef(t *testing.T) {
 	s, kbID, doc := wikiFixture(t, func(model.ChatCompletionRequest) (string, int) { return `{"pages":[]}`, 200 })
 	qdrant, rec := newRecordingQdrantFixture(t, 768)
@@ -662,9 +798,6 @@ func TestWikiFactConfirmPrunesStaleSingleSourceRef(t *testing.T) {
 	}
 }
 
-// TestWikiFactConfirmMultiSourcePartialUpdate 验证多来源事实在部分来源更新后 confirm：
-// 1) 更新的来源替换旧 checksum，未变更的现行来源得以保留，误挂的 wiki 页面来源被清理；
-// 2) 再次 confirm 同一未变更来源的新引文时，旧引文被新引文替换而非重复堆积。
 func TestWikiFactConfirmMultiSourcePartialUpdate(t *testing.T) {
 	s, kbID, docA := wikiFixture(t, func(model.ChatCompletionRequest) (string, int) { return `{"pages":[]}`, 200 })
 	qdrant, rec := newRecordingQdrantFixture(t, 768)
@@ -786,8 +919,6 @@ func TestWikiFactConfirmMultiSourcePartialUpdate(t *testing.T) {
 	}
 }
 
-// TestWikiFactConfirmPrunesDeletedSourceRef 验证多来源事实在其中一个源文档被删除后，
-// 用剩余现行文档 confirm 能移除已删来源引用，事实保持可用、保留 Qdrant 索引、可检索且无 missing-source 告警。
 func TestWikiFactConfirmPrunesDeletedSourceRef(t *testing.T) {
 	s, kbID, docDel := wikiFixture(t, func(model.ChatCompletionRequest) (string, int) { return `{"pages":[]}`, 200 })
 	qdrant, rec := newRecordingQdrantFixture(t, 768)
@@ -1097,5 +1228,431 @@ func TestWikiFactSupersedeRejectsOlderEffectiveDate(t *testing.T) {
 	}
 	if kbSnap.Wiki.Facts[0].Status != WikiFactStatusSuperseded {
 		t.Fatalf("expected target fact to become superseded, got %+v", kbSnap.Wiki.Facts[0])
+	}
+}
+
+func makeMultiBatchSourceDocs(t *testing.T, s *AppService, kbID string, quotes [3]string) []string {
+	t.Helper()
+	dir := t.TempDir()
+	pad := strings.Repeat("填充正文内容", 600) // 3600 runes per doc -> 3 docs split into 2 batches (>10000 runes)
+	specs := []struct {
+		id   string
+		name string
+		body string
+	}{
+		{id: "doc-mb-1", name: "20260101-批次一文档甲.md", body: quotes[0] + "\n" + pad},
+		{id: "doc-mb-2", name: "20260102-批次一文档乙.md", body: quotes[1] + "\n" + pad},
+		{id: "doc-mb-3", name: "20260103-批次二文档丙.md", body: quotes[2] + "\n" + pad},
+	}
+	ids := make([]string, 0, len(specs))
+	for _, spec := range specs {
+		path := filepath.Join(dir, spec.name)
+		if err := os.WriteFile(path, []byte(spec.body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		doc := s.AddDocument(kbID, model.Document{
+			ID:              spec.id,
+			KnowledgeBaseID: kbID,
+			Name:            spec.name,
+			Path:            path,
+			ContentChecksum: hashDocumentContent(spec.body),
+		})
+		ids = append(ids, doc.ID)
+	}
+	return ids
+}
+
+// TestWikiMultiBatchFactAddConfirmAndSupersede 验证多批编译中工作快照投影：
+// 1) Batch 1 替代的旧事实不再出现在 Batch 2 的 activeFacts 中；
+// 2) Batch 1 新增的带 key 事实出现在 Batch 2 的 activeFacts 中，可供 confirm 和 supersede；
+// 3) previousPlan.Facts/Issues 保持为空，最终 publishWikiPlanWithFacts 原子解析全部 key 并落盘。
+func TestWikiMultiBatchFactAddConfirmAndSupersede(t *testing.T) {
+	var batch2ActiveIDs []string
+	var batch2PrevFactsLen, batch2PrevIssuesLen int
+
+	s, kbID, _ := wikiFixture(t, func(req model.ChatCompletionRequest) (string, int) {
+		var payload struct {
+			Batch        int               `json:"batch"`
+			BatchCount   int               `json:"batchCount"`
+			Sources      []wikiSourceInput `json:"sources"`
+			ActiveFacts  []map[string]any  `json:"activeFacts"`
+			PreviousPlan model.WikiPlan    `json:"previousPlan"`
+		}
+		if err := json.Unmarshal([]byte(req.Messages[len(req.Messages)-1].Content), &payload); err != nil {
+			t.Fatalf("unmarshal payload: %v", err)
+		}
+		src := payload.Sources[0]
+		if payload.Batch == 1 {
+			plan := model.WikiPlan{
+				Pages: []model.WikiPageChange{{
+					Key:        "page-b1-order",
+					Title:      "订单服务口径",
+					PageType:   "topic",
+					Markdown:   "# 订单服务口径\n超时时间更新为 30 分钟，重试 3 次，手续费 1%。",
+					SourceRefs: []model.WikiSourceRef{{DocumentID: src.DocumentID, Checksum: src.Checksum, Quote: "订单超时改为30分钟"}},
+				}},
+				Facts: []model.WikiFactOperation{
+					{
+						Op:            WikiFactOpSupersede,
+						Key:           "f-b1-timeout",
+						TargetFactID:  "fact-legacy-timeout",
+						Entity:        "订单服务",
+						Attribute:     "超时时间",
+						Statement:     "订单超时时间调整为 30 分钟。",
+						EffectiveDate: "2026-01-01",
+						PageID:        "page-b1-order",
+						SourceRefs:    []model.WikiSourceRef{{DocumentID: src.DocumentID, Checksum: src.Checksum, Quote: "订单超时改为30分钟"}},
+					},
+					{
+						Op:            WikiFactOpAdd,
+						Key:           "f-b1-retry",
+						Entity:        "订单服务",
+						Attribute:     "重试次数",
+						Statement:     "支付回调失败默认重试 3 次。",
+						EffectiveDate: "2026-01-01",
+						PageID:        "page-b1-order",
+						SourceRefs:    []model.WikiSourceRef{{DocumentID: src.DocumentID, Checksum: src.Checksum, Quote: "失败重试3次"}},
+					},
+					{
+						Op:            WikiFactOpAdd,
+						Key:           "f-b1-fee",
+						Entity:        "订单服务",
+						Attribute:     "手续费率",
+						Statement:     "标准订单手续费率为 1%。",
+						EffectiveDate: "2026-01-01",
+						PageID:        "page-b1-order",
+						SourceRefs:    []model.WikiSourceRef{{DocumentID: src.DocumentID, Checksum: src.Checksum, Quote: "手续费率1%"}},
+					},
+				},
+			}
+			raw, _ := json.Marshal(plan)
+			return string(raw), 200
+		}
+
+		batch2PrevFactsLen = len(payload.PreviousPlan.Facts)
+		batch2PrevIssuesLen = len(payload.PreviousPlan.Issues)
+		batch2ActiveIDs = nil
+		for _, item := range payload.ActiveFacts {
+			if id, ok := item["factId"].(string); ok {
+				batch2ActiveIDs = append(batch2ActiveIDs, id)
+			}
+		}
+		plan := model.WikiPlan{
+			Pages: payload.PreviousPlan.Pages,
+			Facts: []model.WikiFactOperation{
+				{
+					Op:           WikiFactOpConfirm,
+					TargetFactID: "f-b1-retry",
+					SourceRefs:   []model.WikiSourceRef{{DocumentID: src.DocumentID, Checksum: src.Checksum, Quote: "继续沿用失败重试3次"}},
+				},
+				{
+					Op:            WikiFactOpSupersede,
+					Key:           "f-b2-fee",
+					TargetFactID:  "f-b1-fee",
+					Entity:        "订单服务",
+					Attribute:     "手续费率",
+					Statement:     "标准订单手续费率下调为 0.6%。",
+					EffectiveDate: "2026-01-03",
+					PageID:        "page-b1-order",
+					SourceRefs:    []model.WikiSourceRef{{DocumentID: src.DocumentID, Checksum: src.Checksum, Quote: "手续费率下调为0.6%"}},
+				},
+			},
+		}
+		raw, _ := json.Marshal(plan)
+		return string(raw), 200
+	})
+
+	if err := s.commitWikiChange(kbID, func(kb *model.KnowledgeBase) error {
+		kb.Wiki.Facts = append(kb.Wiki.Facts, model.WikiFact{
+			ID:            "fact-legacy-timeout",
+			Entity:        "订单服务",
+			Attribute:     "超时时间",
+			Statement:     "旧版订单超时时间为 15 分钟。",
+			Status:        WikiFactStatusActive,
+			Freshness:     "fresh",
+			EffectiveDate: "2025-01-01",
+			CreatedAt:     "2025-01-01T00:00:00Z",
+			UpdatedAt:     "2025-01-01T00:00:00Z",
+		})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	docIDs := makeMultiBatchSourceDocs(t, s, kbID, [3]string{
+		"订单超时改为30分钟；失败重试3次；手续费率1%。",
+		"批次一补充说明。",
+		"继续沿用失败重试3次；手续费率下调为0.6%。",
+	})
+
+	job, _, err := s.StartWikiJob(kbID, model.WikiJobRequest{Kind: "ingest", DocumentIDs: docIDs, RequestKey: "mb-add-confirm-supersede"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job = waitWikiJob(t, s, kbID, job.ID)
+	if job.Status != "succeeded" || job.TotalBatches != 2 || job.ProcessedBatches != 2 {
+		t.Fatalf("expected 2-batch job to succeed, got %+v", job)
+	}
+	if batch2PrevFactsLen != 0 || batch2PrevIssuesLen != 0 {
+		t.Fatalf("expected previousPlan facts/issues to remain empty across batches, got facts=%d issues=%d", batch2PrevFactsLen, batch2PrevIssuesLen)
+	}
+	activeSet := map[string]bool{}
+	for _, id := range batch2ActiveIDs {
+		activeSet[id] = true
+	}
+	if activeSet["fact-legacy-timeout"] {
+		t.Fatalf("expected superseded fact-legacy-timeout to be excluded from batch 2 activeFacts, got %v", batch2ActiveIDs)
+	}
+	for _, expected := range []string{"f-b1-timeout", "f-b1-retry", "f-b1-fee"} {
+		if !activeSet[expected] {
+			t.Fatalf("expected batch 1 fact key %q in batch 2 activeFacts, got %v", expected, batch2ActiveIDs)
+		}
+	}
+
+	activeResp, err := s.WikiFacts(kbID, WikiFactStatusActive, "", "", 0, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	activeFacts := activeResp["items"].([]model.WikiFact)
+	if len(activeFacts) != 3 {
+		t.Fatalf("expected 3 active facts after publish, got %d: %+v", len(activeFacts), activeFacts)
+	}
+	byAttr := map[string]model.WikiFact{}
+	for _, f := range activeFacts {
+		byAttr[f.Attribute] = f
+	}
+	if len(byAttr["重试次数"].SourceRefs) != 2 {
+		t.Fatalf("expected confirmed fact to retain both batch sourceRefs, got %+v", byAttr["重试次数"].SourceRefs)
+	}
+	if byAttr["超时时间"].SupersedesID != "fact-legacy-timeout" {
+		t.Fatalf("expected timeout fact to supersede fact-legacy-timeout, got %+v", byAttr["超时时间"])
+	}
+	if byAttr["手续费率"].SupersedesID == "" || byAttr["手续费率"].SupersedesID == "f-b1-fee" {
+		t.Fatalf("expected batch 2 fee fact supersedesId to resolve key to final fact ID, got %+v", byAttr["手续费率"])
+	}
+
+	supersededResp, err := s.WikiFacts(kbID, WikiFactStatusSuperseded, "", "", 0, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	supersededFacts := supersededResp["items"].([]model.WikiFact)
+	if len(supersededFacts) != 2 {
+		t.Fatalf("expected 2 superseded facts, got %d: %+v", len(supersededFacts), supersededFacts)
+	}
+}
+
+// TestWikiMultiBatchDuplicateFactKeyRejectedInCorrectionLoop 验证跨批重复 fact key 在本批纠错循环中立即拦截，
+// 修正后正常发布；若持续重复则失败且不发布任何中间数据。
+func TestWikiMultiBatchDuplicateFactKeyRejectedInCorrectionLoop(t *testing.T) {
+	var batch2Attempts atomic.Int32
+	var sawDupCorrectionPrompt atomic.Bool
+
+	s, kbID, _ := wikiFixture(t, func(req model.ChatCompletionRequest) (string, int) {
+		var payload struct {
+			Batch        int               `json:"batch"`
+			Sources      []wikiSourceInput `json:"sources"`
+			PreviousPlan model.WikiPlan    `json:"previousPlan"`
+		}
+		_ = json.Unmarshal([]byte(req.Messages[len(req.Messages)-1].Content), &payload)
+		src := payload.Sources[0]
+		if payload.Batch == 1 {
+			plan := model.WikiPlan{
+				Pages: []model.WikiPageChange{},
+				Facts: []model.WikiFactOperation{{
+					Op:            WikiFactOpAdd,
+					Key:           "f-dup-key",
+					Entity:        "计费规则",
+					Attribute:     "基础费率",
+					Statement:     "基础费率为 2%。",
+					EffectiveDate: "2026-01-01",
+					SourceRefs:    []model.WikiSourceRef{{DocumentID: src.DocumentID, Checksum: src.Checksum, Quote: "基础费率为2%"}},
+				}},
+			}
+			raw, _ := json.Marshal(plan)
+			return string(raw), 200
+		}
+		attempt := batch2Attempts.Add(1)
+		if attempt == 2 && strings.Contains(req.Messages[0].Content, "duplicate fact key") {
+			sawDupCorrectionPrompt.Store(true)
+		}
+		key := "f-dup-key"
+		if attempt >= 2 {
+			key = "f-b2-unique"
+		}
+		plan := model.WikiPlan{
+			Pages: payload.PreviousPlan.Pages,
+			Facts: []model.WikiFactOperation{{
+				Op:            WikiFactOpAdd,
+				Key:           key,
+				Entity:        "计费规则",
+				Attribute:     "封顶金额",
+				Statement:     "单笔封顶金额为 100 元。",
+				EffectiveDate: "2026-01-03",
+				SourceRefs:    []model.WikiSourceRef{{DocumentID: src.DocumentID, Checksum: src.Checksum, Quote: "单笔封顶100元"}},
+			}},
+		}
+		raw, _ := json.Marshal(plan)
+		return string(raw), 200
+	})
+
+	docIDs := makeMultiBatchSourceDocs(t, s, kbID, [3]string{
+		"基础费率为2%。",
+		"批次一补充。",
+		"单笔封顶100元。",
+	})
+
+	job, _, err := s.StartWikiJob(kbID, model.WikiJobRequest{Kind: "ingest", DocumentIDs: docIDs, RequestKey: "mb-dup-key-recover"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job = waitWikiJob(t, s, kbID, job.ID)
+	if job.Status != "succeeded" {
+		t.Fatalf("expected duplicate-key correction to succeed, got %+v", job)
+	}
+	if batch2Attempts.Load() != 2 || !sawDupCorrectionPrompt.Load() {
+		t.Fatalf("expected batch 2 to retry once with duplicate key prompt, attempts=%d sawPrompt=%v", batch2Attempts.Load(), sawDupCorrectionPrompt.Load())
+	}
+
+	// 验证持续输出重复 key 时在编译阶段终止且不污染持久库
+	s2, kbID2, _ := wikiFixture(t, func(req model.ChatCompletionRequest) (string, int) {
+		var payload struct {
+			Batch        int               `json:"batch"`
+			Sources      []wikiSourceInput `json:"sources"`
+			PreviousPlan model.WikiPlan    `json:"previousPlan"`
+		}
+		_ = json.Unmarshal([]byte(req.Messages[len(req.Messages)-1].Content), &payload)
+		src := payload.Sources[0]
+		quote := "基础费率为2%"
+		if payload.Batch == 2 {
+			quote = "单笔封顶100元"
+		}
+		plan := model.WikiPlan{
+			Pages: payload.PreviousPlan.Pages,
+			Facts: []model.WikiFactOperation{{
+				Op:            WikiFactOpAdd,
+				Key:           "f-always-dup",
+				Entity:        "计费规则",
+				Attribute:     fmt.Sprintf("属性-%d", payload.Batch),
+				Statement:     "重复键测试。",
+				EffectiveDate: "2026-01-01",
+				SourceRefs:    []model.WikiSourceRef{{DocumentID: src.DocumentID, Checksum: src.Checksum, Quote: quote}},
+			}},
+		}
+		raw, _ := json.Marshal(plan)
+		return string(raw), 200
+	})
+	docIDs2 := makeMultiBatchSourceDocs(t, s2, kbID2, [3]string{
+		"基础费率为2%。",
+		"批次一补充。",
+		"单笔封顶100元。",
+	})
+	job2, _, err := s2.StartWikiJob(kbID2, model.WikiJobRequest{Kind: "ingest", DocumentIDs: docIDs2, RequestKey: "mb-dup-key-fail"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job2 = waitWikiJob(t, s2, kbID2, job2.ID)
+	if job2.Status != "failed" || !strings.Contains(job2.Error, "duplicate fact key") {
+		t.Fatalf("expected job2 to fail with duplicate fact key, got %+v", job2)
+	}
+	snap2, err := s2.WikiSnapshot(kbID2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap2.Wiki.Facts) != 0 {
+		t.Fatalf("expected zero facts published on failed compilation, got %d", len(snap2.Wiki.Facts))
+	}
+}
+
+// TestWikiMultiBatchInvalidIssueRejectedInCorrectionLoop 验证批次中引用未知页面/事实的 issue
+// 会在本批纠错循环中立即拦截并反馈错误，修正为有效草稿 page key 与 fact key 后正常发布。
+func TestWikiMultiBatchInvalidIssueRejectedInCorrectionLoop(t *testing.T) {
+	var batch2Attempts atomic.Int32
+	var sawInvalidIssuePrompt atomic.Bool
+
+	s, kbID, _ := wikiFixture(t, func(req model.ChatCompletionRequest) (string, int) {
+		var payload struct {
+			Batch        int               `json:"batch"`
+			Sources      []wikiSourceInput `json:"sources"`
+			PreviousPlan model.WikiPlan    `json:"previousPlan"`
+		}
+		_ = json.Unmarshal([]byte(req.Messages[len(req.Messages)-1].Content), &payload)
+		src := payload.Sources[0]
+		if payload.Batch == 1 {
+			plan := model.WikiPlan{
+				Pages: []model.WikiPageChange{{
+					Key:        "page-b1-policy",
+					Title:      "退款策略",
+					PageType:   "topic",
+					Markdown:   "# 退款策略\n标准退款周期为 7 天。",
+					SourceRefs: []model.WikiSourceRef{{DocumentID: src.DocumentID, Checksum: src.Checksum, Quote: "标准退款周期为7天"}},
+				}},
+				Facts: []model.WikiFactOperation{{
+					Op:            WikiFactOpAdd,
+					Key:           "f-b1-policy",
+					Entity:        "退款策略",
+					Attribute:     "退款周期",
+					Statement:     "标准退款周期为 7 天。",
+					EffectiveDate: "2026-01-01",
+					PageID:        "page-b1-policy",
+					SourceRefs:    []model.WikiSourceRef{{DocumentID: src.DocumentID, Checksum: src.Checksum, Quote: "标准退款周期为7天"}},
+				}},
+			}
+			raw, _ := json.Marshal(plan)
+			return string(raw), 200
+		}
+
+		attempt := batch2Attempts.Add(1)
+		if attempt == 2 && strings.Contains(req.Messages[0].Content, "unknown wiki page") {
+			sawInvalidIssuePrompt.Store(true)
+		}
+		issue := model.WikiIssue{
+			Type:       "suspected-contradiction",
+			PageIDs:    []string{"non-existent-page"},
+			FactIDs:    []string{"f-b1-policy"},
+			SourceRefs: []model.WikiSourceRef{{DocumentID: src.DocumentID, Checksum: src.Checksum, Quote: "疑似存在14天退款特例"}},
+			Reason:     "存在疑似矛盾的退款周期描述",
+		}
+		if attempt >= 2 {
+			issue.PageIDs = []string{"page-b1-policy"}
+		}
+		plan := model.WikiPlan{
+			Pages:  payload.PreviousPlan.Pages,
+			Issues: []model.WikiIssue{issue},
+		}
+		raw, _ := json.Marshal(plan)
+		return string(raw), 200
+	})
+
+	docIDs := makeMultiBatchSourceDocs(t, s, kbID, [3]string{
+		"标准退款周期为7天。",
+		"批次一补充说明。",
+		"疑似存在14天退款特例。",
+	})
+
+	job, _, err := s.StartWikiJob(kbID, model.WikiJobRequest{Kind: "ingest", DocumentIDs: docIDs, RequestKey: "mb-invalid-issue"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job = waitWikiJob(t, s, kbID, job.ID)
+	if job.Status != "succeeded" {
+		t.Fatalf("expected invalid-issue correction to succeed, got %+v", job)
+	}
+	if batch2Attempts.Load() != 2 || !sawInvalidIssuePrompt.Load() {
+		t.Fatalf("expected batch 2 to retry once with invalid issue prompt, attempts=%d sawPrompt=%v", batch2Attempts.Load(), sawInvalidIssuePrompt.Load())
+	}
+
+	issuesResp, err := s.WikiIssues(kbID, "open", 0, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issues := issuesResp["items"].([]model.WikiIssue)
+	if len(issues) != 1 {
+		t.Fatalf("expected 1 published issue, got %d: %+v", len(issues), issues)
+	}
+	if len(issues[0].PageIDs) != 1 || issues[0].PageIDs[0] == "page-b1-policy" {
+		t.Fatalf("expected published issue pageId to resolve draft key, got %+v", issues[0].PageIDs)
+	}
+	if len(issues[0].FactIDs) != 1 || issues[0].FactIDs[0] == "f-b1-policy" {
+		t.Fatalf("expected published issue factId to resolve draft key, got %+v", issues[0].FactIDs)
 	}
 }

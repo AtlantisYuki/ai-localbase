@@ -5,10 +5,11 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BACKEND_DIR="$ROOT_DIR/backend"
 FRONTEND_DIR="$ROOT_DIR/frontend"
-QDRANT_URL="http://127.0.0.1:6333/collections"
-APP_AUTH_TOKEN="${APP_AUTH_TOKEN:-123}"
-BACKEND_PORT="8080"
-FRONTEND_PORT="3000"
+BACKEND_PORT="${BACKEND_PORT:-8080}"
+FRONTEND_PORT="${FRONTEND_PORT:-3000}"
+QDRANT_HTTP_PORT="${QDRANT_HTTP_PORT:-6333}"
+QDRANT_URL="${QDRANT_URL:-http://127.0.0.1:${QDRANT_HTTP_PORT}/collections}"
+APP_AUTH_TOKEN="${APP_AUTH_TOKEN:-}"
 
 BACKEND_PID=""
 FRONTEND_PID=""
@@ -16,7 +17,7 @@ FRONTEND_PID=""
 cleanup() {
   local exit_code=$?
 
-  # 收到 Ctrl+C 或任一子进程退出后，统一清理两个前台服务。
+  # 收到 Ctrl+C 或任一子进程退出后，统一清理本次脚本启动的两个前台服务。
   if [ -n "${BACKEND_PID:-}" ] && kill -0 "$BACKEND_PID" >/dev/null 2>&1; then
     kill "$BACKEND_PID" >/dev/null 2>&1 || true
   fi
@@ -28,45 +29,32 @@ cleanup() {
   exit "$exit_code"
 }
 
-kill_port_listener() {
+ensure_port_available() {
   local port="$1"
-  local pids
+  local label="$2"
+  local pids=""
 
-  # 再次运行脚本时，先清理旧的本地开发监听进程，避免端口冲突。
-  pids="$(lsof -tiTCP:"$port" -sTCP:LISTEN 2>/dev/null || true)"
-  if [ -z "$pids" ]; then
-    return 0
-  fi
-
-  echo "检测到端口 $port 已被占用，准备结束旧进程: $pids"
-  kill $pids >/dev/null 2>&1 || true
-
-  for _ in {1..10}; do
-    if ! lsof -tiTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1; then
-      return 0
+  if command -v lsof >/dev/null 2>&1; then
+    pids="$(lsof -tiTCP:"$port" -sTCP:LISTEN 2>/dev/null || true)"
+  elif command -v ss >/dev/null 2>&1; then
+    if ss -ltn "( sport = :$port )" 2>/dev/null | tail -n +2 | grep -q .; then
+      pids="occupied"
     fi
-    sleep 1
-  done
-
-  pids="$(lsof -tiTCP:"$port" -sTCP:LISTEN 2>/dev/null || true)"
-  if [ -n "$pids" ]; then
-    echo "端口 $port 上的旧进程未正常退出，执行强制结束: $pids"
-    kill -9 $pids >/dev/null 2>&1 || true
   fi
 
-  if lsof -tiTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1; then
-    echo "错误：端口 $port 仍被占用，取消启动，避免开发服务误绑到其他端口。"
-    return 1
+  if [ -n "$pids" ]; then
+    echo "错误：${label}端口 ${port} 已被占用（${pids}）。请先停止占用进程，或通过环境变量指定其他端口后重试。"
+    exit 1
   fi
 }
 
 if ! command -v go >/dev/null 2>&1; then
-  echo "错误：未检测到 Go，请先安装 Go 1.21+。"
+  echo "错误：未检测到 Go，请先安装 Go 1.25+。"
   exit 1
 fi
 
 if ! command -v npm >/dev/null 2>&1; then
-  echo "错误：未检测到 npm，请先安装 Node.js 18+。"
+  echo "错误：未检测到 npm，请先安装 Node.js 20+（推荐 22+）。"
   exit 1
 fi
 
@@ -91,7 +79,11 @@ echo "前台启动 ai-localbase 开发环境..."
 echo "后端地址： http://127.0.0.1:${BACKEND_PORT}"
 echo "MCP 接口： http://127.0.0.1:${BACKEND_PORT}/mcp"
 echo "前端地址： http://127.0.0.1:${FRONTEND_PORT}"
-echo "应用访问令牌： ${APP_AUTH_TOKEN}"
+if [ -n "$APP_AUTH_TOKEN" ]; then
+  echo "应用访问鉴权：已通过 APP_AUTH_TOKEN 启用"
+else
+  echo "应用访问鉴权：未配置 APP_AUTH_TOKEN（仅建议本机开发使用，可通过环境变量 APP_AUTH_TOKEN 启用）"
+fi
 echo "按 Ctrl+C 可同时停止后端和前端。"
 
 if ! curl -fsS "$QDRANT_URL" >/dev/null 2>&1; then
@@ -117,15 +109,15 @@ if ! curl -fsS "$QDRANT_URL" >/dev/null 2>&1; then
   done
 
   if ! curl -fsS "$QDRANT_URL" >/dev/null 2>&1; then
-    echo "错误：Qdrant 启动后仍不可达，请检查 Docker 或端口 6333。"
+    echo "错误：Qdrant 启动后仍不可达，请检查 Docker 或端口 ${QDRANT_HTTP_PORT}。"
     exit 1
   fi
 else
   echo "检测到本地 Qdrant 已启动，跳过 Docker 启动。"
 fi
 
-kill_port_listener "$BACKEND_PORT"
-kill_port_listener "$FRONTEND_PORT"
+ensure_port_available "$BACKEND_PORT" "后端"
+ensure_port_available "$FRONTEND_PORT" "前端"
 
 if [ ! -d "$FRONTEND_DIR/node_modules" ]; then
   echo "未检测到 frontend/node_modules，先执行 npm install..."
@@ -137,6 +129,7 @@ fi
 
 (
   cd "$BACKEND_DIR"
+  export PORT="$BACKEND_PORT"
   export APP_AUTH_TOKEN="$APP_AUTH_TOKEN"
   exec go run .
 ) &
@@ -144,8 +137,8 @@ BACKEND_PID=$!
 
 (
   cd "$FRONTEND_DIR"
-  # 固定开发地址，避免端口冲突时 Vite 静默跳到 3001 仍误导用户访问 3000。
-  exec npm run dev -- --host 127.0.0.1 --strictPort
+  # 固定开发地址，避免端口冲突时 Vite 静默跳到其他端口导致访问错位。
+  exec npm run dev -- --host 127.0.0.1 --port "$FRONTEND_PORT" --strictPort
 ) &
 FRONTEND_PID=$!
 

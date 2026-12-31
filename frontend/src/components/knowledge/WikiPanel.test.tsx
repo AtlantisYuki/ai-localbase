@@ -4,6 +4,7 @@ import WikiPanel, { formatWikiTime, wikiAutomationMessage, wikiFailureMessage, w
 import ExplicitRulesTab from './ExplicitRulesTab'
 import WikiFactsTab from './WikiFactsTab'
 import {
+  adjudicateWikiIssue,
   archiveExplicitRule,
   fetchExplicitRules,
   fetchWikiChanges,
@@ -205,7 +206,8 @@ describe('L1 顶层硬口径与 L2 原子事实视图', () => {
       .mockResolvedValueOnce(new Response(JSON.stringify({ knowledgeBaseId: 'kb-4', rule: { id: 'rule-1', status: 'archived' } })))
       .mockResolvedValueOnce(new Response(JSON.stringify({ items: [], total: 0, nextCursor: '', summary: {} })))
       .mockResolvedValueOnce(new Response(JSON.stringify({ fact: { id: 'fact-1', status: 'active' } })))
-      .mockResolvedValueOnce(new Response(JSON.stringify({ rule: { id: 'rule-2' }, fact: { id: 'fact-1' }, created: true }), { status: 201 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ rule: { id: 'rule-2' }, fact: { id: 'fact-1', status: 'archived', promotedRuleId: 'rule-2' }, created: true }), { status: 201 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ issue: { id: 'issue-1', status: 'resolved' }, winner: { id: 'fact-2', status: 'active' }, losers: [{ id: 'fact-1', status: 'superseded' }] })))
     vi.stubGlobal('fetch', fetchMock)
     setApiAccessToken('tok-123')
 
@@ -216,6 +218,7 @@ describe('L1 顶层硬口径与 L2 原子事实视图', () => {
     await fetchWikiFacts('kb-4', { status: 'conflict', entity: '对外接口' })
     await updateWikiFact('kb-4', 'fact-1', { status: 'active', reason: '人工确认' })
     await promoteWikiFact('kb-4', 'fact-1', { module: '对外接口', title: '编号脱敏' })
+    await adjudicateWikiIssue('kb-4', 'issue-1', { winnerFactId: 'fact-2', loserFactIds: ['fact-1'], reason: '以新版为准' })
 
     expect(fetchMock.mock.calls[0][0]).toBe('/api/knowledge-bases/kb-4/explicit-rules?status=active&module=%E5%AF%B9%E5%A4%96%E6%8E%A5%E5%8F%A3')
     expect(fetchMock.mock.calls[0][1].headers.get('Authorization')).toBe('Bearer tok-123')
@@ -230,5 +233,7 @@ describe('L1 顶层硬口径与 L2 原子事实视图', () => {
     expect(fetchMock.mock.calls[5][1].method).toBe('PATCH')
     expect(fetchMock.mock.calls[6][0]).toBe('/api/knowledge-bases/kb-4/wiki/facts/fact-1/promote')
     expect(fetchMock.mock.calls[6][1].method).toBe('POST')
+    expect(fetchMock.mock.calls[7][0]).toBe('/api/knowledge-bases/kb-4/wiki/issues/issue-1/adjudicate')
+    expect(fetchMock.mock.calls[7][1].method).toBe('POST')
   })
 })
