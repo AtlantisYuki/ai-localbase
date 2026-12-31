@@ -2628,9 +2628,6 @@ func (s *AppService) collectCandidates(knowledgeBaseIDs []string, req model.Chat
 		}
 
 		for _, item := range items {
-			if denseScore, fused := item.Payload["retrieval_dense_score"].(float64); fused {
-				item.Score = denseScore
-			}
 			chunkID := payloadString(item.Payload, "chunk_id", item.ID)
 			if _, exists := seenChunkIDs[chunkID]; exists {
 				continue
@@ -2657,7 +2654,11 @@ func (s *AppService) collectCandidates(knowledgeBaseIDs []string, req model.Chat
 					FactAttribute:    payloadString(item.Payload, "fact_attribute", ""),
 					FactSupersedesID: payloadString(item.Payload, "fact_supersedes_id", ""),
 				},
-				Score: item.Score,
+				Score:             item.Score,
+				RetrievalChannels: payloadStringSlice(item.Payload, qdrantPayloadRetrievalChannels),
+				RetrievalChannel:  payloadString(item.Payload, qdrantPayloadRetrievalChannel, ""),
+				DenseScore:        payloadFloat64(item.Payload, qdrantPayloadDenseScore),
+				RRFScore:          payloadFloat64(item.Payload, qdrantPayloadRRFScore),
 			})
 		}
 		return nil
@@ -2696,7 +2697,7 @@ func (s *AppService) collectCandidates(knowledgeBaseIDs []string, req model.Chat
 	return filterChunksByRetrievalScope(s.filterWikiChunks(results, false), retrievalScope), nil
 }
 
-// rerankCandidates 按绝对相关度剔除无关候选，混合检索使用保留的原始余弦分数。
+// rerankCandidates 按绝对相关度剔除无关候选，混合检索保留经稀疏或 RRF 证据支持的候选。
 func (s *AppService) rerankCandidates(ctx context.Context, candidates []RetrievedChunk, query string) []RetrievedChunk {
 	if len(candidates) == 0 {
 		return nil
@@ -2721,9 +2722,16 @@ func (s *AppService) rerankCandidates(ctx context.Context, candidates []Retrieve
 	filtered := ranked[:0]
 	for _, item := range ranked {
 		keywordScore := keywordCoverage(query, item.Text)
-		// 使用绝对余弦分数，不把本批最高的低分候选放大成 1。
-		if math.IsNaN(item.Score) || math.IsInf(item.Score, 0) || (item.Score < lowConfidenceTopScoreThreshold && keywordScore < 0.2) {
+		if math.IsNaN(item.Score) || math.IsInf(item.Score, 0) {
 			continue
+		}
+		hasSparseSupport := item.HasSparseSupport() && (item.Score > 0 || item.RRFScore > 0)
+		if !hasSparseSupport {
+			// 纯稠密模式继续使用绝对余弦阈值；混合检索中仅来自稠密路且原始余弦过低的噪声同样剔除。
+			denseNoise := item.RRFScore > 0 && item.DenseScore > 0 && item.DenseScore < lowConfidenceTopScoreThreshold
+			if (item.Score < lowConfidenceTopScoreThreshold || denseNoise) && keywordScore < 0.2 {
+				continue
+			}
 		}
 		vectorScore := math.Max(0, math.Min(1, item.Score))
 		item.Score = rerankVectorWeight*vectorScore + rerankKeywordWeight*keywordScore + scoreBoost(item.Text)
@@ -3313,5 +3321,57 @@ func payloadInt(payload map[string]any, key string) int {
 		return int(typed)
 	default:
 		return 0
+	}
+}
+
+func payloadFloat64(payload map[string]any, key string) float64 {
+	value, ok := payload[key]
+	if !ok {
+		return 0
+	}
+	switch typed := value.(type) {
+	case float64:
+		return typed
+	case float32:
+		return float64(typed)
+	case int:
+		return float64(typed)
+	case int64:
+		return float64(typed)
+	default:
+		return 0
+	}
+}
+
+func payloadStringSlice(payload map[string]any, key string) []string {
+	value, ok := payload[key]
+	if !ok {
+		return nil
+	}
+	switch typed := value.(type) {
+	case []string:
+		if len(typed) == 0 {
+			return nil
+		}
+		out := make([]string, len(typed))
+		copy(out, typed)
+		return out
+	case []any:
+		if len(typed) == 0 {
+			return nil
+		}
+		out := make([]string, 0, len(typed))
+		for _, item := range typed {
+			text := strings.TrimSpace(fmt.Sprint(item))
+			if text != "" && text != "<nil>" {
+				out = append(out, text)
+			}
+		}
+		if len(out) == 0 {
+			return nil
+		}
+		return out
+	default:
+		return nil
 	}
 }

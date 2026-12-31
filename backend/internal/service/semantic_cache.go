@@ -214,5 +214,12 @@ func cloneRetrievedChunks(chunks []RetrievedChunk) []RetrievedChunk {
 	}
 	out := make([]RetrievedChunk, len(chunks))
 	copy(out, chunks)
+	for i := range out {
+		if len(out[i].RetrievalChannels) > 0 {
+			channels := make([]string, len(out[i].RetrievalChannels))
+			copy(channels, out[i].RetrievalChannels)
+			out[i].RetrievalChannels = channels
+		}
+	}
 	return out
 }

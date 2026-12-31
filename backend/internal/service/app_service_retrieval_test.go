@@ -2,7 +2,10 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -397,5 +400,261 @@ func TestThreeTierRetrievalPolicyAndQdrantFilters(t *testing.T) {
 	}
 	if factCount != 2 || wikiCount != 1 || sourceCount < 3 {
 		t.Fatalf("expected balanced 3-tier mix (fact=2, wiki=1, source>=3), got fact=%d wiki=%d source=%d", factCount, wikiCount, sourceCount)
+	}
+}
+
+func TestHybridCollectCandidatesAndRerankPreservesSparseOnlyHit(t *testing.T) {
+	query := "生产环境网关集群限流配置异常排查手册 ERR_9042"
+	sparseText := "错误码 ERR_9042 表示下游证书握手超时。"
+	if kw := keywordCoverage(query, sparseText); kw >= 0.2 {
+		t.Fatalf("test setup requires keywordCoverage < 0.2, got %f", kw)
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			writeQdrantNamedCollectionInfo(t, w, 3, "Cosine", true)
+			return
+		}
+		var body qdrantQueryRequest
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatalf("decode query request: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if body.Using == qdrantSparseVectorName {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"result": map[string]any{
+					"points": []map[string]any{{
+						"id":    "chunk-sparse",
+						"score": 9.4,
+						"payload": map[string]any{
+							"chunk_id":          "chunk-sparse",
+							"document_id":       "doc-sparse",
+							"document_name":     "errors.md",
+							"knowledge_base_id": "kb-1",
+							"text":              sparseText,
+						},
+					}},
+				},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"result": map[string]any{
+				"points": []map[string]any{{
+					"id":    "chunk-dense",
+					"score": 0.72,
+					"payload": map[string]any{
+						"chunk_id":          "chunk-dense",
+						"document_id":       "doc-dense",
+						"document_name":     "gateway.md",
+						"knowledge_base_id": "kb-1",
+						"text":              "生产环境网关集群限流配置说明文档。",
+					},
+				}},
+			},
+		})
+	}))
+	t.Cleanup(server.Close)
+
+	cfg := model.ServerConfig{
+		QdrantURL:        server.URL,
+		QdrantVectorSize: 3,
+		QdrantDistance:   "Cosine",
+	}
+	service := NewAppService(NewQdrantService(cfg), nil, nil, cfg)
+	defer service.Close()
+
+	candidates, err := service.collectCandidates(
+		[]string{"kb-1"},
+		model.ChatCompletionRequest{KnowledgeBaseID: "kb-1"},
+		[]float64{1, 0, 0},
+		5,
+		true,
+		query,
+	)
+	if err != nil {
+		t.Fatalf("collectCandidates hybrid: %v", err)
+	}
+
+	var sparseCandidate *RetrievedChunk
+	for i := range candidates {
+		if candidates[i].ID == "chunk-sparse" {
+			sparseCandidate = &candidates[i]
+			break
+		}
+	}
+	if sparseCandidate == nil {
+		t.Fatalf("expected sparse-only candidate to be collected, got %+v", candidates)
+	}
+	if sparseCandidate.Score <= 0 {
+		t.Fatalf("expected non-zero calibrated hybrid score for sparse-only hit, got %f", sparseCandidate.Score)
+	}
+	if !sparseCandidate.HasSparseSupport() || sparseCandidate.RetrievalChannel != qdrantSparseVectorName {
+		t.Fatalf("expected sparse channel metadata on RetrievedChunk, got %+v", *sparseCandidate)
+	}
+	if sparseCandidate.DenseScore != 0 || sparseCandidate.RRFScore <= 0 {
+		t.Fatalf("expected DenseScore=0 and RRFScore>0, got %+v", *sparseCandidate)
+	}
+
+	ranked := service.rerankCandidates(context.Background(), candidates, query)
+	foundSparse := false
+	for _, item := range ranked {
+		if item.ID == "chunk-sparse" {
+			foundSparse = true
+			if item.Score <= lowConfidenceTopScoreThreshold {
+				t.Fatalf("expected surviving sparse-only hit to retain calibrated score > %f, got %f", lowConfidenceTopScoreThreshold, item.Score)
+			}
+		}
+	}
+	if !foundSparse {
+		t.Fatalf("expected sparse-only hit to survive rerankCandidates despite low keywordCoverage, got %+v", ranked)
+	}
+}
+
+func TestHybridDualChannelOutranksEquivalentDenseOnlyHit(t *testing.T) {
+	query := "开放平台鉴权"
+	sharedText := "开放平台鉴权规范与签名校验流程说明。"
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			writeQdrantNamedCollectionInfo(t, w, 3, "Cosine", true)
+			return
+		}
+		var body qdrantQueryRequest
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatalf("decode query request: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if body.Using == qdrantSparseVectorName {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"result": map[string]any{
+					"points": []map[string]any{{
+						"id":    "chunk-both",
+						"score": 8.0,
+						"payload": map[string]any{
+							"chunk_id":          "chunk-both",
+							"document_id":       "doc-both",
+							"document_name":     "both.md",
+							"knowledge_base_id": "kb-1",
+							"text":              sharedText,
+						},
+					}},
+				},
+			})
+			return
+		}
+		// 两个候选在稠密路具有相同余弦分数，且 dense-only 排在前面。
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"result": map[string]any{
+				"points": []map[string]any{
+					{
+						"id":    "chunk-dense-only",
+						"score": 0.78,
+						"payload": map[string]any{
+							"chunk_id":          "chunk-dense-only",
+							"document_id":       "doc-dense",
+							"document_name":     "dense.md",
+							"knowledge_base_id": "kb-1",
+							"text":              sharedText,
+						},
+					},
+					{
+						"id":    "chunk-both",
+						"score": 0.78,
+						"payload": map[string]any{
+							"chunk_id":          "chunk-both",
+							"document_id":       "doc-both",
+							"document_name":     "both.md",
+							"knowledge_base_id": "kb-1",
+							"text":              sharedText,
+						},
+					},
+				},
+			},
+		})
+	}))
+	t.Cleanup(server.Close)
+
+	cfg := model.ServerConfig{
+		QdrantURL:        server.URL,
+		QdrantVectorSize: 3,
+		QdrantDistance:   "Cosine",
+	}
+	service := NewAppService(NewQdrantService(cfg), nil, nil, cfg)
+	defer service.Close()
+
+	candidates, err := service.collectCandidates(
+		[]string{"kb-1"},
+		model.ChatCompletionRequest{KnowledgeBaseID: "kb-1"},
+		[]float64{1, 0, 0},
+		5,
+		true,
+		query,
+	)
+	if err != nil {
+		t.Fatalf("collectCandidates hybrid: %v", err)
+	}
+	ranked := service.rerankCandidates(context.Background(), candidates, query)
+	if len(ranked) != 2 {
+		t.Fatalf("expected 2 ranked candidates, got %d", len(ranked))
+	}
+	if ranked[0].ID != "chunk-both" {
+		t.Fatalf("expected dual-channel chunk to outrank dense-only chunk, got %+v", ranked)
+	}
+	if ranked[0].Score <= ranked[1].Score {
+		t.Fatalf("expected dual-channel score (%f) > dense-only score (%f)", ranked[0].Score, ranked[1].Score)
+	}
+}
+
+func TestDenseOnlyModePreservesLowConfidenceFiltering(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			writeQdrantNamedCollectionInfo(t, w, 3, "Cosine", true)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"result": map[string]any{
+				"points": []map[string]any{{
+					"id":    "chunk-low",
+					"score": 0.12,
+					"payload": map[string]any{
+						"chunk_id":          "chunk-low",
+						"document_id":       "doc-low",
+						"document_name":     "unrelated.md",
+						"knowledge_base_id": "kb-1",
+						"text":              "完全无关的会议纪要记录内容。",
+					},
+				}},
+			},
+		})
+	}))
+	t.Cleanup(server.Close)
+
+	cfg := model.ServerConfig{
+		QdrantURL:        server.URL,
+		QdrantVectorSize: 3,
+		QdrantDistance:   "Cosine",
+	}
+	service := NewAppService(NewQdrantService(cfg), nil, nil, cfg)
+	defer service.Close()
+
+	candidates, err := service.collectCandidates(
+		[]string{"kb-1"},
+		model.ChatCompletionRequest{KnowledgeBaseID: "kb-1"},
+		[]float64{1, 0, 0},
+		5,
+		false,
+		"数据库连接池参数",
+	)
+	if err != nil {
+		t.Fatalf("collectCandidates dense-only: %v", err)
+	}
+	if len(candidates) != 1 {
+		t.Fatalf("expected 1 dense-only candidate before rerank, got %d", len(candidates))
+	}
+	ranked := service.rerankCandidates(context.Background(), candidates, "数据库连接池参数")
+	if len(ranked) != 0 {
+		t.Fatalf("expected low-confidence dense-only hit to be dropped, got %+v", ranked)
 	}
 }

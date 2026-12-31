@@ -563,6 +563,57 @@ func TestBuildSparseVector(t *testing.T) {
 	}
 }
 
+func TestBuildSparseVectorCJKBigramStopwordsAndSublinearTF(t *testing.T) {
+	tokens := splitSparseTokens("请问关于知识库的检索架构是什么 ERR_404")
+	if !slices.Contains(tokens, "知识") || !slices.Contains(tokens, "识库") || !slices.Contains(tokens, "检索") || !slices.Contains(tokens, "架构") {
+		t.Fatalf("expected CJK bigrams to be emitted, got %v", tokens)
+	}
+	if !slices.Contains(tokens, "err_404") {
+		t.Fatalf("expected lowercased alphanumeric token err_404, got %v", tokens)
+	}
+	for _, forbidden := range []string{"的", "是", "请问", "关于", "什么", "库的", "的检"} {
+		if slices.Contains(tokens, forbidden) {
+			t.Fatalf("expected stopword or cross-stopword bigram %q to be stripped, got %v", forbidden, tokens)
+		}
+	}
+
+	if empty := BuildSparseVector("的了是在和"); len(empty.Indices) != 0 {
+		t.Fatalf("expected stopword-only input to produce empty sparse vector, got %+v", empty)
+	}
+
+	// 验证 bigram 权重高于单字且重复词使用次线性 TF（1 + ln(tf)）。
+	vec := BuildSparseVector("架构 架构 架构 架构 检索")
+	lookup := make(map[uint32]float32, len(vec.Indices))
+	for i, idx := range vec.Indices {
+		lookup[idx] = vec.Values[i]
+	}
+
+	hashToken := func(token string) uint32 {
+		v := BuildSparseVector(token)
+		// 对双字词取权重最高的 bigram 索引；对单字取唯一索引。
+		bestIdx := v.Indices[0]
+		bestVal := v.Values[0]
+		for i, val := range v.Values {
+			if val > bestVal {
+				bestVal = val
+				bestIdx = v.Indices[i]
+			}
+		}
+		return bestIdx
+	}
+
+	repeatedBigram := lookup[hashToken("架构")]
+	singleBigram := lookup[hashToken("检索")]
+	singleChar := lookup[hashToken("检")]
+	if singleBigram <= singleChar {
+		t.Fatalf("expected bigram weight (%f) > single-char weight (%f)", singleBigram, singleChar)
+	}
+	ratio := repeatedBigram / singleBigram
+	if ratio <= 1.5 || ratio >= 3.5 {
+		t.Fatalf("expected sublinear TF ratio for 4x term to be around 1+ln(4)=2.386, got %f (4x=%f, 1x=%f)", ratio, repeatedBigram, singleBigram)
+	}
+}
+
 func TestRRFFusion(t *testing.T) {
 	dense := []SearchResult{
 		{ID: "a", Score: 0.9},
