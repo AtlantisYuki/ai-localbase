@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -200,6 +201,7 @@ func (s *AppService) RebuildQdrantIndexFromUploads(ctx context.Context, req Rebu
 			return RebuildQdrantIndexResult{}, discoverErr
 		}
 		filesByKB = map[string][]string{targetKBID: files}
+		assignKnownRebuildFiles(filesByKB, previousKBs, []string{targetKBID})
 		discoveredCount = len(files)
 		targetKBIDs = []string{targetKBID}
 	} else {
@@ -218,9 +220,12 @@ func (s *AppService) RebuildQdrantIndexFromUploads(ctx context.Context, req Rebu
 		filesByKB = groupUploadFilesByKnowledgeBase(uploadDir, files, sanitizedToKBID)
 
 		kbIDSet := map[string]struct{}{}
+		previousIDs := make([]string, 0, len(previousKBs))
 		for id := range previousKBs {
 			kbIDSet[id] = struct{}{}
+			previousIDs = append(previousIDs, id)
 		}
+		assignKnownRebuildFiles(filesByKB, previousKBs, previousIDs)
 		for id := range filesByKB {
 			kbIDSet[id] = struct{}{}
 		}
@@ -251,7 +256,7 @@ func (s *AppService) RebuildQdrantIndexFromUploads(ctx context.Context, req Rebu
 			}
 		}
 	}
-	nextDocSequence := 1
+	nextDocSequence := nextRebuildDocumentSequence(previousKBs)
 
 	for _, id := range targetKBIDs {
 		if err := s.qdrant.EnsureCollection(ctx, id); err != nil {
@@ -267,6 +272,7 @@ func (s *AppService) RebuildQdrantIndexFromUploads(ctx context.Context, req Rebu
 		documents, skipped := s.rebuildDocumentsFromFiles(ctx, id, filesByKB[id], docLookup, usedDocIDs, &nextDocSequence)
 		allSkipped = append(allSkipped, skipped...)
 		totalIndexed += len(documents)
+		documents = append(documents, carryOverRebuildDocuments(previousKBs[id].Documents, documents, skipped)...)
 
 		nameOverride := ""
 		if scopedRebuild || id == defaultRebuildKnowledgeBaseID {
@@ -311,6 +317,18 @@ func (s *AppService) RebuildQdrantIndexFromUploads(ctx context.Context, req Rebu
 		return RebuildQdrantIndexResult{}, wrappedErr
 	}
 
+	indexedPages, derivedSkipped := s.reindexDerivedKnowledge(targetKBIDs)
+	result.IndexedDocuments += indexedPages
+	allSkipped = append(allSkipped, derivedSkipped...)
+	result.SkippedFiles = allSkipped
+	s.state.Mu.RLock()
+	latestKBs := cloneKnowledgeBases(s.state.KnowledgeBases)
+	s.state.Mu.RUnlock()
+	for i, kb := range rebuiltList {
+		rebuiltList[i] = latestKBs[kb.ID]
+	}
+	result.KnowledgeBase = selectPrimaryRebuiltKnowledgeBase(rebuiltList, targetKBID)
+
 	status := model.OperationStatusSuccess
 	if len(allSkipped) > 0 {
 		status = model.OperationStatusPartialSuccess
@@ -320,6 +338,124 @@ func (s *AppService) RebuildQdrantIndexFromUploads(ctx context.Context, req Rebu
 		"discoveredFiles": discoveredCount,
 	})
 	return result, nil
+}
+
+// assignKnownRebuildFiles 以重建前的登记为准分配文件：已登记的文件只归原知识库，
+// 避免旧版直接存放在 uploads 根目录的资料被误迁到 kb-0；未登记的文件仍按目录归属。
+func assignKnownRebuildFiles(filesByKB map[string][]string, previous map[string]model.KnowledgeBase, targetKBIDs []string) {
+	known := map[string]struct{}{}
+	for _, kb := range previous {
+		for _, doc := range kb.Documents {
+			for _, key := range append(rebuildPathKeys(doc.Path), rebuildPathKeys(doc.MarkdownPath)...) {
+				known[key] = struct{}{}
+			}
+		}
+	}
+	for id, files := range filesByKB {
+		unregistered := make([]string, 0, len(files))
+		for _, path := range files {
+			registered := false
+			for _, key := range rebuildPathKeys(path) {
+				if _, ok := known[key]; ok {
+					registered = true
+				}
+			}
+			if !registered {
+				unregistered = append(unregistered, path)
+			}
+		}
+		if len(unregistered) == 0 {
+			delete(filesByKB, id)
+			continue
+		}
+		filesByKB[id] = unregistered
+	}
+	for _, id := range targetKBIDs {
+		for _, doc := range previous[id].Documents {
+			if doc.Wiki == nil && strings.TrimSpace(doc.Path) != "" {
+				filesByKB[id] = append(filesByKB[id], doc.Path)
+			}
+		}
+		sort.Strings(filesByKB[id])
+	}
+}
+
+// nextRebuildDocumentSequence 让新登记的文件从已有最大编号之后取号，不占用其他文档的 ID，避免知识页引用错位。
+func nextRebuildDocumentSequence(previous map[string]model.KnowledgeBase) int {
+	next := 1
+	for _, kb := range previous {
+		for _, doc := range kb.Documents {
+			if sequence, err := strconv.Atoi(strings.TrimPrefix(doc.ID, "doc-")); err == nil && sequence >= next {
+				next = sequence + 1
+			}
+		}
+	}
+	return next
+}
+
+// carryOverRebuildDocuments 保留本次没有重建出来的文档：知识页等待重新索引，失败的原始资料标记原因，都不能从知识库消失。
+func carryOverRebuildDocuments(previous, rebuilt []model.Document, skipped []RebuildSkippedFile) []model.Document {
+	done := make(map[string]struct{}, len(rebuilt))
+	for _, doc := range rebuilt {
+		done[doc.ID] = struct{}{}
+	}
+	reasons := make(map[string]string, len(skipped))
+	for _, item := range skipped {
+		reasons[item.Path] = item.Reason
+	}
+	carried := make([]model.Document, 0)
+	for _, doc := range previous {
+		if _, ok := done[doc.ID]; ok {
+			continue
+		}
+		doc.IndexGeneration, doc.ChunkCount, doc.IndexedAt = "", 0, ""
+		if doc.Wiki != nil {
+			page := *doc.Wiki
+			page.IndexedRevision = 0
+			doc.Wiki, doc.Status = &page, "processing"
+		} else {
+			doc.Status, doc.IndexErrorCode = "failed", "index_failed"
+			doc.IndexError = reasons[doc.Path]
+			if doc.IndexError == "" {
+				doc.IndexError = "source file is unavailable"
+			}
+		}
+		carried = append(carried, doc)
+	}
+	return carried
+}
+
+// reindexDerivedKnowledge 集合清空后重新写入知识页与原子事实的向量；单条失败记入跳过列表，不中断其余内容。
+func (s *AppService) reindexDerivedKnowledge(kbIDs []string) (int, []RebuildSkippedFile) {
+	indexed := 0
+	skipped := make([]RebuildSkippedFile, 0)
+	for _, kbID := range kbIDs {
+		s.state.Mu.RLock()
+		kb := cloneKnowledgeBases(map[string]model.KnowledgeBase{kbID: s.state.KnowledgeBases[kbID]})[kbID]
+		s.state.Mu.RUnlock()
+		for _, doc := range kb.Documents {
+			if doc.Wiki == nil {
+				continue
+			}
+			if _, err := s.indexWikiPage(kbID, doc.ID); err != nil {
+				skipped = append(skipped, RebuildSkippedFile{Path: doc.Path, Reason: "index wiki page: " + err.Error()})
+				continue
+			}
+			indexed++
+		}
+		if kb.Wiki == nil {
+			continue
+		}
+		for _, fact := range kb.Wiki.Facts {
+			if !wikiFactUsable(kb, fact) {
+				continue
+			}
+			if err := s.syncSingleWikiFactIndex(kbID, fact.ID); err != nil {
+				skipped = append(skipped, RebuildSkippedFile{Path: fact.ID, Reason: "index wiki fact: " + err.Error()})
+			}
+		}
+	}
+	return indexed, skipped
 }
 
 func buildRebuiltKnowledgeBase(kbID string, nameOverride string, previous model.KnowledgeBase, documents []model.Document) model.KnowledgeBase {
@@ -509,6 +645,8 @@ func (s *AppService) rebuildDocumentFromFile(
 		ContentPreview:  util.BuildContentPreviewFromText(content),
 		ContentChecksum: checksum,
 		IndexGeneration: generation,
+		Kind:            prevDoc.Kind,
+		SourceRevisions: prevDoc.SourceRevisions,
 	}
 
 	markdownPath, err := s.writeMarkdownArchive(document, content)

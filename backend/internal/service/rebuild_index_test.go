@@ -752,3 +752,64 @@ func assertRebuildStringSlicesEqual(t *testing.T, expected, actual []string) {
 		}
 	}
 }
+
+// TestRebuildQdrantIndexKeepsRegisteredKnowledge 验证完整重建后：根目录旧资料留在原知识库，知识页与事实仍可检索，
+// 失败的资料保留登记，未登记文件不占用已有文档 ID。
+func TestRebuildQdrantIndexKeepsRegisteredKnowledge(t *testing.T) {
+	env := newRebuildTestEnv(t, "test_kb_")
+	body := strings.Repeat("退款期限为七天。", 20)
+	rootFile := filepath.Join(env.uploadDir, "1776757219680994827_refund.md")
+	orphanFile := util.BuildKnowledgeBaseUploadPath(env.uploadDir, "kb-4", "a_unregistered.md")
+	pageFile := filepath.Join(env.uploadDir, "wiki", "kb-4", "pages", "wiki-1", "1.md")
+	writeRebuildTestFile(t, rootFile, body)
+	writeRebuildTestFile(t, orphanFile, strings.Repeat("未登记的资料。", 20))
+	writeRebuildTestFile(t, pageFile, "# 退款\n\n"+body)
+	ref := model.WikiSourceRef{DocumentID: "doc-1", Checksum: hashDocumentContent(body), Quote: "退款期限为七天。"}
+	revisions := []model.SourceRevision{{Checksum: ref.Checksum, SnapshotPath: "snapshot.md"}}
+
+	env.service.state.Mu.Lock()
+	env.service.state.KnowledgeBases = map[string]model.KnowledgeBase{"kb-4": {
+		ID: "kb-4", Name: "人资",
+		Documents: []model.Document{
+			{ID: "doc-1", KnowledgeBaseID: "kb-4", Name: "退款.md", Path: rootFile, Kind: "source", ContentChecksum: ref.Checksum, SourceRevisions: revisions},
+			{ID: "doc-2", KnowledgeBaseID: "kb-4", Name: "丢失.md", Path: filepath.Join(env.uploadDir, "kb-4", "missing.md")},
+			{ID: "wiki-1", KnowledgeBaseID: "kb-4", Name: "退款", Path: pageFile, Kind: "wiki", Wiki: &model.WikiPageMetadata{
+				PageID: "wiki-1", PageType: "topic", Revision: 1, IndexedRevision: 1, Freshness: "fresh", SourceRefs: []model.WikiSourceRef{ref},
+				History: []model.WikiRevision{{Revision: 1, Path: pageFile, Title: "退款"}},
+			}},
+		},
+		Wiki: &model.WikiState{Enabled: true, RulesVersion: defaultWikiRulesVersion, PendingSources: map[string]string{}, Facts: []model.WikiFact{{
+			ID: "fact-1", Entity: "退款", Attribute: "期限", Statement: "七天", Status: WikiFactStatusActive, Freshness: "fresh", SourceRefs: []model.WikiSourceRef{ref},
+		}}},
+	}}
+	env.service.state.Mu.Unlock()
+
+	result, err := env.service.RebuildQdrantIndexFromUploads(context.Background(), RebuildQdrantIndexRequest{Confirm: true})
+	if err != nil {
+		t.Fatalf("rebuild: %v", err)
+	}
+	if len(result.KnowledgeBases) != 1 || result.KnowledgeBase.ID != "kb-4" {
+		t.Fatalf("expected registered root file to stay in kb-4, got %#v", result.KnowledgeBases)
+	}
+	docs := map[string]model.Document{}
+	for _, doc := range result.KnowledgeBase.Documents {
+		docs[doc.ID] = doc
+	}
+	if len(docs) != 4 || docs["doc-3"].Path != orphanFile {
+		t.Fatalf("expected 3 registered documents plus doc-3, got %#v", docs)
+	}
+	if doc := docs["doc-1"]; doc.Status != "indexed" || doc.Name != "退款.md" || len(doc.SourceRevisions) != 1 || doc.Kind != "source" {
+		t.Fatalf("unexpected rebuilt source: %#v", doc)
+	}
+	if doc := docs["doc-2"]; doc.Status != "failed" || doc.IndexError == "" || len(result.SkippedFiles) != 1 {
+		t.Fatalf("expected missing source to be kept as failed, got %#v skipped=%#v", doc, result.SkippedFiles)
+	}
+	page := docs["wiki-1"]
+	if page.Wiki == nil || page.Wiki.IndexedRevision != 1 || env.qdrantMock.pointCount("test_kb_kb-4", "wiki-1", page.IndexGeneration) == 0 {
+		t.Fatalf("expected wiki page to be reindexed, got %#v", page)
+	}
+	fact := result.KnowledgeBase.Wiki.Facts[0]
+	if fact.IndexGeneration == "" || env.qdrantMock.pointCount("test_kb_kb-4", "fact-1", fact.IndexGeneration) == 0 {
+		t.Fatalf("expected fact to be reindexed, got %#v", fact)
+	}
+}
