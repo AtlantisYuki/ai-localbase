@@ -171,6 +171,171 @@ func TestQdrantUpsertUsesNamedDenseAndSparseVectors(t *testing.T) {
 	}
 }
 
+func TestQdrantUpsertLazilyCreatesMissingCollection(t *testing.T) {
+	var collectionCreated bool
+	var createdSize float64
+	var upsertCalled bool
+	var upsertWait string
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/collections/kb_kb-1":
+			if !collectionCreated {
+				http.NotFound(w, r)
+				return
+			}
+			writeQdrantNamedCollectionInfo(t, w, 768, "Cosine", true)
+		case r.Method == http.MethodPut && r.URL.Path == "/collections/kb_kb-1":
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Fatalf("decode create collection request: %v", err)
+			}
+			vectors := body["vectors"].(map[string]any)
+			dense := vectors["dense"].(map[string]any)
+			createdSize = dense["size"].(float64)
+			collectionCreated = true
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPut && r.URL.Path == "/collections/kb_kb-1/points":
+			upsertCalled = true
+			upsertWait = r.URL.Query().Get("wait")
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	qdrant := NewQdrantService(model.ServerConfig{
+		QdrantURL:              server.URL,
+		QdrantCollectionPrefix: "kb_",
+		QdrantVectorSize:       768,
+		QdrantDistance:         "Cosine",
+	})
+
+	err := qdrant.UpsertPoints(context.Background(), "kb-1", []QdrantPoint{{
+		ID:           "point-1",
+		Vector:       make([]float64, 768),
+		SparseVector: SparseVector{Indices: []uint32{1}, Values: []float32{1}},
+	}})
+	if err != nil {
+		t.Fatalf("expected lazy collection creation and upsert to succeed, got %v", err)
+	}
+	if !collectionCreated {
+		t.Fatal("expected missing collection to be created via PUT /collections/kb_kb-1")
+	}
+	if createdSize != 768 {
+		t.Fatalf("expected created collection vector size 768, got %v", createdSize)
+	}
+	if !upsertCalled || upsertWait != "true" {
+		t.Fatalf("expected points upsert with wait=true, got called=%v wait=%q", upsertCalled, upsertWait)
+	}
+}
+
+func TestQdrantUpsertRejectsSchemaMismatchWithoutDeletingCollection(t *testing.T) {
+	var deleteCalled bool
+	var putCalled bool
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/collections/kb_kb-1":
+			writeQdrantNamedCollectionInfo(t, w, 1024, "Cosine", true)
+		case r.Method == http.MethodDelete:
+			deleteCalled = true
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPut:
+			putCalled = true
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	qdrant := NewQdrantService(model.ServerConfig{
+		QdrantURL:              server.URL,
+		QdrantCollectionPrefix: "kb_",
+		QdrantVectorSize:       768,
+		QdrantDistance:         "Cosine",
+	})
+
+	err := qdrant.UpsertPoints(context.Background(), "kb-1", []QdrantPoint{{
+		ID:     "point-1",
+		Vector: make([]float64, 768),
+	}})
+	if err == nil {
+		t.Fatal("expected schema mismatch error on UpsertPoints")
+	}
+	if !strings.Contains(err.Error(), "qdrant collection schema mismatch") {
+		t.Fatalf("expected schema mismatch error, got %v", err)
+	}
+	if deleteCalled {
+		t.Fatal("must not delete existing collection on schema mismatch")
+	}
+	if putCalled {
+		t.Fatal("must not recreate collection or upsert points on schema mismatch")
+	}
+}
+
+func TestQdrantDeletePointsByDocumentIDWaitsForCompletion(t *testing.T) {
+	var called bool
+	var waitParam string
+	var requestBody map[string]any
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/collections/kb_kb-1/points/delete" {
+			called = true
+			waitParam = r.URL.Query().Get("wait")
+			if err := json.NewDecoder(r.Body).Decode(&requestBody); err != nil {
+				t.Fatalf("decode delete request: %v", err)
+			}
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(server.Close)
+
+	qdrant := newQdrantTestService(server.URL)
+	if err := qdrant.DeletePointsByDocumentID(context.Background(), "kb-1", "doc-1"); err != nil {
+		t.Fatalf("delete points by document id: %v", err)
+	}
+	if !called {
+		t.Fatal("expected POST /collections/kb_kb-1/points/delete to be called")
+	}
+	if waitParam != "true" {
+		t.Fatalf("expected wait=true query parameter, got %q", waitParam)
+	}
+	filter, ok := requestBody["filter"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected filter payload, got %#v", requestBody)
+	}
+	must, ok := filter["must"].([]any)
+	if !ok || len(must) != 1 {
+		t.Fatalf("expected single must condition, got %#v", filter)
+	}
+}
+
+func TestQdrantDeletePointsByDocumentIDIgnoresNotFound(t *testing.T) {
+	var waitParam string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/collections/kb_kb-1/points/delete" {
+			waitParam = r.URL.Query().Get("wait")
+			http.Error(w, "collection not found", http.StatusNotFound)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(server.Close)
+
+	qdrant := newQdrantTestService(server.URL)
+	if err := qdrant.DeletePointsByDocumentID(context.Background(), "kb-1", "doc-1"); err != nil {
+		t.Fatalf("expected 404 on missing collection to return nil, got %v", err)
+	}
+	if waitParam != "true" {
+		t.Fatalf("expected wait=true query parameter, got %q", waitParam)
+	}
+}
+
 func TestQdrantSearchFallsBackToLegacyOnlyForCompatibilityError(t *testing.T) {
 	var legacySearchCalled bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

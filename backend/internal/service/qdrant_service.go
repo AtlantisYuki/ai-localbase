@@ -384,6 +384,12 @@ func (s *QdrantService) UpsertPoints(ctx context.Context, knowledgeBaseID string
 
 	collectionName := s.CollectionName(knowledgeBaseID)
 	schema, err := s.getCollectionSchema(ctx, collectionName)
+	if err != nil && isQdrantNotFound(err) {
+		if ensureErr := s.EnsureCollection(ctx, knowledgeBaseID); ensureErr != nil {
+			return fmt.Errorf("ensure qdrant collection: %w", ensureErr)
+		}
+		schema, err = s.getCollectionSchema(ctx, collectionName)
+	}
 	if err != nil {
 		return fmt.Errorf("read qdrant collection schema: %w", err)
 	}
@@ -469,9 +475,12 @@ func (s *QdrantService) DeletePointsByDocumentID(ctx context.Context, knowledgeB
 	_, err := s.doJSON(
 		ctx,
 		http.MethodPost,
-		"/collections/"+url.PathEscape(s.CollectionName(knowledgeBaseID))+"/points/delete",
+		"/collections/"+url.PathEscape(s.CollectionName(knowledgeBaseID))+"/points/delete?wait=true",
 		qdrantPointDeleteRequest{Filter: filter},
 	)
+	if err != nil && isQdrantNotFound(err) {
+		return nil
+	}
 	return err
 }
 

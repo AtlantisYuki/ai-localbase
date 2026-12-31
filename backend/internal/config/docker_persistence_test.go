@@ -53,16 +53,26 @@ func TestDockerDefaultsUseConsistentQdrantVectorSize(t *testing.T) {
 		file string
 		text string
 	}{
-		{file: "docker-compose.yml", text: `QDRANT_VECTOR_SIZE: "${QDRANT_VECTOR_SIZE:-1024}"`},
-		{file: "docker-compose.app.yml", text: `QDRANT_VECTOR_SIZE: "${QDRANT_VECTOR_SIZE:-1024}"`},
-		{file: "docker-compose.prod.yml", text: `QDRANT_VECTOR_SIZE=${QDRANT_VECTOR_SIZE:-1024}`},
-		{file: ".env.example", text: "QDRANT_VECTOR_SIZE=1024"},
+		{file: "docker-compose.yml", text: `QDRANT_VECTOR_SIZE: "${QDRANT_VECTOR_SIZE:-768}"`},
+		{file: "docker-compose.app.yml", text: `QDRANT_VECTOR_SIZE: "${QDRANT_VECTOR_SIZE:-768}"`},
+		{file: "docker-compose.prod.yml", text: `QDRANT_VECTOR_SIZE=${QDRANT_VECTOR_SIZE:-768}`},
+		{file: ".env.example", text: "QDRANT_VECTOR_SIZE=768"},
 	}
 	for _, item := range expected {
 		content := readProjectFile(t, item.file)
 		if !strings.Contains(content, item.text) {
 			t.Fatalf("%s missing consistent Qdrant vector size default %q", item.file, item.text)
 		}
+	}
+
+	t.Setenv("QDRANT_VECTOR_SIZE", "")
+	if got := LoadServerConfig().QdrantVectorSize; got != 768 {
+		t.Fatalf("expected default LoadServerConfig().QdrantVectorSize to be 768, got %d", got)
+	}
+
+	t.Setenv("QDRANT_VECTOR_SIZE", "1024")
+	if got := LoadServerConfig().QdrantVectorSize; got != 1024 {
+		t.Fatalf("expected explicit QDRANT_VECTOR_SIZE override 1024, got %d", got)
 	}
 }
 
