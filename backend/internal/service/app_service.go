@@ -2011,11 +2011,6 @@ func (s *AppService) SetReranker(reranker SemanticReranker) {
 
 func (s *AppService) SetQueryRewriter(rewriter QueryRewriter) {
 	s.queryRewriter = rewriter
-	if setter, ok := rewriter.(interface {
-		SetChatConfigProvider(func() model.ChatModelConfig)
-	}); ok {
-		setter.SetChatConfigProvider(s.currentChatConfig)
-	}
 }
 
 func (s *AppService) SetSemanticCache(cache *SemanticCache) {
@@ -2139,28 +2134,25 @@ func (s *AppService) retrieveRelevantChunks(req model.ChatCompletionRequest, que
 	req.RetrievalScope = retrievalScope
 	singleDocument := strings.TrimSpace(req.DocumentID) != ""
 	params := resolveRetrievalParams(req)
+	useHybrid := s.shouldUseHybridSearch(req)
+	embeddingConfig := s.resolveEmbeddingConfig(req)
 	ctx := context.Background()
+
+	// 当前问题由向量相似度匹配；只有改写需要的前序历史才进入范围键并复用于查询改写。
+	var rewriteHistory []string
+	if s.queryRewriter != nil {
+		rewriteHistory = priorConversationHistory(req.Messages, 3)
+	}
 
 	var queryEmbedding []float32
 	// 范围、排序参数、模型及对话历史共同决定检索结果，不能只凭问题向量复用。
 	cacheScope := ""
 	if s.semanticCache != nil {
-		// 当前问题由向量相似度匹配；只有改写需要的前序历史才进入范围键。
-		var cacheHistory []string
-		if s.queryRewriter != nil {
-			for index := len(req.Messages) - 1; index >= 0; index-- {
-				if req.Messages[index].Role == "user" {
-					cacheHistory = recentConversationHistory(req.Messages[:index], 3)
-					break
-				}
-			}
-		}
-		embeddingConfig := s.resolveEmbeddingConfig(req)
 		cacheScope = fmt.Sprintf("%d|%q|%q|%q|%v|%t|%t|%q|%q|%q|%q",
-			s.retrievalRevision.Load(), knowledgeBaseIDs, req.DocumentID, retrievalScope, params, s.shouldUseHybridSearch(req), s.queryRewriter != nil,
-			embeddingConfig.Provider, embeddingConfig.BaseURL, embeddingConfig.Model, cacheHistory)
+			s.retrievalRevision.Load(), knowledgeBaseIDs, req.DocumentID, retrievalScope, params, useHybrid, s.queryRewriter != nil,
+			embeddingConfig.Provider, embeddingConfig.BaseURL, embeddingConfig.Model, rewriteHistory)
 		if len(queryVector) == 0 {
-			vectors, err := s.rag.EmbedTexts(ctx, s.resolveEmbeddingConfig(req), []string{query}, s.qdrantVectorSize())
+			vectors, err := s.rag.EmbedTexts(ctx, embeddingConfig, []string{query}, s.qdrantVectorSize())
 			if err != nil || len(vectors) == 0 {
 				return nil, err
 			}
@@ -2172,98 +2164,48 @@ func (s *AppService) retrieveRelevantChunks(req model.ChatCompletionRequest, que
 		}
 	}
 
+	var queries []string
+	var vectors [][]float64
 	if s.queryRewriter != nil {
-		if setter, ok := s.queryRewriter.(interface {
-			SetChatConfigProvider(func() model.ChatModelConfig)
-		}); ok {
-			setter.SetChatConfigProvider(func() model.ChatModelConfig {
-				return s.resolveChatConfig(req)
-			})
-		}
-		history := recentConversationHistory(req.Messages, 3)
-		rewriteResult, err := s.queryRewriter.Rewrite(ctx, query, history)
+		rewriteResult, err := s.queryRewriter.Rewrite(ctx, query, rewriteHistory, s.resolveChatConfig(req))
 		if err != nil {
 			return nil, err
 		}
-		queries := rewriteResult.RewrittenQueries
+		queries = deduplicateQueryVariants(rewriteResult.RewrittenQueries)
 		if len(queries) == 0 {
-			queries = []string{query}
+			queries = deduplicateQueryVariants([]string{query})
 		}
-		embeddingConfig := s.resolveEmbeddingConfig(req)
-
-		candidates := make([]RetrievedChunk, 0)
-		seenChunkIDs := make(map[string]struct{})
-		for _, knowledgeBaseID := range knowledgeBaseIDs {
-			results, err := s.rag.MultiQuerySearch(ctx, queries, knowledgeBaseID, params.candidateTopK, 0, embeddingConfig)
+		if len(queries) == 0 {
+			return nil, nil
+		}
+		if len(queries) == 1 && len(queryVector) > 0 && strings.EqualFold(queries[0], strings.TrimSpace(query)) {
+			vectors = [][]float64{queryVector}
+		} else {
+			embedded, err := s.rag.EmbedTexts(ctx, embeddingConfig, queries, s.qdrantVectorSize())
 			if err != nil {
-				return nil, fmt.Errorf("multi query search qdrant collection %s: %w", knowledgeBaseID, err)
+				return nil, err
 			}
-			for _, item := range results {
-				if strings.TrimSpace(req.DocumentID) != "" && item.DocumentID != req.DocumentID {
-					continue
-				}
-				if _, exists := seenChunkIDs[item.ID]; exists {
-					continue
-				}
-				seenChunkIDs[item.ID] = struct{}{}
-				candidates = append(candidates, item)
+			if len(embedded) != len(queries) {
+				return nil, fmt.Errorf("embeddings api returned %d vectors for %d queries", len(embedded), len(queries))
+			}
+			vectors = embedded
+		}
+	} else {
+		if len(queryVector) == 0 {
+			embedded, err := s.rag.EmbedTexts(ctx, embeddingConfig, []string{query}, s.qdrantVectorSize())
+			if err != nil || len(embedded) == 0 {
+				return nil, err
+			}
+			queryVector = embedded[0]
+			if s.semanticCache != nil {
+				queryEmbedding = float64ToFloat32(queryVector)
 			}
 		}
-
-		candidates = filterChunksByRetrievalScope(s.filterWikiChunks(candidates, false), retrievalScope)
-		candidates = s.rerankCandidates(ctx, candidates, query)
-		selected := selectWithRetrievalPolicy(candidates, params.finalTopK, params.perDocumentLimit, retrievalScope, singleDocument)
-
-		if !singleDocument && isLowConfidenceSelection(query, selected) {
-			expandedCandidateTopK := params.candidateTopK * 2
-			expandedCandidates := make([]RetrievedChunk, 0)
-			seenChunkIDs = make(map[string]struct{})
-			for _, knowledgeBaseID := range knowledgeBaseIDs {
-				results, err := s.rag.MultiQuerySearch(ctx, queries, knowledgeBaseID, expandedCandidateTopK, 0, embeddingConfig)
-				if err != nil {
-					continue
-				}
-				for _, item := range results {
-					if strings.TrimSpace(req.DocumentID) != "" && item.DocumentID != req.DocumentID {
-						continue
-					}
-					if _, exists := seenChunkIDs[item.ID]; exists {
-						continue
-					}
-					seenChunkIDs[item.ID] = struct{}{}
-					expandedCandidates = append(expandedCandidates, item)
-				}
-			}
-			if len(expandedCandidates) > 0 {
-				expandedCandidates = filterChunksByRetrievalScope(s.filterWikiChunks(expandedCandidates, false), retrievalScope)
-				expandedCandidates = s.rerankCandidates(ctx, expandedCandidates, query)
-				expandedSelected := selectWithRetrievalPolicy(expandedCandidates, params.finalTopK, params.perDocumentLimit+1, retrievalScope, singleDocument)
-				if selectionQuality(expandedSelected) > selectionQuality(selected) {
-					selected = expandedSelected
-				}
-			}
-		}
-
-		if s.semanticCache != nil && len(queryEmbedding) > 0 {
-			s.semanticCache.Set(queryEmbedding, query, selected, cacheScope)
-		}
-		logRetrievalMetrics(req, query, params, candidates, selected)
-		return selected, nil
+		queries = []string{query}
+		vectors = [][]float64{queryVector}
 	}
 
-	useHybrid := s.shouldUseHybridSearch(req)
-	if len(queryVector) == 0 {
-		vectors, err := s.rag.EmbedTexts(ctx, s.resolveEmbeddingConfig(req), []string{query}, s.qdrantVectorSize())
-		if err != nil || len(vectors) == 0 {
-			return nil, err
-		}
-		queryVector = vectors[0]
-		if s.semanticCache != nil {
-			queryEmbedding = float64ToFloat32(queryVector)
-		}
-	}
-
-	candidates, err := s.collectCandidates(knowledgeBaseIDs, req, queryVector, params.candidateTopK, useHybrid, query)
+	candidates, err := s.collectCandidatesForQueries(ctx, knowledgeBaseIDs, req, queries, vectors, params.candidateTopK, useHybrid)
 	if err != nil {
 		return nil, err
 	}
@@ -2272,7 +2214,7 @@ func (s *AppService) retrieveRelevantChunks(req model.ChatCompletionRequest, que
 
 	if !singleDocument && isLowConfidenceSelection(query, selected) {
 		expandedCandidateTopK := params.candidateTopK * 2
-		expandedCandidates, err := s.collectCandidates(knowledgeBaseIDs, req, queryVector, expandedCandidateTopK, useHybrid, query)
+		expandedCandidates, err := s.collectCandidatesForQueries(ctx, knowledgeBaseIDs, req, queries, vectors, expandedCandidateTopK, useHybrid)
 		if err == nil {
 			expandedCandidates = s.rerankCandidates(ctx, expandedCandidates, query)
 			expandedSelected := selectWithRetrievalPolicy(expandedCandidates, params.finalTopK, params.perDocumentLimit+1, retrievalScope, singleDocument)
@@ -2334,6 +2276,108 @@ func latestUserMessage(messages []model.ChatMessage) string {
 		}
 	}
 	return ""
+}
+
+func priorConversationHistory(messages []model.ChatMessage, maxItems int) []string {
+	for index := len(messages) - 1; index >= 0; index-- {
+		if strings.EqualFold(strings.TrimSpace(messages[index].Role), "user") {
+			return recentConversationHistory(messages[:index], maxItems)
+		}
+	}
+	return nil
+}
+
+func deduplicateQueryVariants(queries []string) []string {
+	unique := make([]string, 0, len(queries))
+	seen := make(map[string]struct{}, len(queries))
+	for _, q := range queries {
+		clean := strings.TrimSpace(q)
+		if clean == "" {
+			continue
+		}
+		key := strings.ToLower(clean)
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		unique = append(unique, clean)
+	}
+	return unique
+}
+
+const maxConcurrentQuerySearches = 3
+
+func (s *AppService) collectCandidatesForQueries(
+	ctx context.Context,
+	knowledgeBaseIDs []string,
+	req model.ChatCompletionRequest,
+	queries []string,
+	vectors [][]float64,
+	candidateTopK int,
+	useHybrid bool,
+) ([]RetrievedChunk, error) {
+	if len(queries) == 0 || len(vectors) == 0 {
+		return nil, nil
+	}
+	if len(queries) == 1 {
+		return s.collectCandidates(knowledgeBaseIDs, req, vectors[0], candidateTopK, useHybrid, queries[0])
+	}
+
+	perQueryResults := make([][]RetrievedChunk, len(queries))
+	errs := make([]error, len(queries))
+	sem := make(chan struct{}, maxConcurrentQuerySearches)
+	var wg sync.WaitGroup
+
+	for i := range queries {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				errs[idx] = ctx.Err()
+				return
+			}
+			chunks, err := s.collectCandidates(knowledgeBaseIDs, req, vectors[idx], candidateTopK, useHybrid, queries[idx])
+			if err != nil {
+				errs[idx] = err
+				return
+			}
+			perQueryResults[idx] = chunks
+		}(i)
+	}
+	wg.Wait()
+
+	for _, err := range errs {
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return mergeCandidatesByChunkID(perQueryResults), nil
+}
+
+func mergeCandidatesByChunkID(batches [][]RetrievedChunk) []RetrievedChunk {
+	dedup := make(map[string]int)
+	merged := make([]RetrievedChunk, 0)
+	for _, batch := range batches {
+		for _, item := range batch {
+			key := item.ID
+			if key == "" {
+				key = fmt.Sprintf("%s#%d", item.DocumentID, item.Index)
+			}
+			if idx, exists := dedup[key]; exists {
+				if item.Score > merged[idx].Score {
+					merged[idx] = item
+				}
+				continue
+			}
+			dedup[key] = len(merged)
+			merged = append(merged, item)
+		}
+	}
+	return merged
 }
 
 func recentConversationHistory(messages []model.ChatMessage, maxItems int) []string {

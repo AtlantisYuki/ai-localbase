@@ -744,6 +744,11 @@ func TestMultiQueryDeduplication(t *testing.T) {
 	if results[0].Score != 0.95 {
 		t.Fatalf("expected chunk-1 score 0.95, got %v", results[0].Score)
 	}
+	for _, item := range results {
+		if item.Kind != "source" {
+			t.Fatalf("expected missing document_kind to default to source, got %q for %s", item.Kind, item.ID)
+		}
+	}
 }
 
 func TestLLMQueryRewriterParsing(t *testing.T) {
@@ -775,15 +780,12 @@ func TestLLMQueryRewriterParsing(t *testing.T) {
 
 	llm := &LLMService{client: server.Client()}
 	rewriter := NewLLMQueryRewriter(llm, 3)
-	rewriter.SetChatConfigProvider(func() model.ChatModelConfig {
-		return model.ChatModelConfig{
-			Provider: "openai",
-			BaseURL:  server.URL,
-			Model:    "test-model",
-		}
-	})
 
-	result, err := rewriter.Rewrite(t.Context(), "原始问题", []string{"上下文1", "上下文2"})
+	result, err := rewriter.Rewrite(t.Context(), "原始问题", []string{"上下文1", "上下文2"}, model.ChatModelConfig{
+		Provider: "openai",
+		BaseURL:  server.URL,
+		Model:    "test-model",
+	})
 	if err != nil {
 		t.Fatalf("rewrite query: %v", err)
 	}

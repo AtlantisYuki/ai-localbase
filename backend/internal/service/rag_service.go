@@ -44,9 +44,9 @@ type QueryRewriteResult struct {
 }
 
 // QueryRewriter 查询重写器接口
-// Rewrite 接收原始 query 与最近对话历史，返回重写结果
+// Rewrite 接收原始 query、最近对话历史与本次请求的聊天模型配置，返回重写结果
 type QueryRewriter interface {
-	Rewrite(ctx context.Context, query string, conversationHistory []string) (QueryRewriteResult, error)
+	Rewrite(ctx context.Context, query string, conversationHistory []string, chatConfig model.ChatModelConfig) (QueryRewriteResult, error)
 }
 
 // LLMQueryRewriter 基于 LLM 的查询重写器
@@ -54,7 +54,6 @@ type QueryRewriter interface {
 type LLMQueryRewriter struct {
 	llmSvc      *LLMService
 	maxVariants int
-	chatConfig  func() model.ChatModelConfig
 }
 
 // NewLLMQueryRewriter 创建 LLM 查询重写器
@@ -65,16 +64,8 @@ func NewLLMQueryRewriter(llmSvc *LLMService, maxVariants int) *LLMQueryRewriter 
 	return &LLMQueryRewriter{llmSvc: llmSvc, maxVariants: maxVariants}
 }
 
-// SetChatConfigProvider 注入 Chat 配置提供函数
-func (r *LLMQueryRewriter) SetChatConfigProvider(provider func() model.ChatModelConfig) {
-	if r == nil {
-		return
-	}
-	r.chatConfig = provider
-}
-
 // Rewrite 使用 LLM 将原始 query 重写为多个变体
-func (r *LLMQueryRewriter) Rewrite(ctx context.Context, query string, conversationHistory []string) (QueryRewriteResult, error) {
+func (r *LLMQueryRewriter) Rewrite(ctx context.Context, query string, conversationHistory []string, chatConfig model.ChatModelConfig) (QueryRewriteResult, error) {
 	result := QueryRewriteResult{OriginalQuery: query}
 	if r == nil || r.llmSvc == nil {
 		return result, fmt.Errorf("llm query rewriter is nil")
@@ -92,9 +83,7 @@ func (r *LLMQueryRewriter) Rewrite(ctx context.Context, query string, conversati
 	prompt := buildQueryRewritePrompt(trimmedQuery, conversationHistory, maxVariants)
 	request := model.ChatCompletionRequest{
 		Messages: []model.ChatMessage{{Role: "user", Content: prompt}},
-	}
-	if r.chatConfig != nil {
-		request.Config = r.chatConfig()
+		Config:   chatConfig,
 	}
 
 	resp, err := r.llmSvc.Chat(request)
@@ -629,7 +618,7 @@ func (r *RagService) MultiQuerySearch(
 				results = append(results, RetrievedChunk{
 					DocumentChunk: DocumentChunk{
 						IndexGeneration:  payloadString(item.Payload, "index_generation", ""),
-						Kind:             payloadString(item.Payload, "document_kind", ""),
+						Kind:             payloadString(item.Payload, "document_kind", "source"),
 						WikiRevision:     payloadInt(item.Payload, "wiki_revision"),
 						SourceChecksum:   payloadString(item.Payload, "source_checksum", ""),
 						ID:               chunkID,
