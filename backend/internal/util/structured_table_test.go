@@ -86,3 +86,59 @@ func TestExtractStructuredTablesRejectsUnsupportedFile(t *testing.T) {
 		t.Fatal("expected unsupported structured table error")
 	}
 }
+
+func TestExtractStructuredTablesCSVStripsBOMAndExtendsWiderRows(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "bom_ragged.csv")
+	content := "\uFEFF姓名,部门\n张三\n李四,研发部,高级工程师,北京\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write bom ragged csv: %v", err)
+	}
+
+	tables, err := ExtractStructuredTables(path)
+	if err != nil {
+		t.Fatalf("extract bom ragged csv: %v", err)
+	}
+	if len(tables) != 1 {
+		t.Fatalf("expected one csv table, got %d", len(tables))
+	}
+
+	table := tables[0]
+	wantHeaders := []string{"姓名", "部门", "列3", "列4"}
+	if len(table.Headers) != len(wantHeaders) {
+		t.Fatalf("expected headers %#v, got %#v", wantHeaders, table.Headers)
+	}
+	for i, want := range wantHeaders {
+		if table.Headers[i] != want {
+			t.Fatalf("header[%d]: got %q, want %q", i, table.Headers[i], want)
+		}
+	}
+
+	if len(table.Rows) != 2 {
+		t.Fatalf("expected 2 data rows, got %#v", table.Rows)
+	}
+	if got := table.Rows[0].Values; len(got) != 4 || got[0] != "张三" || got[1] != "" || got[2] != "" || got[3] != "" {
+		t.Fatalf("expected shorter row to be padded to 4 columns, got %#v", got)
+	}
+	if got := table.Rows[1].Values; len(got) != 4 || got[0] != "李四" || got[1] != "研发部" || got[2] != "高级工程师" || got[3] != "北京" {
+		t.Fatalf("expected wider row values to be retained, got %#v", got)
+	}
+}
+
+func TestExtractStructuredTablesCSVStripsBOMBeforeQuotedHeader(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "bom_quoted.csv")
+	content := "\uFEFF\"姓名\",部门\n王五,产品部\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write bom quoted csv: %v", err)
+	}
+
+	tables, err := ExtractStructuredTables(path)
+	if err != nil {
+		t.Fatalf("extract bom quoted csv: %v", err)
+	}
+	if len(tables) != 1 {
+		t.Fatalf("expected one csv table, got %d", len(tables))
+	}
+	if tables[0].Headers[0] != "姓名" {
+		t.Fatalf("expected clean first header %q, got %q", "姓名", tables[0].Headers[0])
+	}
+}

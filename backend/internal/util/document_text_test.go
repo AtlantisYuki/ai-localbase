@@ -1,8 +1,10 @@
 package util
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -471,4 +473,189 @@ func TestFixedWindowChunkCompatibility(t *testing.T) {
 			t.Fatalf("fixed chunk %d exceeded MaxChunkSize: %d", i, len([]rune(chunk)))
 		}
 	}
+}
+
+func TestExtractDocumentTextMarkdownRetainsManyCodeFences(t *testing.T) {
+	var builder strings.Builder
+	builder.WriteString("# 技术指南\n\n")
+	for i := 1; i <= 12; i++ {
+		fmt.Fprintf(&builder, "## 示例 %d\n\n```go\nfmt.Println(%d)\n```\n\n", i, i)
+	}
+	builder.WriteString("## 总结章节\n\n这是第十二个代码块之后的正文内容，用于验证后续章节标题能够被正确识别。\n")
+
+	path := filepath.Join(t.TempDir(), "guide.md")
+	if err := os.WriteFile(path, []byte(builder.String()), 0o644); err != nil {
+		t.Fatalf("write markdown fixture: %v", err)
+	}
+
+	text, err := ExtractDocumentText(path)
+	if err != nil {
+		t.Fatalf("extract markdown: %v", err)
+	}
+
+	closingFenceCount := 0
+	for _, line := range strings.Split(text, "\n") {
+		if strings.TrimSpace(line) == "```" {
+			closingFenceCount++
+		}
+	}
+	if closingFenceCount != 12 {
+		t.Fatalf("expected 12 closing code fences, got %d", closingFenceCount)
+	}
+
+	cfg := DefaultSemanticChunkConfig()
+	cfg.MaxChunkSize = 30
+	cfg.MinChunkSize = 1
+	cfg.OverlapSize = 0
+
+	chunks := SemanticChunkWithSections(text, cfg)
+	foundSummary := false
+	for _, chunk := range chunks {
+		if strings.Contains(chunk.Text, "这是第十二个代码块之后的正文内容") {
+			foundSummary = true
+			if got := strings.Join(chunk.Headings, " > "); got != "技术指南 > 总结章节" {
+				t.Fatalf("expected heading path %q, got %q", "技术指南 > 总结章节", got)
+			}
+		}
+	}
+	if !foundSummary {
+		t.Fatalf("expected chunk after 12th code block to be present")
+	}
+}
+
+func TestExtractDocumentTextMarkdownStripsOnlyLeadingUTF8BOM(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "bom.md")
+	content := "\uFEFF# Title\n\nBody with mid-file \uFEFF marker.\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write bom markdown: %v", err)
+	}
+
+	text, err := ExtractDocumentText(path)
+	if err != nil {
+		t.Fatalf("extract bom markdown: %v", err)
+	}
+	if strings.HasPrefix(text, "\uFEFF") {
+		t.Fatalf("expected leading UTF-8 BOM to be stripped, got %q", text)
+	}
+	if !strings.Contains(text, "mid-file \uFEFF marker.") {
+		t.Fatalf("expected mid-document U+FEFF to be preserved, got %q", text)
+	}
+
+	tracker := &headingTracker{}
+	firstLine := strings.Split(text, "\n")[0]
+	if !tracker.observe(firstLine) {
+		t.Fatalf("expected first line %q to be detected as heading", firstLine)
+	}
+	if got := strings.Join(tracker.path(), " > "); got != "Title" {
+		t.Fatalf("expected heading path %q, got %q", "Title", got)
+	}
+
+	cfg := DefaultSemanticChunkConfig()
+	cfg.MaxChunkSize = 80
+	cfg.MinChunkSize = 1
+	cfg.OverlapSize = 0
+	chunks := SemanticChunkWithSections(text, cfg)
+	if len(chunks) == 0 || strings.Join(chunks[0].Headings, " > ") != "Title" {
+		t.Fatalf("expected Title level-1 heading in chunks, got %#v", chunks)
+	}
+}
+
+func TestExtractDocumentTextCSVHandlesBOMAndRaggedRows(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ragged.csv")
+	content := "\uFEFF\"姓名\",部门\n张三\n李四,研发部,高级工程师,北京\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write ragged csv: %v", err)
+	}
+
+	text, err := ExtractDocumentText(path)
+	if err != nil {
+		t.Fatalf("extract ragged csv: %v", err)
+	}
+	if strings.Contains(text, "\uFEFF") {
+		t.Fatalf("expected no BOM in extracted csv text, got %q", text)
+	}
+	if !strings.Contains(text, "文件：ragged.csv。字段：姓名、部门、列3、列4。数据行数：2。") {
+		t.Fatalf("expected extended headers in csv summary, got %q", text)
+	}
+	if !strings.Contains(text, "第2行：姓名：张三。") {
+		t.Fatalf("expected shorter row to be extracted, got %q", text)
+	}
+	if !strings.Contains(text, "第3行：姓名：李四。部门：研发部。列3：高级工程师。列4：北京。") {
+		t.Fatalf("expected wider row trailing cells to be retained, got %q", text)
+	}
+
+	directLine := buildTableRowLine([]string{"姓名"}, []string{"王五", "产品部"})
+	if directLine != "姓名：王五。列2：产品部。" {
+		t.Fatalf("expected buildTableRowLine to retain extra cells with synthetic header, got %q", directLine)
+	}
+}
+
+func TestFilterPDFWatermarkLinesAndPDFExtraction(t *testing.T) {
+	var rawLines []string
+	for i := 1; i <= 12; i++ {
+		rawLines = append(rawLines, "CONFIDENTIAL WATERMARK")
+		rawLines = append(rawLines, fmt.Sprintf("Page %d unique body line.", i))
+	}
+	filtered := filterPDFWatermarkLines(normalizeExtractedText(strings.Join(rawLines, "\n")))
+	if strings.Contains(filtered, "CONFIDENTIAL WATERMARK") {
+		t.Fatalf("expected watermark lines to be filtered, got %q", filtered)
+	}
+	if !strings.Contains(filtered, "Page 1 unique body line.") || !strings.Contains(filtered, "Page 12 unique body line.") {
+		t.Fatalf("expected body lines to be preserved, got %q", filtered)
+	}
+
+	// 验证真实 .pdf 文件提取路径同样会过滤高频水印行。
+	pdfPath := filepath.Join(t.TempDir(), "watermarked.pdf")
+	if err := os.WriteFile(pdfPath, buildMinimalTestPDF(rawLines), 0o644); err != nil {
+		t.Fatalf("write test pdf: %v", err)
+	}
+
+	extracted, err := ExtractDocumentText(pdfPath)
+	if err != nil {
+		t.Fatalf("extract test pdf: %v", err)
+	}
+	if strings.Contains(extracted, "CONFIDENTIAL WATERMARK") {
+		t.Fatalf("expected pdf extraction to filter watermark lines, got %q", extracted)
+	}
+	if !strings.Contains(extracted, "Page 1 unique body line.") || !strings.Contains(extracted, "Page 12 unique body line.") {
+		t.Fatalf("expected pdf extraction to preserve body lines, got %q", extracted)
+	}
+}
+
+func buildMinimalTestPDF(lines []string) []byte {
+	var stream bytes.Buffer
+	stream.WriteString("BT\n/F1 12 Tf\n72 720 Td\n14 TL\n")
+	for i, line := range lines {
+		escaped := strings.NewReplacer(`\`, `\\`, `(`, `\(`, `)`, `\)`).Replace(line)
+		if i == 0 {
+			fmt.Fprintf(&stream, "(%s) Tj\n", escaped)
+		} else {
+			fmt.Fprintf(&stream, "T* (%s) Tj\n", escaped)
+		}
+	}
+	stream.WriteString("ET\n")
+
+	objects := []string{
+		"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+		"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+		"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n",
+		"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+		fmt.Sprintf("5 0 obj\n<< /Length %d >>\nstream\n%sendstream\nendobj\n", stream.Len(), stream.String()),
+	}
+
+	var pdfBuf bytes.Buffer
+	pdfBuf.WriteString("%PDF-1.4\n")
+	offsets := make([]int, len(objects)+1)
+	for i, obj := range objects {
+		offsets[i+1] = pdfBuf.Len()
+		pdfBuf.WriteString(obj)
+	}
+	xrefOffset := pdfBuf.Len()
+	fmt.Fprintf(&pdfBuf, "xref\n0 %d\n", len(objects)+1)
+	pdfBuf.WriteString("0000000000 65535 f \n")
+	for i := 1; i <= len(objects); i++ {
+		fmt.Fprintf(&pdfBuf, "%010d 00000 n \n", offsets[i])
+	}
+	fmt.Fprintf(&pdfBuf, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(objects)+1, xrefOffset)
+	return pdfBuf.Bytes()
 }

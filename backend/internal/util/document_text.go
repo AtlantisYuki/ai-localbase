@@ -1,6 +1,7 @@
 package util
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/csv"
@@ -185,7 +186,11 @@ func extractPDFTextWithPdftotext(path string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("pdftotext not found")
 	}
-	return runCommandBounded(context.Background(), defaultPDFExtractTimeout, maxPDFExtractTextBytes, pdftotextPath, "-enc", "UTF-8", "-layout", path, "-")
+	text, err := runCommandBounded(context.Background(), defaultPDFExtractTimeout, maxPDFExtractTextBytes, pdftotextPath, "-enc", "UTF-8", "-layout", path, "-")
+	if err != nil {
+		return "", err
+	}
+	return filterPDFWatermarkLines(text), nil
 }
 
 func runCommandBounded(parent context.Context, timeout time.Duration, maxBytes int64, name string, args ...string) (string, error) {
@@ -254,7 +259,7 @@ func extractPDFTextWithGoLib(path string) (string, error) {
 		return "", fmt.Errorf("read pdf text: %w", err)
 	}
 
-	return normalizeExtractedText(string(content)), nil
+	return filterPDFWatermarkLines(normalizeExtractedText(string(content))), nil
 }
 
 func extractCSVText(path string) (string, error) {
@@ -264,7 +269,8 @@ func extractCSVText(path string) (string, error) {
 	}
 	defer file.Close()
 
-	reader := csv.NewReader(file)
+	reader := csv.NewReader(stripLeadingUTF8BOMReader(file))
+	reader.FieldsPerRecord = -1
 	records, err := reader.ReadAll()
 	if err != nil {
 		return "", fmt.Errorf("read csv: %w", err)
@@ -309,7 +315,8 @@ func buildDelimitedTableText(fileName, sheetName string, rows [][]string) string
 		return ""
 	}
 
-	headers := normalizeTableHeaders(nonEmptyRows[0])
+	maxCols := maxTableWidth(nonEmptyRows)
+	headers := normalizeTableHeadersWithWidth(nonEmptyRows[0], maxCols)
 	dataRows := nonEmptyRows[1:]
 	builder := &strings.Builder{}
 	if sheetName != "" {
@@ -334,9 +341,19 @@ func buildDelimitedTableText(fileName, sheetName string, rows [][]string) string
 }
 
 func normalizeTableHeaders(row []string) []string {
-	headers := make([]string, len(row))
-	for index, cell := range row {
-		header := strings.TrimSpace(cell)
+	return normalizeTableHeadersWithWidth(row, len(row))
+}
+
+func normalizeTableHeadersWithWidth(row []string, width int) []string {
+	if width < len(row) {
+		width = len(row)
+	}
+	headers := make([]string, width)
+	for index := 0; index < width; index++ {
+		header := ""
+		if index < len(row) {
+			header = strings.TrimSpace(row[index])
+		}
 		if header == "" {
 			header = fmt.Sprintf("列%d", index+1)
 		}
@@ -345,15 +362,36 @@ func normalizeTableHeaders(row []string) []string {
 	return headers
 }
 
+func maxTableWidth(rows [][]string) int {
+	maxCols := 0
+	for _, row := range rows {
+		if len(row) > maxCols {
+			maxCols = len(row)
+		}
+	}
+	return maxCols
+}
+
 func buildTableRowLine(headers, row []string) string {
-	parts := make([]string, 0, len(headers))
-	for index, header := range headers {
+	colCount := len(headers)
+	if len(row) > colCount {
+		colCount = len(row)
+	}
+	parts := make([]string, 0, colCount)
+	for index := 0; index < colCount; index++ {
 		value := ""
 		if index < len(row) {
 			value = strings.TrimSpace(row[index])
 		}
 		if value == "" {
 			continue
+		}
+		header := ""
+		if index < len(headers) {
+			header = strings.TrimSpace(headers[index])
+		}
+		if header == "" {
+			header = fmt.Sprintf("列%d", index+1)
 		}
 		parts = append(parts, fmt.Sprintf("%s：%s。", header, value))
 	}
@@ -385,10 +423,53 @@ func trimTrailingEmptyCells(row []string) []string {
 	return trimmed
 }
 
+const utf8BOM = "\uFEFF"
+
+var utf8BOMBytes = []byte{0xEF, 0xBB, 0xBF}
+
+func stripLeadingUTF8BOM(text string) string {
+	return strings.TrimPrefix(text, utf8BOM)
+}
+
+func stripLeadingUTF8BOMReader(r io.Reader) io.Reader {
+	br := bufio.NewReader(r)
+	prefix, err := br.Peek(len(utf8BOMBytes))
+	if err == nil && bytes.Equal(prefix, utf8BOMBytes) {
+		_, _ = br.Discard(len(utf8BOMBytes))
+	}
+	return br
+}
+
 func normalizeExtractedText(text string) string {
+	text = stripLeadingUTF8BOM(text)
 	text = strings.ReplaceAll(text, "\u0000", "")
 	text = strings.ReplaceAll(text, "\r\n", "\n")
 	text = strings.ReplaceAll(text, "\r", "\n")
+
+	lines := strings.Split(text, "\n")
+	cleanedLines := make([]string, 0, len(lines))
+	blankLineCount := 0
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			blankLineCount++
+			if blankLineCount > 1 {
+				continue
+			}
+			cleanedLines = append(cleanedLines, "")
+			continue
+		}
+		blankLineCount = 0
+		cleanedLines = append(cleanedLines, line)
+	}
+
+	return strings.TrimSpace(strings.Join(cleanedLines, "\n"))
+}
+
+func filterPDFWatermarkLines(text string) string {
+	if text == "" {
+		return ""
+	}
 
 	lines := strings.Split(text, "\n")
 
@@ -419,11 +500,11 @@ func normalizeExtractedText(text string) string {
 			cleanedLines = append(cleanedLines, "")
 			continue
 		}
-		blankLineCount = 0
 		// 过滤水印行
 		if lineCount[line] >= watermarkThreshold {
 			continue
 		}
+		blankLineCount = 0
 		cleanedLines = append(cleanedLines, line)
 	}
 
