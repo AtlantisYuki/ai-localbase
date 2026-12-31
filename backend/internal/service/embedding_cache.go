@@ -96,3 +96,11 @@ func (c *lruEmbeddingCache) Len() int {
 	defer c.mu.Unlock()
 	return c.list.Len()
 }
+
+// Clear removes all cached embedding vectors.
+func (c *lruEmbeddingCache) Clear() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.list.Init()
+	clear(c.items)
+}

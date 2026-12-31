@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  adjudicateWikiIssue,
   fetchExplicitRules,
   fetchWikiFactDetail,
   fetchWikiFacts,
@@ -183,37 +184,25 @@ export default function KnowledgeConflictsTab({
     }
   }
 
-  /** 多要点矛盾一键裁决：胜出要点设为 active，其余落败要点设为 superseded（移出检索），并自动将提醒标为已处理。 */
+  /** 多要点矛盾一键原子裁决：交由服务端单事务完成胜出激活、落败淘汰（回填 supersededBy）与关闭提醒。 */
   async function handlePickWinningFact(issue: WikiIssue, winner: WikiFact, losers: WikiFact[]) {
     setActionBusy(true)
     setError('')
     setNotice('')
     try {
-      const loserLabel = losers.map((item) => item.id).join('、')
-      const summaryReason = losers.length > 0
+      const loserIds = losers.map((item) => item.id)
+      const loserLabel = loserIds.join('、')
+      const summaryReason = loserIds.length > 0
         ? `人工裁决：以 ${winner.id} 为准，淘汰 ${loserLabel}`
         : `人工裁决：确认保留 ${winner.id} 生效`
 
-      if (winner.status !== 'active') {
-        await updateWikiFact(knowledgeBaseId, winner.id, {
-          status: 'active',
-          reason: summaryReason,
-        })
-      }
-      for (const loser of losers) {
-        if (loser.status !== 'superseded' && loser.status !== 'archived') {
-          await updateWikiFact(knowledgeBaseId, loser.id, {
-            status: 'superseded',
-            reason: `已被人工裁决采纳的 ${winner.id} 取代`,
-          })
-        }
-      }
-      await wikiRequest(knowledgeBaseId, `/issues/${encodeURIComponent(issue.id)}`, 'PATCH', {
-        status: 'resolved',
+      await adjudicateWikiIssue(knowledgeBaseId, issue.id, {
+        winnerFactId: winner.id,
+        loserFactIds: loserIds,
         reason: summaryReason,
       })
       setNotice(
-        losers.length > 0
+        loserIds.length > 0
           ? `裁决完成：已保留 ${winner.id} 生效，淘汰 ${loserLabel}（已移出搜索），并关闭提醒。`
           : `裁决完成：已确认 ${winner.id} 生效并关闭提醒。`,
       )
@@ -226,21 +215,15 @@ export default function KnowledgeConflictsTab({
     }
   }
 
-  /** 单要点问题直接淘汰该要点并关闭提醒。 */
+  /** 单要点问题通过服务端原子接口淘汰该要点并关闭提醒。 */
   async function handleRetireFactAndClose(issue: WikiIssue, fact: WikiFact) {
     setActionBusy(true)
     setError('')
     setNotice('')
     try {
       const reason = `人工裁决：停用/淘汰过时要点 ${fact.id}`
-      if (fact.status !== 'superseded' && fact.status !== 'archived') {
-        await updateWikiFact(knowledgeBaseId, fact.id, {
-          status: 'superseded',
-          reason,
-        })
-      }
-      await wikiRequest(knowledgeBaseId, `/issues/${encodeURIComponent(issue.id)}`, 'PATCH', {
-        status: 'resolved',
+      await adjudicateWikiIssue(knowledgeBaseId, issue.id, {
+        loserFactIds: [fact.id],
         reason,
       })
       setNotice(`已淘汰 ${fact.id}（已移出搜索），并关闭提醒。`)

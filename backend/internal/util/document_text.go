@@ -3,7 +3,9 @@ package util
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/csv"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -12,11 +14,47 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 	"unicode"
 
 	pdf "github.com/ledongthuc/pdf"
 	"github.com/xuri/excelize/v2"
 )
+
+const (
+	defaultPDFExtractTimeout = 60 * time.Second
+	maxPDFExtractTextBytes   = 20 * 1024 * 1024
+	maxPDFStderrBytes        = 256 * 1024
+)
+
+var (
+	// ErrPDFExtractLimitExceeded 表示 PDF 解析输出超过安全字节上限，防止超大或异常文件耗尽内存。
+	ErrPDFExtractLimitExceeded = errors.New("pdf extracted text exceeds safety limit")
+	// ErrPDFExtractTimeout 表示外部 PDF 解析器在限定时间内未完成。
+	ErrPDFExtractTimeout = errors.New("pdf extraction timed out")
+)
+
+type limitedBuffer struct {
+	buf   bytes.Buffer
+	limit int
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	if b.limit <= 0 || b.buf.Len() >= b.limit {
+		return len(p), nil
+	}
+	remaining := b.limit - b.buf.Len()
+	if len(p) > remaining {
+		_, _ = b.buf.Write(p[:remaining])
+		return len(p), nil
+	}
+	_, _ = b.buf.Write(p)
+	return len(p), nil
+}
+
+func (b *limitedBuffer) String() string {
+	return b.buf.String()
+}
 
 func ExtractDocumentText(path string) (string, error) {
 	ext := strings.ToLower(filepath.Ext(path))
@@ -130,9 +168,13 @@ func extractPlainTextFile(path string) (string, error) {
 }
 
 func extractPDFText(path string) (string, error) {
-	// 优先使用 pdftotext（poppler），对中文 PDF 支持更好
-	if text, err := extractPDFTextWithPdftotext(path); err == nil && strings.TrimSpace(text) != "" {
+	// 优先使用 pdftotext（poppler），对中文 PDF 支持更好；触发超时或体积上限时直接返回错误，不再回退消耗内存。
+	text, err := extractPDFTextWithPdftotext(path)
+	if err == nil && strings.TrimSpace(text) != "" {
 		return text, nil
+	}
+	if errors.Is(err, ErrPDFExtractLimitExceeded) || errors.Is(err, ErrPDFExtractTimeout) {
+		return "", err
 	}
 
 	// 回退到 Go 库
@@ -144,16 +186,60 @@ func extractPDFTextWithPdftotext(path string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("pdftotext not found")
 	}
+	text, err := runCommandBounded(context.Background(), defaultPDFExtractTimeout, maxPDFExtractTextBytes, pdftotextPath, "-enc", "UTF-8", "-layout", path, "-")
+	if err != nil {
+		return "", err
+	}
+	return filterPDFWatermarkLines(text), nil
+}
 
-	var stdout, stderr bytes.Buffer
-	cmd := exec.Command(pdftotextPath, "-enc", "UTF-8", "-layout", path, "-")
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("pdftotext: %w: %s", err, stderr.String())
+func runCommandBounded(parent context.Context, timeout time.Duration, maxBytes int64, name string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, name, args...)
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return "", fmt.Errorf("%s stdout pipe: %w", filepath.Base(name), err)
+	}
+	stderr := &limitedBuffer{limit: maxPDFStderrBytes}
+	cmd.Stderr = stderr
+
+	if err := cmd.Start(); err != nil {
+		return "", fmt.Errorf("%s start: %w", filepath.Base(name), err)
 	}
 
-	return filterPDFWatermarkLines(normalizeExtractedText(stdout.String())), nil
+	content, readErr := readAllBounded(stdoutPipe, maxBytes)
+	if errors.Is(readErr, ErrPDFExtractLimitExceeded) {
+		cancel()
+		_ = cmd.Wait()
+		return "", readErr
+	}
+	waitErr := cmd.Wait()
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return "", fmt.Errorf("%w (%s)", ErrPDFExtractTimeout, timeout)
+	}
+	if readErr != nil {
+		return "", fmt.Errorf("%s read stdout: %w", filepath.Base(name), readErr)
+	}
+	if waitErr != nil {
+		return "", fmt.Errorf("%s: %w: %s", filepath.Base(name), waitErr, strings.TrimSpace(stderr.String()))
+	}
+	return normalizeExtractedText(string(content)), nil
+}
+
+func readAllBounded(reader io.Reader, maxBytes int64) ([]byte, error) {
+	if maxBytes <= 0 {
+		maxBytes = maxPDFExtractTextBytes
+	}
+	content, err := io.ReadAll(io.LimitReader(reader, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(content)) > maxBytes {
+		return nil, fmt.Errorf("%w (>%d bytes)", ErrPDFExtractLimitExceeded, maxBytes)
+	}
+	return content, nil
 }
 
 func extractPDFTextWithGoLib(path string) (string, error) {
@@ -168,7 +254,7 @@ func extractPDFTextWithGoLib(path string) (string, error) {
 		return "", fmt.Errorf("extract pdf text: %w", err)
 	}
 
-	content, err := io.ReadAll(plainTextReader)
+	content, err := readAllBounded(plainTextReader, maxPDFExtractTextBytes)
 	if err != nil {
 		return "", fmt.Errorf("read pdf text: %w", err)
 	}

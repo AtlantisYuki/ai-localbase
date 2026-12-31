@@ -804,6 +804,9 @@ func (s *AppService) UpdateConfig(req model.ConfigUpdateRequest) (model.AppConfi
 		}
 	}
 	s.state.Config = nextConfig
+	if previousConfig.Embedding != nextConfig.Embedding && s.rag != nil {
+		s.rag.ClearEmbeddingCache()
+	}
 	return nextConfig, nil
 }
 

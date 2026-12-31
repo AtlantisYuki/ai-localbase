@@ -277,6 +277,14 @@ func (s *RagService) SetQdrantService(qdrant *QdrantService) {
 	s.qdrant = qdrant
 }
 
+// ClearEmbeddingCache 清空内存中的 Embedding 向量缓存，避免切换模型或重建索引后复用旧权重向量。
+func (s *RagService) ClearEmbeddingCache() {
+	if s == nil || s.cache == nil {
+		return
+	}
+	s.cache.Clear()
+}
+
 func (s *RagService) chunkConfig() util.SemanticChunkConfig {
 	cfg := util.DefaultSemanticChunkConfig()
 	cfg.MaxChunkSize = defaultChunkSize
