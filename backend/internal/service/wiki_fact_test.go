@@ -774,8 +774,8 @@ func TestWikiFactConfirmMultiSourcePartialUpdate(t *testing.T) {
 		t.Fatal(err)
 	}
 	synced2 := assertConfirmedFactHealthy(t, s, rec, kbID, factID, synced.IndexGeneration)
-	if len(synced2.SourceRefs) != 2 {
-		t.Fatalf("expected refreshed docB quote to replace old docB quote without duplication, got %+v", synced2.SourceRefs)
+	if len(synced2.SourceRefs) != 3 {
+		t.Fatalf("expected still-valid docB quote to be kept beside the new one, got %+v", synced2.SourceRefs)
 	}
 	byDoc2 := map[string]model.WikiSourceRef{}
 	for _, ref := range synced2.SourceRefs {
@@ -852,7 +852,12 @@ func TestWikiFactConfirmPrunesDeletedSourceRef(t *testing.T) {
 	}
 
 	synced := assertConfirmedFactHealthy(t, s, rec, kbID, factID, oldGen)
-	if len(synced.SourceRefs) != 1 || synced.SourceRefs[0].DocumentID != docKeep.ID || synced.SourceRefs[0].Checksum != docKeep.ContentChecksum {
-		t.Fatalf("expected deleted sourceRef to be pruned and only docKeep retained, got %+v", synced.SourceRefs)
+	if len(synced.SourceRefs) != 2 {
+		t.Fatalf("expected deleted sourceRef to be pruned and both docKeep quotes retained, got %+v", synced.SourceRefs)
+	}
+	for _, ref := range synced.SourceRefs {
+		if ref.DocumentID != docKeep.ID || ref.Checksum != docKeep.ContentChecksum {
+			t.Fatalf("unexpected sourceRef after pruning: %+v", ref)
+		}
 	}
 }
