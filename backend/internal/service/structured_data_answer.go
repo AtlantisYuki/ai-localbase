@@ -38,13 +38,24 @@ type structuredTableDocument struct {
 	Tables   []util.StructuredTable
 }
 
+type structuredTableScope struct {
+	Documents []model.Document
+	Pinned    bool
+	Mixed     bool
+}
+
 type structuredRowMatch struct {
-	Table util.StructuredTable
-	Row   util.StructuredTableRow
+	Document model.Document
+	Table    util.StructuredTable
+	Row      util.StructuredTableRow
 }
 
 // TryBuildStructuredDataAnswer 对明确的 CSV/XLSX 查询生成本地确定性回答；未命中时交回原聊天链路。
 func (s *AppService) TryBuildStructuredDataAnswer(req model.ChatCompletionRequest) (string, []map[string]string, bool, error) {
+	return s.tryBuildStructuredDataAnswer(req, false)
+}
+
+func (s *AppService) tryBuildStructuredDataAnswer(req model.ChatCompletionRequest, directStructuredCall bool) (string, []map[string]string, bool, error) {
 	var scopeErr error
 	req, scopeErr = s.NormalizeKnowledgeRequest(req)
 	if scopeErr != nil {
@@ -58,13 +69,13 @@ func (s *AppService) TryBuildStructuredDataAnswer(req model.ChatCompletionReques
 		return "", nil, false, nil
 	}
 
-	documents := s.resolveStructuredTableDocuments(req)
-	if len(documents) == 0 {
+	scope := s.resolveStructuredTableDocuments(req)
+	if len(scope.Documents) == 0 {
 		return "", nil, false, nil
 	}
 
-	tables := make([]structuredTableDocument, 0, len(documents))
-	for _, document := range documents {
+	tables := make([]structuredTableDocument, 0, len(scope.Documents))
+	for _, document := range scope.Documents {
 		parsed, err := util.ExtractStructuredTables(document.Path)
 		if err != nil {
 			return "", nil, true, err
@@ -77,21 +88,25 @@ func (s *AppService) TryBuildStructuredDataAnswer(req model.ChatCompletionReques
 		return "", nil, false, nil
 	}
 
-	plan := buildStructuredQueryPlan(query, tables)
+	requireGrounding := scope.Mixed && !scope.Pinned && !directStructuredCall
+	plan := buildStructuredQueryPlan(query, tables, requireGrounding)
 	if plan.Intent == "" {
 		return "", nil, false, nil
 	}
-	content := renderStructuredQueryAnswer(query, plan, tables)
+	content, sourceDocuments := renderStructuredQueryAnswer(query, plan, tables)
 	if strings.TrimSpace(content) == "" {
 		return "", nil, false, nil
 	}
-	return content, structuredDataSources(tables), true, nil
+	return content, structuredDataSources(sourceDocuments), true, nil
 }
 
 func looksLikeStructuredDataQuery(query string) bool {
 	query = strings.TrimSpace(query)
 	if query == "" {
 		return false
+	}
+	if strings.Contains(query, "=") {
+		return true
 	}
 	return containsAnyStructuredText(query, []string{
 		"表格", "数据", "记录", "行", "条", "字段", "列", "名单", "展示", "列出", "筛选",
@@ -101,10 +116,10 @@ func looksLikeStructuredDataQuery(query string) bool {
 	})
 }
 
-// resolveStructuredTableDocuments 严格按文档、知识库、全局唯一文档三级范围解析，避免跨表猜测。
-func (s *AppService) resolveStructuredTableDocuments(req model.ChatCompletionRequest) []model.Document {
+// resolveStructuredTableDocuments 严格按文档、知识库、全局唯一文档三级范围解析，并标记是否锁定单文档或混合知识库。
+func (s *AppService) resolveStructuredTableDocuments(req model.ChatCompletionRequest) structuredTableScope {
 	if s == nil || s.state == nil {
-		return nil
+		return structuredTableScope{}
 	}
 
 	s.state.Mu.RLock()
@@ -114,41 +129,59 @@ func (s *AppService) resolveStructuredTableDocuments(req model.ChatCompletionReq
 		if knowledgeBaseID := strings.TrimSpace(req.KnowledgeBaseID); knowledgeBaseID != "" {
 			kb, ok := s.state.KnowledgeBases[knowledgeBaseID]
 			if !ok {
-				return nil
+				return structuredTableScope{}
 			}
 			for _, document := range kb.Documents {
 				if document.ID == documentID && isStructuredDocumentPath(document.Path) {
-					return []model.Document{document}
+					return structuredTableScope{
+						Documents: []model.Document{document},
+						Pinned:    true,
+					}
 				}
 			}
-			return nil
+			return structuredTableScope{}
 		}
 		for _, kb := range s.state.KnowledgeBases {
 			for _, document := range kb.Documents {
 				if document.ID == documentID && isStructuredDocumentPath(document.Path) {
-					return []model.Document{document}
+					return structuredTableScope{
+						Documents: []model.Document{document},
+						Pinned:    true,
+					}
 				}
 			}
 		}
-		return nil
+		return structuredTableScope{}
 	}
 
 	if knowledgeBaseID := strings.TrimSpace(req.KnowledgeBaseID); knowledgeBaseID != "" {
 		kb, ok := s.state.KnowledgeBases[knowledgeBaseID]
 		if !ok {
-			return nil
+			return structuredTableScope{}
 		}
-		return structuredDocumentsFromKnowledgeBase(kb)
+		documents := structuredDocumentsFromKnowledgeBase(kb)
+		return structuredTableScope{
+			Documents: documents,
+			Mixed:     len(kb.Documents) > len(documents),
+		}
 	}
 
 	documents := make([]model.Document, 0)
+	hasNonStructured := false
 	for _, kb := range s.state.KnowledgeBases {
-		documents = append(documents, structuredDocumentsFromKnowledgeBase(kb)...)
+		kbStructured := structuredDocumentsFromKnowledgeBase(kb)
+		if len(kb.Documents) > len(kbStructured) {
+			hasNonStructured = true
+		}
+		documents = append(documents, kbStructured...)
 	}
 	if len(documents) == 1 {
-		return documents
+		return structuredTableScope{
+			Documents: documents,
+			Mixed:     hasNonStructured,
+		}
 	}
-	return nil
+	return structuredTableScope{}
 }
 
 func structuredDocumentsFromKnowledgeBase(kb model.KnowledgeBase) []model.Document {
@@ -173,9 +206,9 @@ func isStructuredDocumentPath(path string) bool {
 	}
 }
 
-func buildStructuredQueryPlan(query string, documents []structuredTableDocument) structuredQueryPlan {
+func buildStructuredQueryPlan(query string, documents []structuredTableDocument, requireGrounding bool) structuredQueryPlan {
 	query = strings.TrimSpace(query)
-	filterField, filterValue := detectStructuredFilter(query, documents)
+	filterField, filterValue := detectStructuredFilter(query, documents, requireGrounding)
 	if filterField != "" && filterValue != "" {
 		return structuredQueryPlan{Intent: structuredIntentFilter, FilterField: filterField, FilterValue: filterValue}
 	}
@@ -194,15 +227,61 @@ func buildStructuredQueryPlan(query string, documents []structuredTableDocument)
 		return structuredQueryPlan{Intent: structuredIntentGroup, TargetField: targetField}
 	}
 	if isStructuredCountQuestion(query) {
+		if requireGrounding && !hasStructuredQueryGrounding(query, documents) {
+			return structuredQueryPlan{}
+		}
 		return structuredQueryPlan{Intent: structuredIntentCount}
 	}
 	if containsAnyStructuredText(query, []string{"展示", "列出", "查看", "读取", "表格", "数据", "名单", "明细", "详情"}) {
+		if requireGrounding && !hasStructuredQueryGrounding(query, documents) {
+			return structuredQueryPlan{}
+		}
 		return structuredQueryPlan{Intent: structuredIntentPreview}
 	}
 	return structuredQueryPlan{}
 }
 
-func detectStructuredFilter(query string, documents []structuredTableDocument) (string, string) {
+func hasStructuredQueryGrounding(query string, documents []structuredTableDocument) bool {
+	normalizedQuery := strings.ToLower(strings.TrimSpace(query))
+	if normalizedQuery == "" {
+		return false
+	}
+
+	for _, document := range documents {
+		if matchesStructuredNameToken(normalizedQuery, document.Document.Name) {
+			return true
+		}
+		for _, table := range document.Tables {
+			if matchesStructuredNameToken(normalizedQuery, table.FileName) {
+				return true
+			}
+			if sheet := strings.ToLower(strings.TrimSpace(table.Sheet)); sheet != "" && strings.Contains(normalizedQuery, sheet) {
+				return true
+			}
+			for _, header := range table.Headers {
+				if h := strings.ToLower(strings.TrimSpace(header)); h != "" && strings.Contains(normalizedQuery, h) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func matchesStructuredNameToken(normalizedQuery, rawName string) bool {
+	name := strings.ToLower(strings.TrimSpace(rawName))
+	if name == "" {
+		return false
+	}
+	if strings.Contains(normalizedQuery, name) {
+		return true
+	}
+	ext := filepath.Ext(name)
+	stem := strings.TrimSpace(strings.TrimSuffix(name, ext))
+	return stem != "" && strings.Contains(normalizedQuery, stem)
+}
+
+func detectStructuredFilter(query string, documents []structuredTableDocument, requireGrounding bool) (string, string) {
 	for _, header := range allStructuredHeaders(documents) {
 		index := strings.Index(query, header)
 		if index < 0 {
@@ -219,7 +298,71 @@ func detectStructuredFilter(query string, documents []structuredTableDocument) (
 			}
 		}
 	}
+	if requireGrounding && !containsAnyStructuredText(query, []string{"筛选", "过滤"}) && !hasStructuredQueryGrounding(query, documents) {
+		return "", ""
+	}
+	return detectExplicitStructuredFilter(query)
+}
+
+func detectExplicitStructuredFilter(query string) (string, string) {
+	if eqIndex := strings.Index(query, "="); eqIndex > 0 {
+		field := extractStructuredFilterField(query[:eqIndex])
+		value := trimStructuredQueryValue(strings.TrimSpace(query[eqIndex+1:]))
+		if field != "" && value != "" && !isStructuredQuestionValue(value) {
+			return field, value
+		}
+	}
+	for _, verb := range []string{"筛选", "过滤", "查找", "查询"} {
+		verbIndex := strings.Index(query, verb)
+		if verbIndex < 0 {
+			continue
+		}
+		remainder := strings.TrimSpace(query[verbIndex+len(verb):])
+		for _, marker := range []string{"等于", "为", "是", "：", ":"} {
+			markerIndex := strings.Index(remainder, marker)
+			if markerIndex <= 0 {
+				continue
+			}
+			field := extractStructuredFilterField(remainder[:markerIndex])
+			value := trimStructuredQueryValue(strings.TrimSpace(remainder[markerIndex+len(marker):]))
+			if field != "" && value != "" && !isStructuredQuestionValue(value) {
+				return field, value
+			}
+		}
+	}
 	return "", ""
+}
+
+func extractStructuredFilterField(raw string) string {
+	field := strings.TrimRight(strings.TrimSpace(raw), " \t，。；;、?？!！'\"`")
+	if field == "" {
+		return ""
+	}
+	for _, sep := range []string{" ", "\t", "，", ",", "。", "；", ";", "、", "：", ":", "中", "里", "的"} {
+		if idx := strings.LastIndex(field, sep); idx >= 0 {
+			candidate := strings.TrimSpace(field[idx+len(sep):])
+			if candidate != "" {
+				field = candidate
+			}
+		}
+	}
+	prefixes := []string{"筛选", "过滤", "查找", "查询", "找出", "列出", "展示", "查看", "统计", "获取", "检索", "所有", "全部", "其中", "满足", "条件", "按", "字段", "列"}
+	for {
+		changed := false
+		for _, prefix := range prefixes {
+			if strings.HasPrefix(field, prefix) {
+				trimmed := strings.TrimSpace(strings.TrimPrefix(field, prefix))
+				if trimmed != "" {
+					field = trimmed
+					changed = true
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+	return strings.Trim(field, " \t，。；;、?？!！'\"`")
 }
 
 func isStructuredQuestionValue(value string) bool {
@@ -227,7 +370,7 @@ func isStructuredQuestionValue(value string) bool {
 	if value == "" {
 		return true
 	}
-	for _, marker := range []string{"多少", "几", "什么", "谁", "哪", "哪个", "哪些"} {
+	for _, marker := range []string{"多少", "几", "什么", "谁", "哪", "哪个", "哪些", "怎么", "怎样", "如何", "为什么"} {
 		if strings.HasPrefix(value, marker) {
 			return true
 		}
@@ -326,22 +469,22 @@ func isStructuredCountQuestion(query string) bool {
 		containsAnyStructuredText(query, []string{"记录", "行", "条", "数据", "人员", "名单", "用户", "教师", "老师", "员工"})
 }
 
-func renderStructuredQueryAnswer(query string, plan structuredQueryPlan, documents []structuredTableDocument) string {
+func renderStructuredQueryAnswer(query string, plan structuredQueryPlan, documents []structuredTableDocument) (string, []structuredTableDocument) {
 	switch plan.Intent {
 	case structuredIntentCount:
-		return renderStructuredCountAnswer(documents)
+		return renderStructuredCountAnswer(documents), documents
 	case structuredIntentPreview:
-		return renderStructuredPreviewAnswer(query, documents)
+		return renderStructuredPreviewAnswer(query, documents), documents
 	case structuredIntentFilter:
 		return renderStructuredFilterAnswer(plan, documents)
 	case structuredIntentMax, structuredIntentMin:
-		return renderStructuredExtremumAnswer(plan, documents)
+		return renderStructuredExtremumAnswer(plan, documents), documents
 	case structuredIntentAverage:
-		return renderStructuredAverageAnswer(plan, documents)
+		return renderStructuredAverageAnswer(plan, documents), documents
 	case structuredIntentGroup:
-		return renderStructuredGroupAnswer(plan, documents)
+		return renderStructuredGroupAnswer(plan, documents), documents
 	default:
-		return ""
+		return "", nil
 	}
 }
 
@@ -373,7 +516,7 @@ func renderStructuredPreviewAnswer(query string, documents []structuredTableDocu
 	return renderStructuredRowsAnswer("数据预览", matches, limit)
 }
 
-func renderStructuredFilterAnswer(plan structuredQueryPlan, documents []structuredTableDocument) string {
+func renderStructuredFilterAnswer(plan structuredQueryPlan, documents []structuredTableDocument) (string, []structuredTableDocument) {
 	matches := collectStructuredRows(documents, plan.FilterField, plan.FilterValue)
 	if len(matches) == 0 {
 		return strings.TrimSpace(fmt.Sprintf(`## 筛选结果
@@ -383,13 +526,27 @@ func renderStructuredFilterAnswer(plan structuredQueryPlan, documents []structur
 - **筛选条件**：%s = %s
 - **命中数量**：0 条
 
-> 当前结构化文件中没有找到符合条件的记录。`, plan.FilterField, plan.FilterValue))
+> 当前结构化文件中没有找到符合条件的记录。`, plan.FilterField, plan.FilterValue)), nil
 	}
 	return renderStructuredRowsAnswer(
 		fmt.Sprintf("筛选结果：%s = %s", plan.FilterField, plan.FilterValue),
 		matches,
 		structuredAnswerPreviewLimit,
-	)
+	), matchedStructuredDocuments(documents, matches)
+}
+
+func matchedStructuredDocuments(documents []structuredTableDocument, matches []structuredRowMatch) []structuredTableDocument {
+	matchedIDs := make(map[string]struct{}, len(matches))
+	for _, match := range matches {
+		matchedIDs[match.Document.ID] = struct{}{}
+	}
+	filtered := make([]structuredTableDocument, 0, len(matchedIDs))
+	for _, document := range documents {
+		if _, ok := matchedIDs[document.Document.ID]; ok {
+			filtered = append(filtered, document)
+		}
+	}
+	return filtered
 }
 
 func renderStructuredExtremumAnswer(plan structuredQueryPlan, documents []structuredTableDocument) string {
@@ -517,17 +674,25 @@ func renderStructuredGroupAnswer(plan structuredQueryPlan, documents []structure
 }
 
 func collectStructuredRows(documents []structuredTableDocument, field, value string) []structuredRowMatch {
+	trimmedField := strings.TrimSpace(field)
+	trimmedValue := strings.TrimSpace(value)
 	matches := make([]structuredRowMatch, 0)
 	for _, document := range documents {
 		for _, table := range document.Tables {
-			filterIndex := structuredHeaderIndex(table.Headers, field)
+			filterIndex := -1
+			if trimmedField != "" {
+				filterIndex = structuredHeaderIndex(table.Headers, trimmedField)
+				if filterIndex < 0 {
+					continue
+				}
+			}
 			for _, row := range table.Rows {
 				if filterIndex >= 0 {
-					if filterIndex >= len(row.Values) || !strings.EqualFold(strings.TrimSpace(row.Values[filterIndex]), strings.TrimSpace(value)) {
+					if filterIndex >= len(row.Values) || !strings.EqualFold(strings.TrimSpace(row.Values[filterIndex]), trimmedValue) {
 						continue
 					}
 				}
-				matches = append(matches, structuredRowMatch{Table: table, Row: row})
+				matches = append(matches, structuredRowMatch{Document: document.Document, Table: table, Row: row})
 			}
 		}
 	}
