@@ -119,6 +119,12 @@ func (s *AppService) StartDocumentWriteJob(knowledgeBaseID, documentID, operatio
 	if err != nil {
 		return model.IndexJob{}, err
 	}
+	if doc.Wiki != nil {
+		return model.IndexJob{}, &WikiError{409, "wiki_revision_required", "wiki pages must be changed through a versioned compilation"}
+	}
+	if err := validateDocumentTextEditable(doc); err != nil {
+		return model.IndexJob{}, err
+	}
 
 	now := util.NowRFC3339()
 	jobID := util.NextID("job")

@@ -1201,6 +1201,14 @@ func (s *AppService) RewriteDocumentContent(knowledgeBaseID, documentID, content
 	return s.rewriteDocumentContent(knowledgeBaseID, documentID, content)
 }
 
+func validateDocumentTextEditable(document model.Document) error {
+	target := strings.TrimSpace(document.Path)
+	if target == "" {
+		target = strings.TrimSpace(document.Name)
+	}
+	return util.ValidateTextEditableDocumentPath(target)
+}
+
 // rewriteDocumentContent 由持有文档锁的覆盖或追加入口调用，保证正文读取到发布处于同一操作中。
 func (s *AppService) rewriteDocumentContent(knowledgeBaseID, documentID, content string) (model.Document, error) {
 	document, err := s.GetDocument(knowledgeBaseID, documentID)
@@ -1209,6 +1217,18 @@ func (s *AppService) rewriteDocumentContent(knowledgeBaseID, documentID, content
 	}
 	if document.Wiki != nil {
 		return model.Document{}, &WikiError{409, "wiki_revision_required", "wiki pages must be changed through a versioned compilation"}
+	}
+	if err := validateDocumentTextEditable(document); err != nil {
+		return model.Document{}, err
+	}
+	// 先在内存中校验并提取规范正文、检查重复，再写入磁盘或记录 Wiki 来源变更。
+	extracted, err := util.ExtractTextEditableDocumentContent(document.Path, content)
+	if err != nil {
+		return model.Document{}, err
+	}
+	checksum := hashDocumentContent(extracted)
+	if existing, duplicated := s.findDuplicateDocument(document.KnowledgeBaseID, checksum, document.ID); duplicated {
+		return model.Document{}, &DuplicateDocumentError{Existing: existing}
 	}
 	// 覆盖前保留旧来源版本；新正文写入后立即使依赖页失效。
 	oldContent, err := util.ExtractDocumentText(document.Path)
@@ -1222,11 +1242,7 @@ func (s *AppService) rewriteDocumentContent(knowledgeBaseID, documentID, content
 	if err := os.WriteFile(document.Path, []byte(content), 0o644); err != nil {
 		return model.Document{}, fmt.Errorf("rewrite document file: %w", err)
 	}
-	extracted, err := util.ExtractDocumentText(document.Path)
-	if err != nil {
-		return model.Document{}, err
-	}
-	document.ContentChecksum = hashDocumentContent(extracted)
+	document.ContentChecksum = checksum
 	document, err = s.snapshotWikiSource(document, extracted)
 	if err != nil {
 		return model.Document{}, err
@@ -1237,9 +1253,9 @@ func (s *AppService) rewriteDocumentContent(knowledgeBaseID, documentID, content
 	// 正文已更新，后续失败必须标记新内容尚不可检索，并保留正文供用户重建。
 	document.Size = int64(len([]byte(content)))
 	document.SizeLabel = util.FormatFileSize(document.Size)
-	document.ContentPreview = util.BuildContentPreviewFromText(content)
+	document.ContentPreview = util.BuildContentPreviewFromText(extracted)
 
-	markdownPath, err := s.writeMarkdownArchive(document, content)
+	markdownPath, err := s.writeMarkdownArchive(document, extracted)
 	if err != nil {
 		if persistErr := s.persistReindexError(document, err, true); persistErr != nil {
 			return model.Document{}, fmt.Errorf("%w; persist rewrite error: %v", err, persistErr)
@@ -1251,7 +1267,7 @@ func (s *AppService) rewriteDocumentContent(knowledgeBaseID, documentID, content
 	document.Status = "processing"
 
 	// 与手动重建共用失败状态契约，避免 MCP 更新失败后仍显示旧的 indexed 元数据。
-	indexed, err := s.reindexExistingDocument(document, content)
+	indexed, err := s.reindexExistingDocument(document, extracted)
 	if err != nil {
 		if persistErr := s.persistReindexError(document, err, true); persistErr != nil {
 			return model.Document{}, fmt.Errorf("%w; persist rewrite error: %v", err, persistErr)
