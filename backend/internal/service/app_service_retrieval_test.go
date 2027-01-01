@@ -7,7 +7,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"ai-localbase/internal/model"
 )
@@ -863,5 +865,277 @@ func TestDenseOnlyModePreservesLowConfidenceFiltering(t *testing.T) {
 	ranked := service.rerankCandidates(context.Background(), candidates, "数据库连接池参数")
 	if len(ranked) != 0 {
 		t.Fatalf("expected low-confidence dense-only hit to be dropped, got %+v", ranked)
+	}
+}
+
+func TestChunksTotalCharsCountsChineseRunes(t *testing.T) {
+	chunk800 := strings.Repeat("测", 800)
+	if len(chunk800) <= 2000 {
+		t.Fatalf("expected 800 Chinese runes to exceed 2000 UTF-8 bytes, got %d bytes", len(chunk800))
+	}
+
+	single := []RetrievedChunk{{DocumentChunk: DocumentChunk{Text: chunk800}}}
+	if got := chunksTotalChars(single); got != 800 {
+		t.Fatalf("expected 800 runes for single Chinese chunk, got %d", got)
+	}
+
+	two := []RetrievedChunk{
+		{DocumentChunk: DocumentChunk{Text: chunk800}},
+		{DocumentChunk: DocumentChunk{Text: chunk800}},
+	}
+	if got := chunksTotalChars(two); got != 1600 {
+		t.Fatalf("expected 1600 runes for two Chinese chunks, got %d", got)
+	}
+
+	three := append(two, RetrievedChunk{DocumentChunk: DocumentChunk{Text: chunk800}})
+	if got := chunksTotalChars(three); got != 2400 {
+		t.Fatalf("expected 2400 runes for three Chinese chunks, got %d", got)
+	}
+}
+
+func TestLLMContextCompressorRuneThresholdAndPromptPreservesAnchors(t *testing.T) {
+	var llmCalls atomic.Int32
+	var capturedPrompt string
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		llmCalls.Add(1)
+		var payload struct {
+			Messages []model.ChatMessage `json:"messages"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Fatalf("decode chat request: %v", err)
+		}
+		if len(payload.Messages) > 0 {
+			capturedPrompt = payload.Messages[0].Content
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"message": map[string]any{
+					"role":    "assistant",
+					"content": "[policy.md#1] 2026-05-01 生效，限额 3800 元，编号 XK-2041。",
+				},
+			}},
+		})
+	}))
+	t.Cleanup(server.Close)
+
+	compressor := NewLLMContextCompressor(NewLLMService(), 800)
+	compressor.SetChatConfigProvider(func() model.ChatModelConfig {
+		return model.ChatModelConfig{
+			Provider: "openai-compatible",
+			BaseURL:  server.URL,
+			Model:    "fixture-chat",
+		}
+	})
+
+	// One 800-rune Chinese chunk (~2400 UTF-8 bytes) must NOT trigger compression.
+	singleChunk := []RetrievedChunk{{
+		DocumentChunk: DocumentChunk{
+			DocumentID:   "doc-1",
+			DocumentName: "policy.md",
+			Index:        0,
+			Text:         strings.Repeat("汉", 800),
+		},
+	}}
+	compressed, err := compressor.Compress(context.Background(), "生效日期和限额是多少", singleChunk)
+	if err != nil {
+		t.Fatalf("unexpected error for <=2000 runes: %v", err)
+	}
+	if compressed != "" || llmCalls.Load() != 0 {
+		t.Fatalf("expected no compression for 800 Chinese runes, got compressed=%q calls=%d", compressed, llmCalls.Load())
+	}
+
+	// Three chunks totaling >2000 Unicode runes must trigger compression with anchor-preserving prompt.
+	largeChunks := []RetrievedChunk{
+		{DocumentChunk: DocumentChunk{DocumentID: "doc-1", DocumentName: "policy.md", Index: 0, Text: "生效日期2026-05-01，限额3800元，设备XK-2041。" + strings.Repeat("甲", 800)}},
+		{DocumentChunk: DocumentChunk{DocumentID: "doc-1", DocumentName: "policy.md", Index: 1, Text: strings.Repeat("乙", 800)}},
+		{DocumentChunk: DocumentChunk{DocumentID: "doc-2", DocumentName: "guide.md", Index: 2, Text: strings.Repeat("丙", 500)}},
+	}
+	compressed, err = compressor.Compress(context.Background(), "生效日期和限额是多少", largeChunks)
+	if err != nil {
+		t.Fatalf("unexpected error for >2000 runes: %v", err)
+	}
+	if llmCalls.Load() != 1 {
+		t.Fatalf("expected 1 LLM call for >2000 runes, got %d", llmCalls.Load())
+	}
+	if !strings.Contains(compressed, "[policy.md#1]") {
+		t.Fatalf("expected compressed output to be returned, got %q", compressed)
+	}
+	for _, want := range []string{"[DocumentName#Index]", "[policy.md#1]", "[guide.md#3]", "数字", "日期", "术语"} {
+		if !strings.Contains(capturedPrompt, want) {
+			t.Fatalf("expected compression prompt to contain %q, got %q", want, capturedPrompt)
+		}
+	}
+}
+
+type stubSemanticReranker struct {
+	calls atomic.Int32
+}
+
+func (r *stubSemanticReranker) Rerank(ctx context.Context, query string, chunks []RetrievedChunk) ([]RetrievedChunk, error) {
+	r.calls.Add(1)
+	out := make([]RetrievedChunk, len(chunks))
+	copy(out, chunks)
+	return out, nil
+}
+
+func TestSemanticCacheScopeIsolatesRerankerAndChatRewriteConfig(t *testing.T) {
+	embeddingServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req openAIEmbeddingRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		data := make([]map[string]any, 0, len(req.Input))
+		for i := range req.Input {
+			data = append(data, map[string]any{"index": i, "embedding": []float64{1, 0, 0}})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+	}))
+	t.Cleanup(embeddingServer.Close)
+
+	var qdrantCalls atomic.Int32
+	qdrantServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		qdrantCalls.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{"result": []map[string]any{{
+			"id":    "c1",
+			"score": 0.9,
+			"payload": map[string]any{
+				"chunk_id":          "c1",
+				"document_id":       "doc-1",
+				"document_name":     "a.md",
+				"knowledge_base_id": "kb-1",
+				"text":              "退款审批流程说明",
+				"chunk_index":       0,
+			},
+		}}})
+	}))
+	t.Cleanup(qdrantServer.Close)
+
+	svc := NewAppService(nil, nil, nil, model.ServerConfig{UploadDir: t.TempDir()})
+	defer svc.Close()
+	svc.qdrant = NewQdrantService(model.ServerConfig{QdrantURL: qdrantServer.URL, QdrantVectorSize: 3})
+	cache := NewSemanticCache(0.95, 20, time.Minute)
+	svc.SetSemanticCache(cache)
+	svc.state.Mu.Lock()
+	svc.state.Config.Embedding = model.EmbeddingConfig{
+		Provider: "openai-compatible",
+		BaseURL:  embeddingServer.URL,
+		Model:    "fixture-embed",
+	}
+	svc.state.KnowledgeBases["kb-1"] = model.KnowledgeBase{
+		ID:   "kb-1",
+		Name: "KB 1",
+		Documents: []model.Document{{
+			ID:              "doc-1",
+			KnowledgeBaseID: "kb-1",
+			Name:            "a.md",
+			Status:          "indexed",
+		}},
+	}
+	svc.state.Mu.Unlock()
+
+	baseReq := model.ChatCompletionRequest{
+		KnowledgeBaseID: "kb-1",
+		Messages:        []model.ChatMessage{{Role: "user", Content: "退款审批流程"}},
+	}
+
+	// 1. Reranker disabled: first call misses cache, second hits cache.
+	if _, err := svc.EvaluateRetrieve(baseReq); err != nil {
+		t.Fatalf("retrieve without reranker #1: %v", err)
+	}
+	if qdrantCalls.Load() != 1 {
+		t.Fatalf("expected 1 qdrant call, got %d", qdrantCalls.Load())
+	}
+	if _, err := svc.EvaluateRetrieve(baseReq); err != nil {
+		t.Fatalf("retrieve without reranker #2: %v", err)
+	}
+	if qdrantCalls.Load() != 1 {
+		t.Fatalf("expected cache hit without reranker, got %d qdrant calls", qdrantCalls.Load())
+	}
+
+	// 2. Enabling semantic reranker must isolate cache scope and trigger a fresh retrieval + rerank.
+	reranker := &stubSemanticReranker{}
+	svc.serverConfig.EnableSemanticReranker = true
+	svc.SetReranker(reranker)
+	if _, err := svc.EvaluateRetrieve(baseReq); err != nil {
+		t.Fatalf("retrieve with reranker #1: %v", err)
+	}
+	if qdrantCalls.Load() != 2 || reranker.calls.Load() != 1 {
+		t.Fatalf("expected cache miss after enabling reranker, got qdrant=%d reranker=%d", qdrantCalls.Load(), reranker.calls.Load())
+	}
+	if _, err := svc.EvaluateRetrieve(baseReq); err != nil {
+		t.Fatalf("retrieve with reranker #2: %v", err)
+	}
+	if qdrantCalls.Load() != 2 || reranker.calls.Load() != 1 {
+		t.Fatalf("expected cache hit with reranker enabled, got qdrant=%d reranker=%d", qdrantCalls.Load(), reranker.calls.Load())
+	}
+
+	// 3. When queryRewriter is enabled, resolved chat Provider/BaseURL/Model isolate cache scope, while APIKey is excluded.
+	rewriter := &stubQueryRewriter{
+		rewriteFunc: func(ctx context.Context, query string, history []string, chatConfig model.ChatModelConfig) (QueryRewriteResult, error) {
+			return QueryRewriteResult{OriginalQuery: query, RewrittenQueries: []string{query}}, nil
+		},
+	}
+	svc.SetQueryRewriter(rewriter)
+
+	reqModelA := baseReq
+	reqModelA.Config = model.ChatModelConfig{
+		Provider: "openai",
+		BaseURL:  "https://api-a.example",
+		Model:    "model-a",
+		APIKey:   "sk-secret-alpha-123",
+	}
+	if _, err := svc.EvaluateRetrieve(reqModelA); err != nil {
+		t.Fatalf("retrieve with chat model A: %v", err)
+	}
+	if rewriter.calls != 1 {
+		t.Fatalf("expected 1 rewriter call for model A, got %d", rewriter.calls)
+	}
+
+	// Verify APIKey never leaks into cache scope keys.
+	cache.mu.RLock()
+	for _, entry := range cache.entries {
+		if strings.Contains(entry.Scope, "sk-secret-alpha-123") {
+			cache.mu.RUnlock()
+			t.Fatalf("APIKey must never be included in cacheScope: %q", entry.Scope)
+		}
+	}
+	cache.mu.RUnlock()
+
+	// Changing only APIKey must hit the same cache scope.
+	reqModelADiffKey := reqModelA
+	reqModelADiffKey.Config.APIKey = "sk-secret-beta-456"
+	if _, err := svc.EvaluateRetrieve(reqModelADiffKey); err != nil {
+		t.Fatalf("retrieve with chat model A different APIKey: %v", err)
+	}
+	if rewriter.calls != 1 {
+		t.Fatalf("expected cache hit when only APIKey changes, got %d rewriter calls", rewriter.calls)
+	}
+
+	// Changing Model, Provider, or BaseURL must miss the cache and call rewriter.
+	reqModelB := reqModelA
+	reqModelB.Config.Model = "model-b"
+	if _, err := svc.EvaluateRetrieve(reqModelB); err != nil {
+		t.Fatalf("retrieve with chat model B: %v", err)
+	}
+	if rewriter.calls != 2 {
+		t.Fatalf("expected cache miss for different chat Model, got %d rewriter calls", rewriter.calls)
+	}
+
+	reqProviderC := reqModelA
+	reqProviderC.Config.Provider = "anthropic"
+	if _, err := svc.EvaluateRetrieve(reqProviderC); err != nil {
+		t.Fatalf("retrieve with chat provider C: %v", err)
+	}
+	if rewriter.calls != 3 {
+		t.Fatalf("expected cache miss for different chat Provider, got %d rewriter calls", rewriter.calls)
+	}
+
+	reqBaseURLD := reqModelA
+	reqBaseURLD.Config.BaseURL = "https://api-d.example"
+	if _, err := svc.EvaluateRetrieve(reqBaseURLD); err != nil {
+		t.Fatalf("retrieve with chat baseURL D: %v", err)
+	}
+	if rewriter.calls != 4 {
+		t.Fatalf("expected cache miss for different chat BaseURL, got %d rewriter calls", rewriter.calls)
 	}
 }
