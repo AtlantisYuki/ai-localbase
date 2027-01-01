@@ -1360,3 +1360,20 @@ func TestIndexDocumentDuplicateAndFailureDoNotLeaveWikiSnapshot(t *testing.T) {
 		t.Fatalf("expected markdown archive %s to be rolled back on failure, stat err=%v", failArchivePath, statErr)
 	}
 }
+
+// TestRebuildQdrantIndexRejectsEmptyStateBeforeDeletingCollections 验证状态丢失时默认重建不会清空现有集合。
+func TestRebuildQdrantIndexRejectsEmptyStateBeforeDeletingCollections(t *testing.T) {
+	env := newRebuildTestEnv(t, "test_kb_")
+	env.service.state.Mu.Lock()
+	env.service.state.KnowledgeBases = map[string]model.KnowledgeBase{}
+	env.service.state.Mu.Unlock()
+	env.qdrantMock.seedCollection("test_kb_kb-1")
+
+	_, err := env.service.RebuildQdrantIndexFromUploads(context.Background(), RebuildQdrantIndexRequest{Confirm: true})
+	if !errors.Is(err, ErrRebuildKnowledgeBaseNotFound) {
+		t.Fatalf("expected empty state to be rejected, got %v", err)
+	}
+	if !env.qdrantMock.hasCollection("test_kb_kb-1") {
+		t.Fatal("existing collection must survive a rejected rebuild")
+	}
+}

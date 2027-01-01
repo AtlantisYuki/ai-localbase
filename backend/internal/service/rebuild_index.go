@@ -178,6 +178,16 @@ func (s *AppService) RebuildQdrantIndexFromUploads(ctx context.Context, req Rebu
 		}
 	}
 
+	// 登记状态为空多半是状态文件丢失；此时清空集合会得到空索引，必须先拒绝并提示改用磁盘恢复。
+	if !scopedRebuild && !req.DiscoverUnregistered && len(previousKBs) == 0 {
+		emptyErr := fmt.Errorf("%w: no registered knowledge bases, set discoverUnregistered=true to recover from uploads", ErrRebuildKnowledgeBaseNotFound)
+		s.recordRebuildIndexLog(correlationID, logKBID, logKBName, "validate_kb", model.OperationStatusFailed, startedAt, RebuildQdrantIndexResult{
+			StateBackupPath: backupPath,
+			UploadDir:       uploadDir,
+		}, emptyErr, nil)
+		return RebuildQdrantIndexResult{}, emptyErr
+	}
+
 	docLookup := newRebuildDocumentLookup(previousKBs)
 	sanitizedToKBID := make(map[string]string, len(previousKBs))
 	for id := range previousKBs {
