@@ -75,14 +75,23 @@ func TestWikiSemanticLintRejectsUnreadAndChangedEvidence(t *testing.T) {
 				"page-changed":   "semantic page changed during inspection",
 				"source-changed": "semantic source changed during inspection",
 			}[scenario]
-			if job.Status != "partial" || job.CheckedPages != 0 || modelCalls.Load() != 1 || job.Error != expectedError {
+			// 未读页面的疑点在首批纠错一次后丢弃；第二批实际读到该页，检查继续并只保存这一条。
+			wantChecked, wantCalls, wantSaved := 0, int32(1), 0
+			if scenario == "unread" {
+				wantChecked, wantCalls, wantSaved = 16, 3, 1
+			}
+			if job.Status != "partial" || job.CheckedPages != wantChecked || int32(modelCalls.Load()) != wantCalls || job.Error != expectedError {
 				t.Fatalf("invalid evidence accepted: %+v", job)
 			}
 			result, _ := s.WikiIssues(id, "", 0, 100)
+			saved := 0
 			for _, issue := range result["items"].([]model.WikiIssue) {
 				if issue.Type == "unsupported-claim" {
-					t.Fatal("invalid semantic result was saved")
+					saved++
 				}
+			}
+			if saved != wantSaved {
+				t.Fatalf("want %d grounded semantic results saved, got %d", wantSaved, saved)
 			}
 		})
 	}
@@ -839,6 +848,44 @@ func TestWikiSemanticLintL1L2CoverageAndReadSetValidation(t *testing.T) {
 			j = waitWikiJob(t, s, kbID, j.ID)
 			if j.Status != "partial" || j.Error != tc.wantError {
 				t.Fatalf("case %s: want partial with %q, got %+v", tc.name, tc.wantError, j)
+			}
+		})
+	}
+
+	// 2.1 无效疑点先纠错一次；纠错后仍无效时只丢弃该条，同批有效疑点照常保存。
+	goodIssue := model.WikiIssue{Type: "suspected-contradiction", FactIDs: []string{"fact-active-1"}, RuleIDs: []string{"rule-active-1"}, Reason: "有效疑点"}
+	badIssue := rejectCases[2].issue
+	for _, tc := range []struct {
+		name       string
+		fixOnRetry bool
+		wantStatus string
+	}{{"retry-fixed", true, "succeeded"}, {"retry-still-bad", false, "partial"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := s.commitWikiChange(kbID, func(kb *model.KnowledgeBase) error { kb.Wiki.Issues = nil; return nil }); err != nil {
+				t.Fatal(err)
+			}
+			calls := 0
+			responder = func(wikiLintBatchPayload) string {
+				calls++
+				issues := []model.WikiIssue{badIssue, goodIssue}
+				if calls > 1 && tc.fixOnRetry {
+					issues = []model.WikiIssue{goodIssue}
+				}
+				raw, _ := json.Marshal(map[string]any{"issues": issues})
+				return string(raw)
+			}
+			j, _, err := s.StartWikiJob(kbID, model.WikiJobRequest{Kind: "lint", RequestKey: tc.name, Semantic: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			j = waitWikiJob(t, s, kbID, j.ID)
+			if j.Status != tc.wantStatus || j.CheckedPages != j.TotalPages || j.ProcessedBatches != j.TotalBatches || calls != 2 {
+				t.Fatalf("want %s with full coverage after one retry, calls=%d job=%+v", tc.wantStatus, calls, j)
+			}
+			resp, _ := s.WikiIssues(kbID, "open", 0, 20)
+			items := resp["items"].([]model.WikiIssue)
+			if len(items) != 1 || items[0].Reason != goodIssue.Reason {
+				t.Fatalf("expected only the grounded issue to be saved, got %+v", items)
 			}
 		})
 	}

@@ -651,7 +651,8 @@ const KnowledgePanel: React.FC<KnowledgePanelProps> = ({
   const openIssuesCount = wikiOverview?.counts.issues ?? 0
   const attentionCount = factsConflictCount + openIssuesCount
   const explicitRulesCount = wikiOverview?.counts.explicitRules ?? 0
-  const factsActiveCount = wikiOverview?.counts.factsActive ?? 0
+  // 与要点清单口径一致：来源已更新但仍生效的要点也计入。
+  const factsActiveCount = (wikiOverview?.counts.factsActive ?? 0) + (wikiOverview?.counts.factsStale ?? 0)
   const wikiPagesCount = wikiOverview?.counts.pages ?? 0
   const totalFailedAttention = Math.max(failedJobCount, learnStats.failed)
 
