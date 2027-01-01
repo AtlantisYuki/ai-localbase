@@ -2941,6 +2941,21 @@ func selectWithRetrievalPolicy(candidates []RetrievedChunk, finalTopK, perDocume
 	docSelected := make(map[string]int)
 	lineageSelected := make(map[string]int)
 	wikiLineageCovered := make(map[string]bool)
+	distilledLineageLimit := 0
+	if perDocumentLimit > 0 {
+		distilledLineageLimit = max(1, perDocumentLimit-1)
+	}
+	exceedsLineageLimit := func(chunk RetrievedChunk, limit int) bool {
+		if limit <= 0 {
+			return false
+		}
+		for _, key := range chunkLineageKeys(chunk) {
+			if lineageSelected[key] >= limit {
+				return true
+			}
+		}
+		return false
+	}
 
 	// 阶段 1a（存在 L2 原子事实时）：优先选入高相关活跃原子事实，并保证不挤占超过半数原文槽位。
 	distilledBudget := finalTopK
@@ -2962,6 +2977,9 @@ func selectWithRetrievalPolicy(candidates []RetrievedChunk, finalTopK, perDocume
 					continue
 				}
 				if docSelected[candidate.DocumentID] > 0 {
+					continue
+				}
+				if exceedsLineageLimit(candidate, distilledLineageLimit) {
 					continue
 				}
 				eaKey := strings.ToLower(strings.TrimSpace(candidate.FactEntity) + "::" + strings.TrimSpace(candidate.FactAttribute))
@@ -3006,11 +3024,13 @@ func selectWithRetrievalPolicy(candidates []RetrievedChunk, finalTopK, perDocume
 			if perDocumentLimit > 0 && docSelected[candidate.DocumentID] >= perDocumentLimit {
 				continue
 			}
-			blocked := false
-			for _, key := range chunkLineageKeys(candidate) {
-				if wikiLineageCovered[key] {
-					blocked = true
-					break
+			blocked := exceedsLineageLimit(candidate, distilledLineageLimit)
+			if !blocked {
+				for _, key := range chunkLineageKeys(candidate) {
+					if wikiLineageCovered[key] {
+						blocked = true
+						break
+					}
 				}
 			}
 			if blocked {
@@ -3046,14 +3066,7 @@ func selectWithRetrievalPolicy(candidates []RetrievedChunk, finalTopK, perDocume
 			if perDocumentLimit > 0 && docSelected[candidate.DocumentID] >= perDocumentLimit {
 				continue
 			}
-			blocked := false
-			for _, key := range chunkLineageKeys(candidate) {
-				if perDocumentLimit > 0 && lineageSelected[key] >= perDocumentLimit {
-					blocked = true
-					break
-				}
-			}
-			if blocked {
+			if exceedsLineageLimit(candidate, perDocumentLimit) {
 				continue
 			}
 			noveltyPenalty := maxTextSimilarity(candidate.Text, selected)
@@ -3061,6 +3074,41 @@ func selectWithRetrievalPolicy(candidates []RetrievedChunk, finalTopK, perDocume
 			if mmrScore > bestScore {
 				bestScore = mmrScore
 				bestIndex = i
+			}
+		}
+		if bestIndex < 0 {
+			break
+		}
+		picked := sourcePool[bestIndex]
+		selected = append(selected, picked)
+		docSelected[picked.DocumentID]++
+		for _, key := range chunkLineageKeys(picked) {
+			lineageSelected[key]++
+		}
+		sourcePool = append(sourcePool[:bestIndex], sourcePool[bestIndex+1:]...)
+	}
+
+	// 阶段 2b（有界回填）：若严格血缘过滤后仍有空闲槽位，优先补齐尚未入选一手原文的来源文档，
+	// 再按 MMR 补足剩余一手原文，且单文档始终不超过 perDocumentLimit。
+	for len(selected) < finalTopK && len(sourcePool) > 0 {
+		bestIndex := -1
+		bestScore := math.Inf(-1)
+		bestUncovered := false
+		for i := range sourcePool {
+			candidate := sourcePool[i]
+			if perDocumentLimit > 0 && docSelected[candidate.DocumentID] >= perDocumentLimit {
+				continue
+			}
+			uncovered := docSelected[candidate.DocumentID] == 0
+			if bestUncovered && !uncovered {
+				continue
+			}
+			noveltyPenalty := maxTextSimilarity(candidate.Text, selected)
+			mmrScore := mmrLambda*candidate.Score - (1-mmrLambda)*noveltyPenalty
+			if (uncovered && !bestUncovered) || mmrScore > bestScore {
+				bestScore = mmrScore
+				bestIndex = i
+				bestUncovered = uncovered
 			}
 		}
 		if bestIndex < 0 {
