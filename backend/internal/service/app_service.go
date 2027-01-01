@@ -887,7 +887,127 @@ func (s *AppService) DeleteKnowledgeBase(id string) (int, error) {
 		return remaining, err
 	}
 
+	if err := s.removeKnowledgeBaseFiles(id, removedKnowledgeBase); err != nil {
+		return remaining, err
+	}
+
 	return remaining, nil
+}
+
+// isPathWithinDir 验证目标路径严格位于指定根目录之内，防止路径穿越或误删根目录外的文件。
+func isPathWithinDir(root, target string) bool {
+	trimmedRoot := strings.TrimSpace(root)
+	trimmedTarget := strings.TrimSpace(target)
+	if trimmedRoot == "" || trimmedTarget == "" {
+		return false
+	}
+	absRoot, err := filepath.Abs(filepath.Clean(trimmedRoot))
+	if err != nil {
+		return false
+	}
+	absTarget, err := filepath.Abs(filepath.Clean(trimmedTarget))
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(absRoot, absTarget)
+	if err != nil {
+		return false
+	}
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	return true
+}
+
+// isSafeKnowledgeBaseCleanupDir 确保仅删除知识库专属子目录，绝不误删 uploads 根或其共享的 md/wiki 顶层目录。
+func isSafeKnowledgeBaseCleanupDir(uploadRoot, target string) bool {
+	if !isPathWithinDir(uploadRoot, target) {
+		return false
+	}
+	absRoot, err := filepath.Abs(filepath.Clean(uploadRoot))
+	if err != nil {
+		return false
+	}
+	absTarget, err := filepath.Abs(filepath.Clean(target))
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(absRoot, absTarget)
+	if err != nil {
+		return false
+	}
+	switch filepath.ToSlash(rel) {
+	case ".", "md", "wiki":
+		return false
+	default:
+		return true
+	}
+}
+
+// removeKnowledgeBaseFiles 清理知识库对应的上传目录、Markdown 归档目录、Wiki 目录及已登记文档文件。
+func (s *AppService) removeKnowledgeBaseFiles(id string, kb model.KnowledgeBase) error {
+	uploadRoot := strings.TrimSpace(s.serverConfig.UploadDir)
+	if uploadRoot == "" {
+		return nil
+	}
+
+	dirCandidates := []string{
+		util.KnowledgeBaseUploadDir(uploadRoot, id),
+		filepath.Join(uploadRoot, id),
+		filepath.Join(uploadRoot, "md", id),
+		filepath.Join(uploadRoot, "md", util.SanitizeFilename(id)),
+		filepath.Join(uploadRoot, "wiki", id),
+		filepath.Join(uploadRoot, "wiki", util.SanitizeFilename(id)),
+	}
+	seenDirs := map[string]struct{}{}
+	var firstErr error
+	for _, dir := range dirCandidates {
+		cleaned := filepath.Clean(dir)
+		if _, exists := seenDirs[cleaned]; exists {
+			continue
+		}
+		seenDirs[cleaned] = struct{}{}
+		if !isSafeKnowledgeBaseCleanupDir(uploadRoot, cleaned) {
+			continue
+		}
+		if err := os.RemoveAll(cleaned); err != nil && !os.IsNotExist(err) && firstErr == nil {
+			firstErr = err
+		}
+	}
+
+	seenFiles := map[string]struct{}{}
+	removeTrackedFile := func(path string) {
+		trimmed := strings.TrimSpace(path)
+		if trimmed == "" {
+			return
+		}
+		cleaned := filepath.Clean(trimmed)
+		if _, exists := seenFiles[cleaned]; exists {
+			return
+		}
+		seenFiles[cleaned] = struct{}{}
+		if !isPathWithinDir(uploadRoot, cleaned) {
+			return
+		}
+		if err := os.Remove(cleaned); err != nil && !os.IsNotExist(err) && firstErr == nil {
+			firstErr = err
+		}
+	}
+
+	for _, doc := range kb.Documents {
+		removeTrackedFile(doc.Path)
+		removeTrackedFile(doc.MarkdownPath)
+		for _, version := range doc.SourceRevisions {
+			removeTrackedFile(version.SnapshotPath)
+		}
+		if doc.Wiki != nil {
+			for _, version := range doc.Wiki.History {
+				removeTrackedFile(version.Path)
+			}
+		}
+	}
+
+	return firstErr
 }
 
 func (s *AppService) GetKnowledgeBaseDocuments(id string) ([]model.Document, error) {
@@ -1034,10 +1154,6 @@ func (s *AppService) indexDocument(document model.Document, logContext operation
 		return model.Document{}, indexErr
 	}
 	document.ContentChecksum = hashDocumentContent(content)
-	document, err = s.snapshotWikiSource(document, content)
-	if err != nil {
-		return model.Document{}, fmt.Errorf("snapshot wiki source: %w", err)
-	}
 	if existing, duplicated := s.findDuplicateDocument(document.KnowledgeBaseID, document.ContentChecksum, document.ID); duplicated {
 		indexErr := &DuplicateDocumentError{Existing: existing}
 		document.IndexErrorCode = indexErrorDuplicate
@@ -1048,19 +1164,33 @@ func (s *AppService) indexDocument(document model.Document, logContext operation
 		return model.Document{}, indexErr
 	}
 
+	indexSucceeded := false
+	createdSnapshotPath := ""
+	markdownPath := ""
+	defer func() {
+		if !indexSucceeded {
+			if markdownPath != "" {
+				_ = os.Remove(markdownPath)
+			}
+			if createdSnapshotPath != "" {
+				_ = os.Remove(createdSnapshotPath)
+				_ = os.Remove(filepath.Dir(createdSnapshotPath))
+			}
+		}
+	}()
+
+	document, createdSnapshotPath, err = s.snapshotWikiSourceTracked(document, content)
+	if err != nil {
+		return model.Document{}, fmt.Errorf("snapshot wiki source: %w", err)
+	}
+
 	stage = "write_markdown_archive"
-	markdownPath, err := s.writeMarkdownArchive(document, content)
+	markdownPath, err = s.writeMarkdownArchive(document, content)
 	if err != nil {
 		s.recordIndexDocumentLog(document, logContext, model.OperationStatusFailed, stage, "", startedAt, err, nil)
 		return model.Document{}, err
 	}
 	document.MarkdownPath = markdownPath
-	indexSucceeded := false
-	defer func() {
-		if !indexSucceeded {
-			_ = os.Remove(markdownPath)
-		}
-	}()
 
 	chunks := s.rag.BuildDocumentChunks(document, content)
 	if len(chunks) == 0 {

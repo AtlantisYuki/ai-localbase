@@ -2694,6 +2694,86 @@ func TestRouterRebuildQdrantIndexCreatesKBZeroFromUploads(t *testing.T) {
 	}
 }
 
+func TestRouterRebuildQdrantIndexRespectsDiscoverUnregisteredFlag(t *testing.T) {
+	engine, _, cleanup := newTestRouter(t)
+	defer cleanup()
+
+	probeResp := performJSONRequest(t, engine, http.MethodPost, "/api/admin/rebuild-qdrant-index", map[string]any{
+		"confirm": true,
+	})
+	if probeResp.Code != http.StatusOK {
+		t.Fatalf("expected initial rebuild 200, got %d, body=%s", probeResp.Code, probeResp.Body.String())
+	}
+	var probeBody struct {
+		Result struct {
+			UploadDir string `json:"uploadDir"`
+		} `json:"result"`
+	}
+	decodeJSONResponse(t, probeResp.Body.Bytes(), &probeBody)
+	if probeBody.Result.UploadDir == "" {
+		t.Fatalf("expected uploadDir from rebuild result")
+	}
+
+	orphanDir := filepath.Join(probeBody.Result.UploadDir, "kb-orphan")
+	if err := os.MkdirAll(orphanDir, 0o755); err != nil {
+		t.Fatalf("mkdir orphan dir: %v", err)
+	}
+	orphanFile := filepath.Join(orphanDir, "doc-1_orphan.md")
+	if err := os.WriteFile(orphanFile, []byte(strings.Repeat("孤儿目录测试内容。", 30)), 0o644); err != nil {
+		t.Fatalf("write orphan file: %v", err)
+	}
+
+	// 默认不传 discoverUnregistered：仅按状态重建，不创建 kb-orphan，并将孤儿文件记入 skippedFiles。
+	defaultResp := performJSONRequest(t, engine, http.MethodPost, "/api/admin/rebuild-qdrant-index", map[string]any{
+		"confirm": true,
+	})
+	if defaultResp.Code != http.StatusOK {
+		t.Fatalf("expected default rebuild 200, got %d, body=%s", defaultResp.Code, defaultResp.Body.String())
+	}
+	var defaultBody struct {
+		Result struct {
+			KnowledgeBases []model.KnowledgeBase `json:"knowledgeBases"`
+			SkippedFiles   []struct {
+				Path   string `json:"path"`
+				Reason string `json:"reason"`
+			} `json:"skippedFiles"`
+		} `json:"result"`
+	}
+	decodeJSONResponse(t, defaultResp.Body.Bytes(), &defaultBody)
+	for _, kb := range defaultBody.Result.KnowledgeBases {
+		if kb.ID == "kb-orphan" {
+			t.Fatalf("default rebuild should not resurrect kb-orphan, got %#v", defaultBody.Result.KnowledgeBases)
+		}
+	}
+	if len(defaultBody.Result.SkippedFiles) != 1 || defaultBody.Result.SkippedFiles[0].Path != orphanFile {
+		t.Fatalf("expected orphanFile in skippedFiles, got %#v", defaultBody.Result.SkippedFiles)
+	}
+
+	// 显式传 discoverUnregistered: true：灾难恢复模式允许导入 kb-orphan。
+	recoveryResp := performJSONRequest(t, engine, http.MethodPost, "/api/admin/rebuild-qdrant-index", map[string]any{
+		"confirm":              true,
+		"discoverUnregistered": true,
+	})
+	if recoveryResp.Code != http.StatusOK {
+		t.Fatalf("expected discovery rebuild 200, got %d, body=%s", recoveryResp.Code, recoveryResp.Body.String())
+	}
+	var recoveryBody struct {
+		Result struct {
+			KnowledgeBases []model.KnowledgeBase `json:"knowledgeBases"`
+		} `json:"result"`
+	}
+	decodeJSONResponse(t, recoveryResp.Body.Bytes(), &recoveryBody)
+	foundOrphan := false
+	for _, kb := range recoveryBody.Result.KnowledgeBases {
+		if kb.ID == "kb-orphan" && len(kb.Documents) == 1 {
+			foundOrphan = true
+		}
+	}
+	if !foundOrphan {
+		t.Fatalf("expected discoverUnregistered=true to recover kb-orphan, got %#v", recoveryBody.Result.KnowledgeBases)
+	}
+}
+
 func TestRouterOperationLogsIncludesUploadAndIndex(t *testing.T) {
 	engine, _, cleanup := newTestRouter(t)
 	defer cleanup()

@@ -3,6 +3,7 @@ package handler
 import (
 	"archive/zip"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -78,10 +79,11 @@ func (h *AppHandler) VerifyAccessToken(c *gin.Context) {
 }
 
 type rebuildQdrantIndexRequest struct {
-	Confirm           bool   `json:"confirm"`
-	KnowledgeBaseID   string `json:"knowledgeBaseId"`
-	KnowledgeBaseName string `json:"knowledgeBaseName"`
-	IncludeArchives   bool   `json:"includeArchives"`
+	Confirm              bool   `json:"confirm"`
+	KnowledgeBaseID      string `json:"knowledgeBaseId"`
+	KnowledgeBaseName    string `json:"knowledgeBaseName"`
+	IncludeArchives      bool   `json:"includeArchives"`
+	DiscoverUnregistered bool   `json:"discoverUnregistered"`
 }
 
 // RebuildQdrantIndex 按知识库隔离重建 Qdrant 索引；指定 knowledgeBaseId 时仅重建目标库，否则重建全部知识库。
@@ -93,14 +95,19 @@ func (h *AppHandler) RebuildQdrantIndex(c *gin.Context) {
 	}
 
 	result, err := h.appService.RebuildQdrantIndexFromUploads(c.Request.Context(), service.RebuildQdrantIndexRequest{
-		Confirm:           req.Confirm,
-		KnowledgeBaseID:   strings.TrimSpace(req.KnowledgeBaseID),
-		KnowledgeBaseName: strings.TrimSpace(req.KnowledgeBaseName),
-		IncludeArchives:   req.IncludeArchives,
+		Confirm:              req.Confirm,
+		KnowledgeBaseID:      strings.TrimSpace(req.KnowledgeBaseID),
+		KnowledgeBaseName:    strings.TrimSpace(req.KnowledgeBaseName),
+		IncludeArchives:      req.IncludeArchives,
+		DiscoverUnregistered: req.DiscoverUnregistered,
 	})
 	if err != nil {
-		if err == service.ErrRebuildConfirmationRequired {
+		if errors.Is(err, service.ErrRebuildConfirmationRequired) {
 			writeError(c, http.StatusBadRequest, err.Error())
+			return
+		}
+		if errors.Is(err, service.ErrRebuildKnowledgeBaseNotFound) {
+			writeError(c, http.StatusNotFound, err.Error())
 			return
 		}
 		writeError(c, http.StatusInternalServerError, err.Error())
