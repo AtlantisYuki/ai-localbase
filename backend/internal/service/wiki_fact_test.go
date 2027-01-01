@@ -140,7 +140,7 @@ func TestWikiFactPartialSupersedePreservesSiblingFacts(t *testing.T) {
 	}
 
 	// 验证最终事实状态：3 条 active（鉴权、分页上限、新编号），1 条 superseded（旧编号）
-	activeResp, err := s.WikiFacts(kbID, WikiFactStatusActive, "", "", 0, 20)
+	activeResp, err := s.WikiFacts(kbID, WikiFactStatusActive, "", "", "", 0, 20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,7 +148,7 @@ func TestWikiFactPartialSupersedePreservesSiblingFacts(t *testing.T) {
 	if len(activeFacts) != 3 {
 		t.Fatalf("expected 3 active facts, got %d: %+v", len(activeFacts), activeFacts)
 	}
-	supersededResp, err := s.WikiFacts(kbID, WikiFactStatusSuperseded, "", "", 0, 20)
+	supersededResp, err := s.WikiFacts(kbID, WikiFactStatusSuperseded, "", "", "", 0, 20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -270,7 +270,7 @@ func TestWikiFactConflictProtectsExplicitRule(t *testing.T) {
 	}
 
 	// 2. 冲突事实处于 conflict 挂起态，不能进入活跃召回，也不能直接升格 L1
-	conflictsResp, err := s.WikiFacts(kbID, WikiFactStatusConflict, "", "", 0, 20)
+	conflictsResp, err := s.WikiFacts(kbID, WikiFactStatusConflict, "", "", "", 0, 20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -298,27 +298,17 @@ func TestWikiFactConflictProtectsExplicitRule(t *testing.T) {
 		t.Fatalf("manual fact resolution failed: %+v err=%v", resolved, err)
 	}
 
-	// 5. 原始来源删除后，依赖该来源的 fact 标记为 missing-source 且结构 lint 报错
+	// 5. 原始来源删除后，唯一来源已全部消失的 fact 标记为 missing-source、清空索引代次并自动归档
 	if _, err := s.DeleteDocument(kbID, doc.ID); err != nil {
 		t.Fatal(err)
 	}
-	lintJob, _, err := s.StartWikiJob(kbID, model.WikiJobRequest{Kind: "lint", RequestKey: "lint-after-delete"})
+	archivedResp, err := s.WikiFacts(kbID, WikiFactStatusArchived, "missing-source", "", "", 0, 20)
 	if err != nil {
 		t.Fatal(err)
 	}
-	lintJob = waitWikiJob(t, s, kbID, lintJob.ID)
-	if lintJob.Status != "succeeded" {
-		t.Fatalf("lint job failed: %+v", lintJob)
-	}
-	issuesAfterDelete, _ := s.WikiIssues(kbID, "open", 0, 20)
-	foundMissing := false
-	for _, item := range issuesAfterDelete["items"].([]model.WikiIssue) {
-		if item.Type == "missing-source" && strings.Contains(item.Reason, doc.ID) {
-			foundMissing = true
-		}
-	}
-	if !foundMissing {
-		t.Fatalf("expected missing-source lint issue for fact after source deletion, got %+v", issuesAfterDelete["items"])
+	archivedFacts := archivedResp["items"].([]model.WikiFact)
+	if len(archivedFacts) != 1 || archivedFacts[0].ID != conflicts[0].ID || archivedFacts[0].Freshness != "missing-source" || archivedFacts[0].IndexGeneration != "" || archivedFacts[0].ResolutionNote == "" {
+		t.Fatalf("expected sole-source deleted fact to be archived with missing-source and resolutionNote, got %+v", archivedFacts)
 	}
 }
 
@@ -397,6 +387,21 @@ func TestWikiCompileBudgetsLargeActiveFactsByRelevance(t *testing.T) {
 		Wiki: &model.WikiPageMetadata{Revision: 1, PageType: "topic", Freshness: "fresh"},
 	})
 
+	// 注入一个独立历史来源文档，使 300 条合成活跃原子事实拥有有效且新鲜的 SourceRefs
+	historyBody := "历史业务口径基线说明。"
+	historyPath := doc.Path + ".history.md"
+	if err := os.WriteFile(historyPath, []byte(historyBody), 0600); err != nil {
+		t.Fatal(err)
+	}
+	historyDoc := s.AddDocument(kbID, model.Document{
+		ID:              "src-history-baseline",
+		KnowledgeBaseID: kbID,
+		Name:            "历史基线.md",
+		Path:            historyPath,
+		ContentChecksum: hashDocumentContent(historyBody),
+	})
+	historyRef := []model.WikiSourceRef{{DocumentID: historyDoc.ID, Checksum: historyDoc.ContentChecksum, Quote: historyBody}}
+
 	// 注入 300 条总计超过 75000 字符的活跃原子事实（远超 60000 字符请求硬上限）
 	if err := s.commitWikiChange(kbID, func(kb *model.KnowledgeBase) error {
 		filler := strings.Repeat("历史无关模块业务口径说明内容", 18)
@@ -409,6 +414,7 @@ func TestWikiCompileBudgetsLargeActiveFactsByRelevance(t *testing.T) {
 				Status:        WikiFactStatusActive,
 				Freshness:     "fresh",
 				EffectiveDate: "2026-08-01",
+				SourceRefs:    historyRef,
 				PageID:        "wiki-other",
 				CreatedAt:     "2026-08-01T00:00:00Z",
 				UpdatedAt:     "2026-08-01T00:00:00Z",
@@ -423,6 +429,7 @@ func TestWikiCompileBudgetsLargeActiveFactsByRelevance(t *testing.T) {
 				Status:        WikiFactStatusActive,
 				Freshness:     "fresh",
 				EffectiveDate: "2026-09-22",
+				SourceRefs:    historyRef,
 				PageID:        "wiki-target",
 				CreatedAt:     "2026-09-22T00:00:00Z",
 				UpdatedAt:     "2026-09-22T00:00:00Z",
@@ -435,6 +442,7 @@ func TestWikiCompileBudgetsLargeActiveFactsByRelevance(t *testing.T) {
 				Status:        WikiFactStatusActive,
 				Freshness:     "fresh",
 				EffectiveDate: "2026-09-22",
+				SourceRefs:    historyRef,
 				PageID:        "wiki-target",
 				CreatedAt:     "2026-09-22T00:00:00Z",
 				UpdatedAt:     "2026-09-22T00:00:00Z",
@@ -495,16 +503,16 @@ func TestWikiFactStateMachinePromoteGuardsAndAtomicAdjudicate(t *testing.T) {
 	if err := s.commitWikiChange(kbID, func(kb *model.KnowledgeBase) error {
 		kb.Wiki.Facts = []model.WikiFact{
 			{
-				ID:             "fact-old",
-				Entity:         "审批规则",
-				Attribute:      "回看入口",
-				Statement:      "节点完成后原链接失效。",
-				Status:         WikiFactStatusActive,
-				Freshness:      "fresh",
-				EffectiveDate:  "2026-07-01",
-				SourceRefs:     []model.WikiSourceRef{{DocumentID: doc.ID, Checksum: docChecksum, Quote: "原链接失效"}},
-				CreatedAt:      "2026-07-01T00:00:00Z",
-				UpdatedAt:      "2026-07-01T00:00:00Z",
+				ID:            "fact-old",
+				Entity:        "审批规则",
+				Attribute:     "回看入口",
+				Statement:     "节点完成后原链接失效。",
+				Status:        WikiFactStatusActive,
+				Freshness:     "fresh",
+				EffectiveDate: "2026-07-01",
+				SourceRefs:    []model.WikiSourceRef{{DocumentID: doc.ID, Checksum: docChecksum, Quote: "原链接失效"}},
+				CreatedAt:     "2026-07-01T00:00:00Z",
+				UpdatedAt:     "2026-07-01T00:00:00Z",
 			},
 			{
 				ID:             "fact-new",
@@ -1409,7 +1417,7 @@ func TestWikiMultiBatchFactAddConfirmAndSupersede(t *testing.T) {
 		}
 	}
 
-	activeResp, err := s.WikiFacts(kbID, WikiFactStatusActive, "", "", 0, 20)
+	activeResp, err := s.WikiFacts(kbID, WikiFactStatusActive, "", "", "", 0, 20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1431,7 +1439,7 @@ func TestWikiMultiBatchFactAddConfirmAndSupersede(t *testing.T) {
 		t.Fatalf("expected batch 2 fee fact supersedesId to resolve key to final fact ID, got %+v", byAttr["手续费率"])
 	}
 
-	supersededResp, err := s.WikiFacts(kbID, WikiFactStatusSuperseded, "", "", 0, 20)
+	supersededResp, err := s.WikiFacts(kbID, WikiFactStatusSuperseded, "", "", "", 0, 20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1689,5 +1697,296 @@ func TestWikiFactSupersedeAllowsRevisedSourceDocument(t *testing.T) {
 				t.Fatalf("expected target date to be kept, got %q", kb.Wiki.Facts[1].EffectiveDate)
 			}
 		})
+	}
+}
+
+// TestSelectWikiActiveFactsForBatchExcludesStaleAndMissingSource 验证编译提示仅纳入 usable（active 且 fresh）的原子事实，
+// 即使 stale 或 missing-source 事实仍处于 active 状态也必须被排除。
+func TestSelectWikiActiveFactsForBatchExcludesStaleAndMissingSource(t *testing.T) {
+	kb := model.KnowledgeBase{
+		ID: "kb-select-fresh",
+		Documents: []model.Document{
+			{ID: "doc-fresh", Name: "fresh.md", ContentChecksum: "sum-fresh"},
+			{ID: "doc-updated", Name: "updated.md", ContentChecksum: "sum-new"},
+		},
+		Wiki: &model.WikiState{
+			Enabled: true,
+			Facts: []model.WikiFact{
+				{
+					ID:         "fact-fresh",
+					Entity:     "退款",
+					Attribute:  "期限",
+					Statement:  "标准退款期限为七天。",
+					Status:     WikiFactStatusActive,
+					Freshness:  "fresh",
+					SourceRefs: []model.WikiSourceRef{{DocumentID: "doc-fresh", Checksum: "sum-fresh", Quote: "七天"}},
+				},
+				{
+					ID:         "fact-stale-flag",
+					Entity:     "退款",
+					Attribute:  "旧期限",
+					Statement:  "旧版退款期限为三天。",
+					Status:     WikiFactStatusActive,
+					Freshness:  "stale",
+					SourceRefs: []model.WikiSourceRef{{DocumentID: "doc-updated", Checksum: "sum-old", Quote: "三天"}},
+				},
+				{
+					ID:         "fact-stale-checksum",
+					Entity:     "退款",
+					Attribute:  "校验和过期",
+					Statement:  "即使 Freshness 字段仍写 fresh，校验和已变也不可用。",
+					Status:     WikiFactStatusActive,
+					Freshness:  "fresh",
+					SourceRefs: []model.WikiSourceRef{{DocumentID: "doc-updated", Checksum: "sum-old", Quote: "旧"}},
+				},
+				{
+					ID:         "fact-missing-source",
+					Entity:     "退款",
+					Attribute:  "已删来源",
+					Statement:  "依赖已删除文档的事实。",
+					Status:     WikiFactStatusActive,
+					Freshness:  "missing-source",
+					SourceRefs: []model.WikiSourceRef{{DocumentID: "doc-deleted", Checksum: "sum-del", Quote: "删"}},
+				},
+			},
+		},
+	}
+	batch := []wikiSourceInput{{DocumentID: "doc-fresh", Name: "fresh.md", Content: "退款期限"}}
+	picked := selectWikiActiveFactsForBatch(kb, batch, map[string]bool{"doc-fresh": true}, nil, nil, nil, 20000, 20)
+	if len(picked) != 1 || picked[0]["factId"] != "fact-fresh" {
+		t.Fatalf("expected only fact-fresh to be selected, got %+v", picked)
+	}
+}
+
+// TestWikiOverviewAndFactsFreshnessSummaryAndFilter 验证 WikiOverview 与 WikiFacts 仅将 fresh active 事实计入
+// factsActive/active，将失效的 active 事实计入 factsStale，并支持 freshness 查询过滤。
+func TestWikiOverviewAndFactsFreshnessSummaryAndFilter(t *testing.T) {
+	s, kbID, doc1 := wikiFixture(t, func(model.ChatCompletionRequest) (string, int) { return `{"pages":[]}`, 200 })
+
+	dir := t.TempDir()
+	doc2Body := "VIP 客户支持 30 天退货。"
+	doc2Path := filepath.Join(dir, "vip.md")
+	if err := os.WriteFile(doc2Path, []byte(doc2Body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	doc2 := s.AddDocument(kbID, model.Document{
+		ID:              "doc-vip",
+		KnowledgeBaseID: kbID,
+		Name:            "vip.md",
+		Path:            doc2Path,
+		ContentChecksum: hashDocumentContent(doc2Body),
+	})
+
+	if err := s.commitWikiChange(kbID, func(kb *model.KnowledgeBase) error {
+		kb.Wiki.Facts = []model.WikiFact{
+			{
+				ID:         "fact-fresh-1",
+				Entity:     "退款",
+				Attribute:  "标准期限",
+				Statement:  "标准退款期限七天。",
+				Status:     WikiFactStatusActive,
+				Freshness:  "fresh",
+				SourceRefs: []model.WikiSourceRef{{DocumentID: doc1.ID, Checksum: doc1.ContentChecksum, Quote: "退款期限为七天。"}},
+			},
+			{
+				ID:         "fact-stale-1",
+				Entity:     "退款",
+				Attribute:  "旧说明",
+				Statement:  "来源更新后过期的活跃事实。",
+				Status:     WikiFactStatusActive,
+				Freshness:  "stale",
+				SourceRefs: []model.WikiSourceRef{{DocumentID: doc1.ID, Checksum: "old-sum", Quote: "旧"}},
+			},
+			{
+				ID:        "fact-missing-1",
+				Entity:    "VIP",
+				Attribute: "退货期限",
+				Statement: "部分来源缺失但仍有存活来源的活跃事实。",
+				Status:    WikiFactStatusActive,
+				Freshness: "missing-source",
+				SourceRefs: []model.WikiSourceRef{
+					{DocumentID: "doc-gone", Checksum: "gone-sum", Quote: "已删"},
+					{DocumentID: doc2.ID, Checksum: doc2.ContentChecksum, Quote: doc2Body},
+				},
+			},
+			{
+				ID:         "fact-superseded-1",
+				Entity:     "退款",
+				Attribute:  "已替代",
+				Statement:  "历史口径。",
+				Status:     WikiFactStatusSuperseded,
+				Freshness:  "stale",
+				SourceRefs: []model.WikiSourceRef{{DocumentID: doc1.ID, Checksum: "old-sum", Quote: "旧"}},
+			},
+			{
+				ID:         "fact-conflict-1",
+				Entity:     "退款",
+				Attribute:  "冲突项",
+				Statement:  "冲突口径。",
+				Status:     WikiFactStatusConflict,
+				Freshness:  "fresh",
+				SourceRefs: []model.WikiSourceRef{{DocumentID: doc1.ID, Checksum: doc1.ContentChecksum, Quote: "退款期限为七天。"}},
+			},
+			{
+				ID:         "fact-archived-1",
+				Entity:     "退款",
+				Attribute:  "已归档",
+				Statement:  "归档口径。",
+				Status:     WikiFactStatusArchived,
+				Freshness:  "missing-source",
+				SourceRefs: []model.WikiSourceRef{{DocumentID: "doc-gone", Checksum: "gone-sum", Quote: "已删"}},
+			},
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	overview, err := s.WikiOverview(kbID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	counts := overview["counts"].(map[string]int)
+	if counts["factsActive"] != 1 || counts["factsStale"] != 2 || counts["factsSuperseded"] != 1 || counts["factsConflict"] != 1 {
+		t.Fatalf("unexpected overview counts: %+v", counts)
+	}
+
+	// WikiFacts summary 与 freshness 筛选校验
+	freshResp, err := s.WikiFacts(kbID, WikiFactStatusActive, "fresh", "", "", 0, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	summary := freshResp["summary"].(map[string]int)
+	if summary[WikiFactStatusActive] != 1 || summary["factsStale"] != 2 || summary[WikiFactStatusSuperseded] != 1 || summary[WikiFactStatusConflict] != 1 || summary[WikiFactStatusArchived] != 1 {
+		t.Fatalf("unexpected WikiFacts summary: %+v", summary)
+	}
+	freshItems := freshResp["items"].([]model.WikiFact)
+	if len(freshItems) != 1 || freshItems[0].ID != "fact-fresh-1" {
+		t.Fatalf("expected only fact-fresh-1 for freshness=fresh, got %+v", freshItems)
+	}
+
+	staleResp, err := s.WikiFacts(kbID, WikiFactStatusActive, "stale", "", "", 0, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleItems := staleResp["items"].([]model.WikiFact)
+	if len(staleItems) != 1 || staleItems[0].ID != "fact-stale-1" {
+		t.Fatalf("expected only fact-stale-1 for freshness=stale, got %+v", staleItems)
+	}
+
+	missingResp, err := s.WikiFacts(kbID, WikiFactStatusActive, "missing-source", "", "", 0, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	missingItems := missingResp["items"].([]model.WikiFact)
+	if len(missingItems) != 1 || missingItems[0].ID != "fact-missing-1" {
+		t.Fatalf("expected only fact-missing-1 for freshness=missing-source, got %+v", missingItems)
+	}
+
+	// 非法 freshness 返回 400 invalid_filter
+	if _, err := s.WikiFacts(kbID, WikiFactStatusActive, "bogus", "", "", 0, 20); err == nil {
+		t.Fatal("expected error for invalid freshness filter")
+	}
+
+	// CallWikiTool("wiki_fact_list") 正确透传 freshness 参数
+	toolResp, statusCode, err := s.CallWikiTool("wiki_fact_list", map[string]any{
+		"knowledgeBaseId": kbID,
+		"status":          "active",
+		"freshness":       "stale",
+	})
+	if err != nil || statusCode != 200 {
+		t.Fatalf("CallWikiTool wiki_fact_list failed: status=%d err=%v", statusCode, err)
+	}
+	toolItems := toolResp["items"].([]model.WikiFact)
+	if len(toolItems) != 1 || toolItems[0].ID != "fact-stale-1" {
+		t.Fatalf("expected tool freshness=stale to return fact-stale-1, got %+v", toolItems)
+	}
+}
+
+// TestDeleteDocumentArchivesFactsWhenAllSourcesDeleted 验证删除唯一来源时自动归档事实并记录 ResolutionNote，
+// 而多来源事实在仍有存活来源时保持 active（标记 missing-source），直至最后一个来源也被删除后归档。
+func TestDeleteDocumentArchivesFactsWhenAllSourcesDeleted(t *testing.T) {
+	s, kbID, doc1 := wikiFixture(t, func(model.ChatCompletionRequest) (string, int) { return `{"pages":[]}`, 200 })
+
+	dir := t.TempDir()
+	doc2Body := "第二来源文档内容。"
+	doc2Path := filepath.Join(dir, "doc2.md")
+	if err := os.WriteFile(doc2Path, []byte(doc2Body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	doc2 := s.AddDocument(kbID, model.Document{
+		ID:              "doc-second",
+		KnowledgeBaseID: kbID,
+		Name:            "doc2.md",
+		Path:            doc2Path,
+		ContentChecksum: hashDocumentContent(doc2Body),
+	})
+
+	if err := s.commitWikiChange(kbID, func(kb *model.KnowledgeBase) error {
+		kb.Wiki.Facts = []model.WikiFact{
+			{
+				ID:              "fact-sole-source",
+				Entity:          "退款",
+				Attribute:       "单源事实",
+				Statement:       "仅依赖 doc1。",
+				Status:          WikiFactStatusActive,
+				Freshness:       "fresh",
+				IndexGeneration: "gen-sole",
+				SourceRefs:      []model.WikiSourceRef{{DocumentID: doc1.ID, Checksum: doc1.ContentChecksum, Quote: "退款期限为七天。"}},
+			},
+			{
+				ID:              "fact-multi-source",
+				Entity:          "退款",
+				Attribute:       "多源事实",
+				Statement:       "同时依赖 doc1 和 doc2。",
+				Status:          WikiFactStatusActive,
+				Freshness:       "fresh",
+				IndexGeneration: "gen-multi",
+				SourceRefs: []model.WikiSourceRef{
+					{DocumentID: doc1.ID, Checksum: doc1.ContentChecksum, Quote: "退款期限为七天。"},
+					{DocumentID: doc2.ID, Checksum: doc2.ContentChecksum, Quote: doc2Body},
+				},
+			},
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 删除 doc1：单源事实立即归档；多源事实保留 active（仍存在 doc2）但标记 missing-source 并清空 IndexGeneration。
+	if _, err := s.DeleteDocument(kbID, doc1.ID); err != nil {
+		t.Fatal(err)
+	}
+	kb, err := s.WikiSnapshot(kbID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]model.WikiFact{}
+	for _, fact := range kb.Wiki.Facts {
+		byID[fact.ID] = fact
+	}
+	sole := byID["fact-sole-source"]
+	if sole.Freshness != "missing-source" || sole.IndexGeneration != "" || sole.Status != WikiFactStatusArchived || !strings.Contains(sole.ResolutionNote, doc1.ID) {
+		t.Fatalf("expected sole-source fact archived after deleting doc1, got %+v", sole)
+	}
+	multi := byID["fact-multi-source"]
+	if multi.Freshness != "missing-source" || multi.IndexGeneration != "" || multi.Status != WikiFactStatusActive {
+		t.Fatalf("expected multi-source fact to stay active with missing-source while doc2 survives, got %+v", multi)
+	}
+
+	// 再删除 doc2：多源事实的所有来源都已删除，此时自动归档并记录 ResolutionNote。
+	if _, err := s.DeleteDocument(kbID, doc2.ID); err != nil {
+		t.Fatal(err)
+	}
+	kb, err = s.WikiSnapshot(kbID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fact := range kb.Wiki.Facts {
+		if fact.ID == "fact-multi-source" {
+			if fact.Freshness != "missing-source" || fact.IndexGeneration != "" || fact.Status != WikiFactStatusArchived || !strings.Contains(fact.ResolutionNote, doc2.ID) {
+				t.Fatalf("expected multi-source fact archived after deleting last surviving source doc2, got %+v", fact)
+			}
+		}
 	}
 }

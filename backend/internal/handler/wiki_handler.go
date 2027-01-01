@@ -214,6 +214,7 @@ func (h *AppHandler) WikiAdjudicateIssue(c *gin.Context) { h.wikiRequest(c, "wik
 // @Summary 浏览 L2 原子事实
 // @Param id path string true "知识库 ID"
 // @Param status query string false "active/superseded/conflict/archived/all，默认 active"
+// @Param freshness query string false "fresh/stale/missing-source"
 // @Param entity query string false "按实体模块筛选"
 // @Param query query string false "按关键词筛选"
 // @Param cursor query string false "下一页游标"
