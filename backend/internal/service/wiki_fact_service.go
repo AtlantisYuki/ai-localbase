@@ -121,175 +121,116 @@ func resolveSupersedeDate(effectiveDate string, refs []model.WikiSourceRef, targ
 	return effectiveDate, false
 }
 
-// validateWikiFactOperations 校验模型提出的原子事实迁移与全部逐字来源证据。
-func validateWikiFactOperations(ops []model.WikiFactOperation, kb model.KnowledgeBase, pageKeys map[string]string, seenPages map[string]bool) error {
-	if len(ops) == 0 {
-		return nil
-	}
-	docs := make(map[string]model.Document, len(kb.Documents))
-	for _, doc := range kb.Documents {
-		docs[doc.ID] = doc
-	}
-	existingFacts := make(map[string]model.WikiFact)
+type wikiFactEngineMode int
+
+const (
+	wikiFactModeDryRun wikiFactEngineMode = iota
+	wikiFactModeCommit
+)
+
+// collectWikiFactReservedKeys 收集已有持久化/工作区事实 ID 与历史批次已用 key，避免临时 key 发生碰撞。
+func collectWikiFactReservedKeys(kb model.KnowledgeBase, priorOps []model.WikiFactOperation) map[string]bool {
+	reserved := make(map[string]bool)
 	if kb.Wiki != nil {
 		for _, fact := range kb.Wiki.Facts {
-			existingFacts[fact.ID] = fact
+			if id := strings.TrimSpace(fact.ID); id != "" {
+				reserved[id] = true
+			}
 		}
 	}
-	activeRules := make(map[string]bool, len(kb.ExplicitRules))
-	for _, rule := range kb.ExplicitRules {
+	for _, op := range priorOps {
+		if key := strings.TrimSpace(op.Key); key != "" {
+			reserved[key] = true
+		}
+	}
+	return reserved
+}
+
+// normalizeWikiFactOperationKeys 为缺省 key 的 add/supersede/conflict 事实迁移分配确定且唯一的临时 key，
+// 保持模型输出中 key 可选（符合 wiki_rules.md），且绝不与既有事实 ID、前批 key 或本批模型显式 key 冲突。
+func normalizeWikiFactOperationKeys(ops []model.WikiFactOperation, batchNumber int, reserved map[string]bool) {
+	if len(ops) == 0 {
+		return
+	}
+	used := make(map[string]bool, len(reserved)+len(ops))
+	for id := range reserved {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			used[trimmed] = true
+		}
+	}
+	for i := range ops {
+		if key := strings.TrimSpace(ops[i].Key); key != "" {
+			ops[i].Key = key
+			used[key] = true
+		}
+	}
+	if batchNumber <= 0 {
+		batchNumber = 1
+	}
+	seq := 1
+	for i := range ops {
+		kind := strings.ToLower(strings.TrimSpace(ops[i].Op))
+		if kind != WikiFactOpAdd && kind != WikiFactOpSupersede && kind != WikiFactOpConflict {
+			continue
+		}
+		if ops[i].Key != "" {
+			continue
+		}
+		for {
+			candidate := fmt.Sprintf("fact-tmp-b%d-%d", batchNumber, seq)
+			seq++
+			if !used[candidate] {
+				ops[i].Key = candidate
+				used[candidate] = true
+				break
+			}
+		}
+	}
+}
+
+// runWikiFactEngine 统一执行 L2 原子事实的校验、状态迁移与投影：
+// - dry-run 模式：在深拷贝工作快照上运行，绝不修改持久化知识库；非 active 目标返回 422（触发单批纠错循环）；
+// - commit 模式：生成真实 fact ID、维护 keyToID 映射并创建冲突伴生 issue；非 active 目标返回 409 冲突；
+// 两种模式共用同一套状态机、日期推断（inferWikiFactEffectiveDate）与修订覆盖日期规则（resolveSupersedeDate）。
+func runWikiFactEngine(
+	kb model.KnowledgeBase,
+	ops []model.WikiFactOperation,
+	pageKeys map[string]string,
+	seenPages map[string]bool,
+	mode wikiFactEngineMode,
+) (model.KnowledgeBase, []string, map[string]string, error) {
+	working := cloneKnowledgeBaseForWorking(kb)
+	if len(ops) == 0 {
+		return working, nil, map[string]string{}, nil
+	}
+
+	workOps := ops
+	if mode == wikiFactModeDryRun {
+		workOps = append([]model.WikiFactOperation(nil), ops...)
+		normalizeWikiFactOperationKeys(workOps, 1, collectWikiFactReservedKeys(working, nil))
+	}
+
+	docs := make(map[string]model.Document, len(working.Documents))
+	for _, doc := range working.Documents {
+		docs[doc.ID] = doc
+	}
+	activeRules := make(map[string]bool, len(working.ExplicitRules))
+	for _, rule := range working.ExplicitRules {
 		if rule.Status == ExplicitRuleStatusActive {
 			activeRules[rule.ID] = true
 		}
 	}
+	factIndexByID := make(map[string]int, len(working.Wiki.Facts)+len(workOps))
+	for i := range working.Wiki.Facts {
+		if id := strings.TrimSpace(working.Wiki.Facts[i].ID); id != "" {
+			factIndexByID[id] = i
+		}
+	}
 
 	bodies := map[string]string{}
-	batchKeys := map[string]bool{}
-	batchEffectiveDates := map[string]string{}
-	supersededInBatch := map[string]bool{}
-
-	for index, op := range ops {
-		kind := strings.ToLower(strings.TrimSpace(op.Op))
-		if !slices.Contains([]string{WikiFactOpAdd, WikiFactOpConfirm, WikiFactOpSupersede, WikiFactOpConflict}, kind) {
-			return &WikiError{422, "invalid_model_evidence", fmt.Sprintf("fact operation %d has invalid op %q", index+1, op.Op)}
-		}
-		if len(op.SourceRefs) == 0 {
-			return &WikiError{422, "invalid_model_evidence", fmt.Sprintf("fact operation %d requires at least one verified sourceRef", index+1)}
-		}
-		if date := strings.TrimSpace(op.EffectiveDate); date != "" && (!reISOFileDate.MatchString(date) || len(date) != 10) {
-			return &WikiError{422, "invalid_model_evidence", fmt.Sprintf("fact operation %d effectiveDate must be YYYY-MM-DD", index+1)}
-		}
-		effectiveDate := inferWikiFactEffectiveDate(op.EffectiveDate, op.SourceRefs, docs)
-		if key := strings.TrimSpace(op.Key); key != "" {
-			if batchKeys[key] {
-				return &WikiError{422, "invalid_model_evidence", fmt.Sprintf("duplicate fact key %q", key)}
-			}
-			batchKeys[key] = true
-			batchEffectiveDates[key] = effectiveDate
-		}
-		if pageID := strings.TrimSpace(op.PageID); pageID != "" {
-			resolvedPage := pageID
-			if mapped := pageKeys[pageID]; mapped != "" {
-				resolvedPage = mapped
-			}
-			if !seenPages[resolvedPage] && docs[resolvedPage].Wiki == nil {
-				return &WikiError{422, "invalid_model_evidence", fmt.Sprintf("fact operation %d references unknown page %q", index+1, pageID)}
-			}
-		}
-
-		entity := strings.TrimSpace(op.Entity)
-		attribute := strings.TrimSpace(op.Attribute)
-		statement := strings.TrimSpace(op.Statement)
-		if kind != WikiFactOpConfirm {
-			if entity == "" || attribute == "" || statement == "" {
-				return &WikiError{422, "invalid_model_evidence", fmt.Sprintf("fact operation %d requires entity, attribute and statement", index+1)}
-			}
-		}
-		if utf8.RuneCountInString(entity) > maxFactEntityRunes || utf8.RuneCountInString(attribute) > maxFactAttributeRunes || utf8.RuneCountInString(statement) > maxFactStatementRunes {
-			return &WikiError{422, "invalid_model_evidence", fmt.Sprintf("fact operation %d exceeds text length limit", index+1)}
-		}
-
-		targetID := strings.TrimSpace(op.TargetFactID)
-		switch kind {
-		case WikiFactOpAdd:
-			if targetID != "" {
-				return &WikiError{422, "invalid_model_evidence", fmt.Sprintf("add fact operation %d must not set targetFactId", index+1)}
-			}
-		case WikiFactOpConfirm:
-			if targetID == "" {
-				return &WikiError{422, "invalid_model_evidence", fmt.Sprintf("confirm fact operation %d requires targetFactId", index+1)}
-			}
-			if !batchKeys[targetID] {
-				target, ok := existingFacts[targetID]
-				if !ok || target.Status != WikiFactStatusActive {
-					return &WikiError{422, "invalid_model_evidence", fmt.Sprintf("confirm targetFactId %q is missing or not active", targetID)}
-				}
-			}
-			if supersededInBatch[targetID] {
-				return &WikiError{422, "invalid_model_evidence", fmt.Sprintf("cannot confirm fact %q already superseded in batch", targetID)}
-			}
-		case WikiFactOpSupersede:
-			if targetID == "" {
-				return &WikiError{422, "invalid_model_evidence", fmt.Sprintf("supersede fact operation %d requires targetFactId", index+1)}
-			}
-			target := model.WikiFact{EffectiveDate: batchEffectiveDates[targetID]}
-			if !batchKeys[targetID] {
-				existing, ok := existingFacts[targetID]
-				if !ok || existing.Status != WikiFactStatusActive {
-					return &WikiError{422, "invalid_model_evidence", fmt.Sprintf("supersede targetFactId %q is missing or not active", targetID)}
-				}
-				target = existing
-			}
-			if _, allowed := resolveSupersedeDate(effectiveDate, op.SourceRefs, target); !allowed {
-				return &WikiError{422, "invalid_model_evidence", fmt.Sprintf("supersede fact operation %d effectiveDate %q is older than target fact %q effectiveDate %q; use conflict instead", index+1, effectiveDate, targetID, target.EffectiveDate)}
-			}
-			if supersededInBatch[targetID] {
-				return &WikiError{422, "invalid_model_evidence", fmt.Sprintf("fact %q is superseded more than once in one batch", targetID)}
-			}
-			supersededInBatch[targetID] = true
-		case WikiFactOpConflict:
-			ruleID := strings.TrimSpace(op.ConflictRuleID)
-			if ruleID != "" && !activeRules[ruleID] {
-				return &WikiError{422, "invalid_model_evidence", fmt.Sprintf("conflictRuleId %q is missing or not active", ruleID)}
-			}
-			if targetID != "" && !batchKeys[targetID] {
-				if _, ok := existingFacts[targetID]; !ok {
-					return &WikiError{422, "invalid_model_evidence", fmt.Sprintf("conflict targetFactId %q not found", targetID)}
-				}
-			}
-			if ruleID == "" && targetID == "" && strings.TrimSpace(op.Reason) == "" {
-				return &WikiError{422, "invalid_model_evidence", fmt.Sprintf("conflict fact operation %d requires conflictRuleId, targetFactId, or reason", index+1)}
-			}
-		}
-
-		for _, ref := range dedupeWikiSourceRefs(op.SourceRefs) {
-			source, exists := docs[ref.DocumentID]
-			if !exists || source.Wiki != nil || source.ContentChecksum != ref.Checksum {
-				return &WikiError{422, "invalid_model_evidence", fmt.Sprintf("fact source %q is missing or its checksum is invalid", ref.DocumentID)}
-			}
-			body, loaded := bodies[ref.DocumentID]
-			if !loaded {
-				var err error
-				body, err = util.ExtractDocumentText(source.Path)
-				if err != nil {
-					return fmt.Errorf("read fact source %q: %w", ref.DocumentID, err)
-				}
-				bodies[ref.DocumentID] = body
-			}
-			if hashDocumentContent(body) != ref.Checksum {
-				return &WikiError{409, "source_changed", fmt.Sprintf("fact source %q content has changed", ref.DocumentID)}
-			}
-			if strings.TrimSpace(ref.Quote) == "" || !strings.Contains(body, ref.Quote) {
-				return &WikiError{422, "invalid_model_evidence", fmt.Sprintf("fact source %q quote is not an exact excerpt (fact #%d %s/%s, quote=%q)", ref.DocumentID, index+1, strings.TrimSpace(op.Entity), strings.TrimSpace(op.Attribute), truncateWikiErrorSnippet(ref.Quote, 80))}
-			}
-		}
-	}
-	return nil
-}
-
-// applyWikiFactOperations 在发布锁内执行原子事实状态迁移并记录伴生冲突告警；绝不修改 L1 顶层硬口径。
-func applyWikiFactOperations(kb *model.KnowledgeBase, ops []model.WikiFactOperation, pageKeys map[string]string, seenPages map[string]bool) ([]string, map[string]string, error) {
-	if len(ops) == 0 {
-		return nil, map[string]string{}, nil
-	}
-	if err := validateWikiFactOperations(ops, *kb, pageKeys, seenPages); err != nil {
-		return nil, nil, err
-	}
-	docs := make(map[string]model.Document, len(kb.Documents))
-	for _, doc := range kb.Documents {
-		docs[doc.ID] = doc
-	}
-	findFactIndex := func(id string) int {
-		for i := range kb.Wiki.Facts {
-			if kb.Wiki.Facts[i].ID == id {
-				return i
-			}
-		}
-		return -1
-	}
-	now := util.NowRFC3339()
+	seenKeys := map[string]bool{}
 	keyToID := map[string]string{}
-	changed := make([]string, 0, len(ops)*2)
+	changed := make([]string, 0, len(workOps)*2)
 	changedSet := map[string]bool{}
 	markChanged := func(id string) {
 		if id != "" && !changedSet[id] {
@@ -297,27 +238,150 @@ func applyWikiFactOperations(kb *model.KnowledgeBase, ops []model.WikiFactOperat
 			changed = append(changed, id)
 		}
 	}
+	now := util.NowRFC3339()
 
-	for _, op := range ops {
+	for index, op := range workOps {
 		kind := strings.ToLower(strings.TrimSpace(op.Op))
-		refs := dedupeWikiSourceRefs(op.SourceRefs)
-		pageID := strings.TrimSpace(op.PageID)
-		if mapped := pageKeys[pageID]; mapped != "" {
-			pageID = mapped
+		if !slices.Contains([]string{WikiFactOpAdd, WikiFactOpConfirm, WikiFactOpSupersede, WikiFactOpConflict}, kind) {
+			return model.KnowledgeBase{}, nil, nil, &WikiError{422, "invalid_model_evidence", fmt.Sprintf("fact operation %d has invalid op %q", index+1, op.Op)}
 		}
-		targetID := strings.TrimSpace(op.TargetFactID)
+		if len(op.SourceRefs) == 0 {
+			return model.KnowledgeBase{}, nil, nil, &WikiError{422, "invalid_model_evidence", fmt.Sprintf("fact operation %d requires at least one verified sourceRef", index+1)}
+		}
+		if date := strings.TrimSpace(op.EffectiveDate); date != "" && (!reISOFileDate.MatchString(date) || len(date) != 10) {
+			return model.KnowledgeBase{}, nil, nil, &WikiError{422, "invalid_model_evidence", fmt.Sprintf("fact operation %d effectiveDate must be YYYY-MM-DD", index+1)}
+		}
+
+		key := strings.TrimSpace(op.Key)
+		if key != "" {
+			if seenKeys[key] {
+				return model.KnowledgeBase{}, nil, nil, &WikiError{422, "invalid_model_evidence", fmt.Sprintf("duplicate fact key %q", key)}
+			}
+			if _, exists := factIndexByID[key]; exists {
+				return model.KnowledgeBase{}, nil, nil, &WikiError{422, "invalid_model_evidence", fmt.Sprintf("duplicate fact key %q", key)}
+			}
+			seenKeys[key] = true
+		}
+
+		pageID := strings.TrimSpace(op.PageID)
+		if pageID != "" {
+			resolvedPage := pageID
+			if mapped := pageKeys[pageID]; mapped != "" {
+				resolvedPage = mapped
+			}
+			if !seenPages[resolvedPage] && docs[resolvedPage].Wiki == nil {
+				return model.KnowledgeBase{}, nil, nil, &WikiError{422, "invalid_model_evidence", fmt.Sprintf("fact operation %d references unknown page %q", index+1, pageID)}
+			}
+			pageID = resolvedPage
+		}
+
+		entity := strings.TrimSpace(op.Entity)
+		attribute := strings.TrimSpace(op.Attribute)
+		statement := strings.TrimSpace(op.Statement)
+		if kind != WikiFactOpConfirm {
+			if entity == "" || attribute == "" || statement == "" {
+				return model.KnowledgeBase{}, nil, nil, &WikiError{422, "invalid_model_evidence", fmt.Sprintf("fact operation %d requires entity, attribute and statement", index+1)}
+			}
+		}
+		if utf8.RuneCountInString(entity) > maxFactEntityRunes || utf8.RuneCountInString(attribute) > maxFactAttributeRunes || utf8.RuneCountInString(statement) > maxFactStatementRunes {
+			return model.KnowledgeBase{}, nil, nil, &WikiError{422, "invalid_model_evidence", fmt.Sprintf("fact operation %d exceeds text length limit", index+1)}
+		}
+
+		refs := dedupeWikiSourceRefs(append([]model.WikiSourceRef(nil), op.SourceRefs...))
+		effectiveDate := inferWikiFactEffectiveDate(op.EffectiveDate, refs, docs)
+
+		rawTargetID := strings.TrimSpace(op.TargetFactID)
+		targetID := rawTargetID
 		if mapped := keyToID[targetID]; mapped != "" {
 			targetID = mapped
 		}
-		effectiveDate := inferWikiFactEffectiveDate(op.EffectiveDate, refs, docs)
+
+		targetIdx := -1
+		switch kind {
+		case WikiFactOpAdd:
+			if rawTargetID != "" {
+				return model.KnowledgeBase{}, nil, nil, &WikiError{422, "invalid_model_evidence", fmt.Sprintf("add fact operation %d must not set targetFactId", index+1)}
+			}
+		case WikiFactOpConfirm:
+			if rawTargetID == "" {
+				return model.KnowledgeBase{}, nil, nil, &WikiError{422, "invalid_model_evidence", fmt.Sprintf("confirm fact operation %d requires targetFactId", index+1)}
+			}
+			idx, ok := factIndexByID[targetID]
+			if !ok || working.Wiki.Facts[idx].Status != WikiFactStatusActive {
+				if mode == wikiFactModeCommit {
+					return model.KnowledgeBase{}, nil, nil, &WikiError{409, "conflict", fmt.Sprintf("confirm target fact %q is missing or no longer active", rawTargetID)}
+				}
+				return model.KnowledgeBase{}, nil, nil, &WikiError{422, "invalid_model_evidence", fmt.Sprintf("confirm targetFactId %q is missing or not active", rawTargetID)}
+			}
+			targetIdx = idx
+		case WikiFactOpSupersede:
+			if rawTargetID == "" {
+				return model.KnowledgeBase{}, nil, nil, &WikiError{422, "invalid_model_evidence", fmt.Sprintf("supersede fact operation %d requires targetFactId", index+1)}
+			}
+			idx, ok := factIndexByID[targetID]
+			if !ok || working.Wiki.Facts[idx].Status != WikiFactStatusActive {
+				if mode == wikiFactModeCommit {
+					return model.KnowledgeBase{}, nil, nil, &WikiError{409, "conflict", fmt.Sprintf("supersede target fact %q is no longer active", rawTargetID)}
+				}
+				return model.KnowledgeBase{}, nil, nil, &WikiError{422, "invalid_model_evidence", fmt.Sprintf("supersede targetFactId %q is missing or not active", rawTargetID)}
+			}
+			supersedeDate, allowed := resolveSupersedeDate(effectiveDate, refs, working.Wiki.Facts[idx])
+			if !allowed {
+				return model.KnowledgeBase{}, nil, nil, &WikiError{422, "invalid_model_evidence", fmt.Sprintf("supersede fact operation %d effectiveDate %q is older than target fact %q effectiveDate %q; use conflict instead", index+1, effectiveDate, rawTargetID, working.Wiki.Facts[idx].EffectiveDate)}
+			}
+			effectiveDate = supersedeDate
+			targetIdx = idx
+		case WikiFactOpConflict:
+			ruleID := strings.TrimSpace(op.ConflictRuleID)
+			if ruleID != "" && !activeRules[ruleID] {
+				return model.KnowledgeBase{}, nil, nil, &WikiError{422, "invalid_model_evidence", fmt.Sprintf("conflictRuleId %q is missing or not active", ruleID)}
+			}
+			if rawTargetID != "" {
+				if _, ok := factIndexByID[targetID]; !ok {
+					return model.KnowledgeBase{}, nil, nil, &WikiError{422, "invalid_model_evidence", fmt.Sprintf("conflict targetFactId %q not found", rawTargetID)}
+				}
+			}
+			if ruleID == "" && rawTargetID == "" && strings.TrimSpace(op.Reason) == "" {
+				return model.KnowledgeBase{}, nil, nil, &WikiError{422, "invalid_model_evidence", fmt.Sprintf("conflict fact operation %d requires conflictRuleId, targetFactId, or reason", index+1)}
+			}
+		}
+
+		for _, ref := range refs {
+			source, exists := docs[ref.DocumentID]
+			if !exists || source.Wiki != nil || source.ContentChecksum != ref.Checksum {
+				return model.KnowledgeBase{}, nil, nil, &WikiError{422, "invalid_model_evidence", fmt.Sprintf("fact source %q is missing or its checksum is invalid", ref.DocumentID)}
+			}
+			body, loaded := bodies[ref.DocumentID]
+			if !loaded {
+				var err error
+				body, err = util.ExtractDocumentText(source.Path)
+				if err != nil {
+					return model.KnowledgeBase{}, nil, nil, fmt.Errorf("read fact source %q: %w", ref.DocumentID, err)
+				}
+				bodies[ref.DocumentID] = body
+			}
+			if hashDocumentContent(body) != ref.Checksum {
+				return model.KnowledgeBase{}, nil, nil, &WikiError{409, "source_changed", fmt.Sprintf("fact source %q content has changed", ref.DocumentID)}
+			}
+			if strings.TrimSpace(ref.Quote) == "" || !strings.Contains(body, ref.Quote) {
+				return model.KnowledgeBase{}, nil, nil, &WikiError{422, "invalid_model_evidence", fmt.Sprintf("fact source %q quote is not an exact excerpt (fact #%d %s/%s, quote=%q)", ref.DocumentID, index+1, entity, attribute, truncateWikiErrorSnippet(ref.Quote, 80))}
+			}
+		}
+
+		allocateFactID := func() string {
+			if mode == wikiFactModeCommit {
+				return util.NextID("fact")
+			}
+			return key
+		}
 
 		switch kind {
 		case WikiFactOpAdd:
 			fact := model.WikiFact{
-				ID:            util.NextID("fact"),
-				Entity:        strings.TrimSpace(op.Entity),
-				Attribute:     strings.TrimSpace(op.Attribute),
-				Statement:     strings.TrimSpace(op.Statement),
+				ID:            allocateFactID(),
+				Entity:        entity,
+				Attribute:     attribute,
+				Statement:     statement,
 				Status:        WikiFactStatusActive,
 				Freshness:     "fresh",
 				EffectiveDate: effectiveDate,
@@ -326,18 +390,15 @@ func applyWikiFactOperations(kb *model.KnowledgeBase, ops []model.WikiFactOperat
 				CreatedAt:     now,
 				UpdatedAt:     now,
 			}
-			kb.Wiki.Facts = append(kb.Wiki.Facts, fact)
-			if key := strings.TrimSpace(op.Key); key != "" {
+			factIndexByID[fact.ID] = len(working.Wiki.Facts)
+			working.Wiki.Facts = append(working.Wiki.Facts, fact)
+			if key != "" {
 				keyToID[key] = fact.ID
 			}
 			markChanged(fact.ID)
 
 		case WikiFactOpConfirm:
-			idx := findFactIndex(targetID)
-			if idx < 0 {
-				return nil, nil, &WikiError{409, "conflict", fmt.Sprintf("confirm target fact %q disappeared before publication", targetID)}
-			}
-			fact := kb.Wiki.Facts[idx]
+			fact := working.Wiki.Facts[targetIdx]
 			// 清掉原文已删除或已改版的旧引文，否则要点会一直被判为不可用；仍与当前原文一致的引文全部保留。
 			retained := make([]model.WikiSourceRef, 0, len(fact.SourceRefs)+len(refs))
 			for _, existing := range fact.SourceRefs {
@@ -356,24 +417,15 @@ func applyWikiFactOperations(kb *model.KnowledgeBase, ops []model.WikiFactOperat
 				fact.EffectiveDate = effectiveDate
 			}
 			fact.UpdatedAt = now
-			kb.Wiki.Facts[idx] = fact
+			working.Wiki.Facts[targetIdx] = fact
 			markChanged(fact.ID)
 
 		case WikiFactOpSupersede:
-			idx := findFactIndex(targetID)
-			if idx < 0 || kb.Wiki.Facts[idx].Status != WikiFactStatusActive {
-				return nil, nil, &WikiError{409, "conflict", fmt.Sprintf("supersede target fact %q is no longer active", targetID)}
-			}
-			supersedeDate, allowed := resolveSupersedeDate(effectiveDate, refs, kb.Wiki.Facts[idx])
-			if !allowed {
-				return nil, nil, &WikiError{422, "invalid_model_evidence", fmt.Sprintf("supersede effectiveDate %q is older than target fact %q effectiveDate %q; use conflict instead", effectiveDate, targetID, kb.Wiki.Facts[idx].EffectiveDate)}
-			}
-			effectiveDate = supersedeDate
 			newFact := model.WikiFact{
-				ID:            util.NextID("fact"),
-				Entity:        strings.TrimSpace(op.Entity),
-				Attribute:     strings.TrimSpace(op.Attribute),
-				Statement:     strings.TrimSpace(op.Statement),
+				ID:            allocateFactID(),
+				Entity:        entity,
+				Attribute:     attribute,
+				Statement:     statement,
 				Status:        WikiFactStatusActive,
 				Freshness:     "fresh",
 				EffectiveDate: effectiveDate,
@@ -384,14 +436,15 @@ func applyWikiFactOperations(kb *model.KnowledgeBase, ops []model.WikiFactOperat
 				UpdatedAt:     now,
 			}
 			if newFact.PageID == "" {
-				newFact.PageID = kb.Wiki.Facts[idx].PageID
+				newFact.PageID = working.Wiki.Facts[targetIdx].PageID
 			}
-			kb.Wiki.Facts[idx].Status = WikiFactStatusSuperseded
-			kb.Wiki.Facts[idx].SupersededBy = newFact.ID
-			kb.Wiki.Facts[idx].SupersededAt = effectiveDate
-			kb.Wiki.Facts[idx].UpdatedAt = now
-			kb.Wiki.Facts = append(kb.Wiki.Facts, newFact)
-			if key := strings.TrimSpace(op.Key); key != "" {
+			working.Wiki.Facts[targetIdx].Status = WikiFactStatusSuperseded
+			working.Wiki.Facts[targetIdx].SupersededBy = newFact.ID
+			working.Wiki.Facts[targetIdx].SupersededAt = effectiveDate
+			working.Wiki.Facts[targetIdx].UpdatedAt = now
+			factIndexByID[newFact.ID] = len(working.Wiki.Facts)
+			working.Wiki.Facts = append(working.Wiki.Facts, newFact)
+			if key != "" {
 				keyToID[key] = newFact.ID
 			}
 			markChanged(targetID)
@@ -408,10 +461,10 @@ func applyWikiFactOperations(kb *model.KnowledgeBase, ops []model.WikiFactOperat
 				}
 			}
 			conflictFact := model.WikiFact{
-				ID:             util.NextID("fact"),
-				Entity:         strings.TrimSpace(op.Entity),
-				Attribute:      strings.TrimSpace(op.Attribute),
-				Statement:      strings.TrimSpace(op.Statement),
+				ID:             allocateFactID(),
+				Entity:         entity,
+				Attribute:      attribute,
+				Statement:      statement,
 				Status:         WikiFactStatusConflict,
 				Freshness:      "fresh",
 				EffectiveDate:  effectiveDate,
@@ -422,38 +475,66 @@ func applyWikiFactOperations(kb *model.KnowledgeBase, ops []model.WikiFactOperat
 				CreatedAt:      now,
 				UpdatedAt:      now,
 			}
-			kb.Wiki.Facts = append(kb.Wiki.Facts, conflictFact)
-			if key := strings.TrimSpace(op.Key); key != "" {
+			factIndexByID[conflictFact.ID] = len(working.Wiki.Facts)
+			working.Wiki.Facts = append(working.Wiki.Facts, conflictFact)
+			if key != "" {
 				keyToID[key] = conflictFact.ID
 			}
 			markChanged(conflictFact.ID)
 
-			issueType := "suspected-contradiction"
-			severity := "warning"
-			factIDs := []string{conflictFact.ID}
-			if targetID != "" {
-				factIDs = append(factIDs, targetID)
+			if mode == wikiFactModeCommit {
+				issueType := "suspected-contradiction"
+				severity := "warning"
+				factIDs := []string{conflictFact.ID}
+				if targetID != "" {
+					factIDs = append(factIDs, targetID)
+				}
+				var ruleIDs []string
+				if ruleID != "" {
+					issueType = "explicit-rule-conflict"
+					severity = "high"
+					ruleIDs = []string{ruleID}
+				}
+				var pageIDs []string
+				if pageID != "" {
+					pageIDs = []string{pageID}
+				}
+				mergeWikiIssue(&working, model.WikiIssue{
+					Type:       issueType,
+					PageIDs:    pageIDs,
+					FactIDs:    factIDs,
+					RuleIDs:    ruleIDs,
+					SourceRefs: refs,
+					Severity:   severity,
+					Reason:     reason,
+				})
 			}
-			var ruleIDs []string
-			if ruleID != "" {
-				issueType = "explicit-rule-conflict"
-				severity = "high"
-				ruleIDs = []string{ruleID}
-			}
-			var pageIDs []string
-			if pageID != "" {
-				pageIDs = []string{pageID}
-			}
-			mergeWikiIssue(kb, model.WikiIssue{
-				Type:       issueType,
-				PageIDs:    pageIDs,
-				FactIDs:    factIDs,
-				RuleIDs:    ruleIDs,
-				SourceRefs: refs,
-				Severity:   severity,
-				Reason:     reason,
-			})
 		}
+	}
+
+	return working, changed, keyToID, nil
+}
+
+// validateWikiFactOperations 以 dry-run 模式校验模型提出的原子事实迁移与全部逐字来源证据，绝不修改持久化知识库。
+func validateWikiFactOperations(ops []model.WikiFactOperation, kb model.KnowledgeBase, pageKeys map[string]string, seenPages map[string]bool) error {
+	_, _, _, err := runWikiFactEngine(kb, ops, pageKeys, seenPages, wikiFactModeDryRun)
+	return err
+}
+
+// applyWikiFactOperations 在发布锁内执行原子事实状态迁移并记录伴生冲突告警；绝不修改 L1 顶层硬口径。
+func applyWikiFactOperations(kb *model.KnowledgeBase, ops []model.WikiFactOperation, pageKeys map[string]string, seenPages map[string]bool) ([]string, map[string]string, error) {
+	if len(ops) == 0 {
+		return nil, map[string]string{}, nil
+	}
+	working, changed, keyToID, err := runWikiFactEngine(*kb, ops, pageKeys, seenPages, wikiFactModeCommit)
+	if err != nil {
+		return nil, nil, err
+	}
+	if kb.Wiki == nil {
+		kb.Wiki = working.Wiki
+	} else {
+		kb.Wiki.Facts = working.Wiki.Facts
+		kb.Wiki.Issues = working.Wiki.Issues
 	}
 	return changed, keyToID, nil
 }
