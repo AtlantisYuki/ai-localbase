@@ -326,18 +326,6 @@ func (s *AppService) RebuildQdrantIndexFromUploads(ctx context.Context, req Rebu
 		rebuiltList = append(rebuiltList, kb)
 	}
 
-	s.state.Mu.Lock()
-	if scopedRebuild {
-		if s.state.KnowledgeBases == nil {
-			s.state.KnowledgeBases = map[string]model.KnowledgeBase{}
-		}
-		s.state.KnowledgeBases[targetKBID] = rebuiltMap[targetKBID]
-	} else {
-		s.state.KnowledgeBases = rebuiltMap
-	}
-	syncIDCounterFromState(s.state)
-	s.state.Mu.Unlock()
-
 	primaryKB := selectPrimaryRebuiltKnowledgeBase(rebuiltList, targetKBID)
 	result := RebuildQdrantIndexResult{
 		KnowledgeBase:      primaryKB,
@@ -351,8 +339,34 @@ func (s *AppService) RebuildQdrantIndexFromUploads(ctx context.Context, req Rebu
 
 	finalLogKBID := primaryKB.ID
 	finalLogKBName := primaryKB.Name
-	if err := s.saveState(); err != nil {
-		wrappedErr := fmt.Errorf("save rebuilt app state: %w", err)
+
+	s.stateSaveMu.Lock()
+	s.state.Mu.Lock()
+	var candidate map[string]model.KnowledgeBase
+	if scopedRebuild {
+		candidate = cloneKnowledgeBases(s.state.KnowledgeBases)
+		candidate[targetKBID] = rebuiltMap[targetKBID]
+		candidate = cloneKnowledgeBases(candidate)
+	} else {
+		candidate = cloneKnowledgeBases(rebuiltMap)
+	}
+	var saveErr error
+	if s.store != nil {
+		saveErr = s.store.Save(persistentAppState{
+			Config:         s.state.Config,
+			KnowledgeBases: candidate,
+		})
+	}
+	if saveErr == nil {
+		s.state.KnowledgeBases = candidate
+		syncIDCounterFromState(s.state)
+		s.retrievalRevision.Add(1)
+	}
+	s.state.Mu.Unlock()
+	s.stateSaveMu.Unlock()
+
+	if saveErr != nil {
+		wrappedErr := fmt.Errorf("save rebuilt app state: %w", saveErr)
 		s.recordRebuildIndexLog(correlationID, finalLogKBID, finalLogKBName, "save_state", model.OperationStatusFailed, startedAt, result, wrappedErr, map[string]any{
 			"includeArchives":      req.IncludeArchives,
 			"discoverUnregistered": req.DiscoverUnregistered,

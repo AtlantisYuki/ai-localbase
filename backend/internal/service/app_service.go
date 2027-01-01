@@ -1449,49 +1449,38 @@ func (s *AppService) ReplaceDocument(knowledgeBaseID string, document model.Docu
 func (s *AppService) DeleteDocument(knowledgeBaseID, documentID string) (model.Document, error) {
 	unlock := s.lockDocument(knowledgeBaseID, documentID)
 	defer unlock()
+
+	var removedDocument model.Document
+	var invalidated []invalidatedVectorTarget
+
+	s.stateSaveMu.Lock()
 	s.state.Mu.Lock()
-	kb, ok := s.state.KnowledgeBases[knowledgeBaseID]
-	if !ok {
+	if _, ok := s.state.KnowledgeBases[knowledgeBaseID]; !ok {
 		s.state.Mu.Unlock()
+		s.stateSaveMu.Unlock()
 		return model.Document{}, fmt.Errorf("knowledge base not found")
 	}
 
-	// 先确认目标存在；外部向量删除期间不能持有应用状态锁。
+	candidate := cloneKnowledgeBases(s.state.KnowledgeBases)
+	kb := candidate[knowledgeBaseID]
+
 	removed := false
-	var removedDocument model.Document
+	filtered := make([]model.Document, 0, len(kb.Documents))
 	for _, document := range kb.Documents {
 		if document.ID == documentID {
 			removed = true
 			removedDocument = document
-			break
+			continue
 		}
+		filtered = append(filtered, document)
 	}
-
 	if !removed {
 		s.state.Mu.Unlock()
+		s.stateSaveMu.Unlock()
 		return model.Document{}, fmt.Errorf("document not found")
 	}
-	s.state.Mu.Unlock()
-
-	if err := s.deleteDocumentChunks(knowledgeBaseID, documentID); err != nil {
-		return model.Document{}, err
-	}
-
-	s.state.Mu.Lock()
-	// 网络返回后重新读取并过滤最新列表，保留期间发生的新增、更新和其他删除。
-	kb, ok = s.state.KnowledgeBases[knowledgeBaseID]
-	if !ok {
-		s.state.Mu.Unlock()
-		return removedDocument, nil
-	}
-	filtered := make([]model.Document, 0, len(kb.Documents))
-	for _, document := range kb.Documents {
-		if document.ID != documentID {
-			filtered = append(filtered, document)
-		}
-	}
 	kb.Documents = filtered
-	var invalidated []invalidatedVectorTarget
+
 	// 原始资料删除后，旧知识页和缓存不得继续被当作有效证据。
 	if kb.Wiki != nil {
 		delete(kb.Wiki.PendingSources, documentID)
@@ -1548,27 +1537,35 @@ func (s *AppService) DeleteDocument(knowledgeBaseID, documentID string) (model.D
 		}
 		pruneOrphanWikiIssues(&kb)
 	}
-	s.state.KnowledgeBases[knowledgeBaseID] = kb
-	s.state.Mu.Unlock()
+	candidate[knowledgeBaseID] = kb
 
-	if err := s.saveState(); err != nil {
-		s.state.Mu.Lock()
-		// 保存失败只恢复本次目标，不用旧快照覆盖其他请求的文档，也不复活已删除的知识库。
-		if currentKB, exists := s.state.KnowledgeBases[knowledgeBaseID]; exists {
-			restored := false
-			for _, document := range currentKB.Documents {
-				if document.ID == documentID {
-					restored = true
-					break
-				}
-			}
-			if !restored {
-				currentKB.Documents = append(currentKB.Documents, removedDocument)
-				s.state.KnowledgeBases[knowledgeBaseID] = currentKB
-			}
+	if s.store != nil {
+		if err := s.store.Save(persistentAppState{
+			Config:         s.state.Config,
+			KnowledgeBases: candidate,
+		}); err != nil {
+			s.state.Mu.Unlock()
+			s.stateSaveMu.Unlock()
+			return model.Document{}, err
 		}
-		s.state.Mu.Unlock()
-		return model.Document{}, err
+	}
+	s.state.KnowledgeBases = candidate
+	s.retrievalRevision.Add(1)
+	s.state.Mu.Unlock()
+	s.stateSaveMu.Unlock()
+
+	deleteIntent := indexGenerationIntent{
+		KnowledgeBaseID: knowledgeBaseID,
+		DocumentID:      documentID,
+		TargetKind:      indexTargetDocument,
+		Previous:        removedDocument.IndexGeneration,
+		DeleteAll:       true,
+	}
+	if s.qdrant == nil || !s.qdrant.IsEnabled() {
+		s.persistDeleteIntent(deleteIntent)
+	} else if err := s.deleteDocumentChunks(knowledgeBaseID, documentID); err != nil {
+		log.Printf("delete document vectors pending for %s: %v", documentID, err)
+		s.persistDeleteIntent(deleteIntent)
 	}
 	s.cleanupInvalidatedVectors(knowledgeBaseID, invalidated)
 	return removedDocument, nil

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -1375,5 +1376,87 @@ func TestRebuildQdrantIndexRejectsEmptyStateBeforeDeletingCollections(t *testing
 	}
 	if !env.qdrantMock.hasCollection("test_kb_kb-1") {
 		t.Fatal("existing collection must survive a rejected rebuild")
+	}
+}
+
+// TestRebuildQdrantIndexSaveFailurePreservesPriorState 验证重建状态落盘失败时不替换内存中的 s.state.KnowledgeBases。
+func TestRebuildQdrantIndexSaveFailurePreservesPriorState(t *testing.T) {
+	for _, scoped := range []bool{false, true} {
+		name := "full"
+		if scoped {
+			name = "scoped"
+		}
+		t.Run(name, func(t *testing.T) {
+			env := newRebuildTestEnv(t, "test_kb_")
+			kb1File := util.BuildKnowledgeBaseUploadPath(env.uploadDir, "kb-1", "doc-1_spec.md")
+			writeRebuildTestFile(t, kb1File, strings.Repeat("重建状态落盘失败不能污染内存状态。", 20))
+
+			stateDir := t.TempDir()
+			statePath := filepath.Join(stateDir, "app-state.json")
+			env.service.store = NewAppStateStore(statePath)
+
+			// 在 embedding 请求期间将 statePath 替换为目录，使 backupStateFile 正常跳过后 store.Save 必然失败。
+			var blockOnce sync.Once
+			embedServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				blockOnce.Do(func() {
+					_ = os.Remove(statePath)
+					_ = os.MkdirAll(statePath, 0o755)
+				})
+				var req struct {
+					Input any `json:"input"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				count := 1
+				if list, ok := req.Input.([]any); ok {
+					count = len(list)
+				}
+				data := make([]map[string]any, 0, count)
+				for i := 0; i < count; i++ {
+					data = append(data, map[string]any{
+						"index":     i,
+						"embedding": []float64{0.5, 0.5, 0.5, 0.5},
+					})
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+			}))
+			t.Cleanup(embedServer.Close)
+
+			priorKBs := map[string]model.KnowledgeBase{
+				"kb-1": {
+					ID:          "kb-1",
+					Name:        "原始知识库",
+					Description: "重建前描述",
+					CreatedAt:   "2026-01-01T00:00:00Z",
+					Documents: []model.Document{{
+						ID:              "doc-prev",
+						KnowledgeBaseID: "kb-1",
+						Name:            "old.md",
+						Status:          "indexed",
+						IndexGeneration: "gen-prev",
+					}},
+				},
+			}
+			env.service.state.Mu.Lock()
+			env.service.state.Config.Embedding.BaseURL = embedServer.URL
+			env.service.state.KnowledgeBases = cloneKnowledgeBases(priorKBs)
+			env.service.state.Mu.Unlock()
+
+			req := RebuildQdrantIndexRequest{Confirm: true, DiscoverUnregistered: true}
+			if scoped {
+				req.KnowledgeBaseID = "kb-1"
+				req.KnowledgeBaseName = "新知识库名称"
+			}
+			if _, err := env.service.RebuildQdrantIndexFromUploads(context.Background(), req); err == nil {
+				t.Fatal("expected RebuildQdrantIndexFromUploads to fail when store.Save fails")
+			}
+
+			env.service.state.Mu.RLock()
+			afterKBs := cloneKnowledgeBases(env.service.state.KnowledgeBases)
+			env.service.state.Mu.RUnlock()
+
+			if !reflect.DeepEqual(afterKBs, priorKBs) {
+				t.Fatalf("expected s.state.KnowledgeBases to remain unchanged on save failure:\nwant: %#v\ngot:  %#v", priorKBs, afterKBs)
+			}
+		})
 	}
 }
