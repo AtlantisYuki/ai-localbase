@@ -1,9 +1,12 @@
 package service
 
 import (
+	"errors"
+	"fmt"
 	"testing"
 
 	"ai-localbase/internal/model"
+	"ai-localbase/internal/util"
 )
 
 func TestFindDuplicateDocumentUsesChecksum(t *testing.T) {
@@ -35,5 +38,52 @@ func TestFindDuplicateDocumentUsesChecksum(t *testing.T) {
 	}
 	if classifyIndexErrorCode(&DuplicateDocumentError{Existing: existing}) != indexErrorDuplicate {
 		t.Fatal("expected duplicate error code")
+	}
+}
+
+func TestClassifyIndexErrorCodeExtractionFailures(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{
+			name: "document limit exceeded direct",
+			err:  util.ErrDocumentExtractLimitExceeded,
+			want: indexErrorSourceUnreadable,
+		},
+		{
+			name: "document limit exceeded wrapped",
+			err:  fmt.Errorf("extract uploaded document text: %w (>100 rows)", util.ErrDocumentExtractLimitExceeded),
+			want: indexErrorSourceUnreadable,
+		},
+		{
+			name: "pdf limit exceeded wrapped",
+			err:  fmt.Errorf("extract uploaded document text: %w", util.ErrPDFExtractLimitExceeded),
+			want: indexErrorSourceUnreadable,
+		},
+		{
+			name: "pdf timeout wrapped",
+			err:  fmt.Errorf("extract uploaded document text: %w (1m0s)", util.ErrPDFExtractTimeout),
+			want: indexErrorSourceUnreadable,
+		},
+		{
+			name: "pdf panic wrapped",
+			err:  fmt.Errorf("extract uploaded document text: %w: index out of range", util.ErrPDFExtractPanic),
+			want: indexErrorSourceUnreadable,
+		},
+		{
+			name: "unwrapped error string fallback",
+			err:  errors.New("extract uploaded document text: pdf extraction panicked: runtime error"),
+			want: indexErrorSourceUnreadable,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := classifyIndexErrorCode(tc.err); got != tc.want {
+				t.Fatalf("classifyIndexErrorCode(%v) = %q, want %q", tc.err, got, tc.want)
+			}
+		})
 	}
 }

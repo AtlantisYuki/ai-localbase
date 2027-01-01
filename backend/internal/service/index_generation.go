@@ -61,11 +61,11 @@ func (s *AppService) AppendDocumentContent(kbID, docID, addition string) (model.
 	if err := validateDocumentTextEditable(document); err != nil {
 		return model.Document{}, err
 	}
-	body, err := os.ReadFile(document.Path)
+	body, err := util.ReadTextFileAsUTF8(document.Path)
 	if err != nil {
 		return model.Document{}, fmt.Errorf("read document for append: %w", err)
 	}
-	return s.rewriteDocumentContent(kbID, docID, string(body)+addition)
+	return s.rewriteDocumentContent(kbID, docID, body+addition)
 }
 
 // writeDurableJSON 原子保存恢复记录；文件同步失败不能视为已登记。

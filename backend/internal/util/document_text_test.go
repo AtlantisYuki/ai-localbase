@@ -12,8 +12,12 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/xuri/excelize/v2"
+	"golang.org/x/text/encoding"
+	"golang.org/x/text/encoding/simplifiedchinese"
+	xunicode "golang.org/x/text/encoding/unicode"
 )
 
 func TestSemanticChunkBasic(t *testing.T) {
@@ -706,3 +710,291 @@ func TestTextEditableDocumentPathAndInMemoryExtraction(t *testing.T) {
 	}
 }
 
+
+
+func encodeWithEncoding(t *testing.T, enc encoding.Encoding, input string) []byte {
+	t.Helper()
+	out, err := enc.NewEncoder().Bytes([]byte(input))
+	if err != nil {
+		t.Fatalf("encode text: %v", err)
+	}
+	return out
+}
+
+func TestExtractDocumentTextEncodingDetectionPlainTextAndCSV(t *testing.T) {
+	encodings := []struct {
+		name      string
+		plainText string
+		csvText   string
+		encode    func(t *testing.T, s string) []byte
+	}{
+		{
+			name:      "GBK",
+			plainText: "# 财务制度\n\n第一条：所有报销单据需在月底前提交审核。",
+			csvText:   "姓名,部门,城市\n张三,财务部,上海\n李四,技术部,杭州\n",
+			encode: func(t *testing.T, s string) []byte {
+				return encodeWithEncoding(t, simplifiedchinese.GBK, s)
+			},
+		},
+		{
+			name:      "GB18030",
+			plainText: "# 历史档案\n\n扩展汉字测试：𠮷野家与人民币符号￥及欧元€。",
+			csvText:   "姓名,备注,城市\n王五,𠮷扩展字,北京\n赵六,普通字,深圳\n",
+			encode: func(t *testing.T, s string) []byte {
+				return encodeWithEncoding(t, simplifiedchinese.GB18030, s)
+			},
+		},
+		{
+			name:      "UTF-16LE-BOM",
+			plainText: "# 运维手册\n\n支持 UTF-16LE 编码的中文文档。",
+			csvText:   "姓名,部门,城市\n周七,运维部,广州\n",
+			encode: func(t *testing.T, s string) []byte {
+				return encodeWithEncoding(t, xunicode.UTF16(xunicode.LittleEndian, xunicode.UseBOM), s)
+			},
+		},
+		{
+			name:      "UTF-16BE-BOM",
+			plainText: "# 架构说明\n\n支持 UTF-16BE 编码的中文文档。",
+			csvText:   "姓名,部门,城市\n吴八,架构部,成都\n",
+			encode: func(t *testing.T, s string) []byte {
+				return encodeWithEncoding(t, xunicode.UTF16(xunicode.BigEndian, xunicode.UseBOM), s)
+			},
+		},
+		{
+			name:      "UTF-8-BOM",
+			plainText: "# 接口规范\n\n支持 UTF-8 BOM 中文文档。",
+			csvText:   "姓名,部门,城市\n郑九,产品部,南京\n",
+			encode: func(t *testing.T, s string) []byte {
+				return append([]byte{0xEF, 0xBB, 0xBF}, []byte(s)...)
+			},
+		},
+	}
+
+	for _, tc := range encodings {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for _, ext := range []string{".txt", ".md"} {
+				path := filepath.Join(dir, "sample"+ext)
+				if err := os.WriteFile(path, tc.encode(t, tc.plainText), 0o644); err != nil {
+					t.Fatalf("write %s: %v", ext, err)
+				}
+				got, err := ExtractDocumentText(path)
+				if err != nil {
+					t.Fatalf("extract %s (%s): %v", ext, tc.name, err)
+				}
+				if !utf8.ValidString(got) {
+					t.Fatalf("extracted %s (%s) is not valid UTF-8: %q", ext, tc.name, got)
+				}
+				if strings.HasPrefix(got, "\uFEFF") {
+					t.Fatalf("expected leading BOM stripped for %s (%s)", ext, tc.name)
+				}
+				if got != tc.plainText {
+					t.Fatalf("unexpected %s (%s) text:\ngot:  %q\nwant: %q", ext, tc.name, got, tc.plainText)
+				}
+			}
+
+			csvPath := filepath.Join(dir, "records.csv")
+			if err := os.WriteFile(csvPath, tc.encode(t, tc.csvText), 0o644); err != nil {
+				t.Fatalf("write csv: %v", err)
+			}
+			gotCSV, err := ExtractDocumentText(csvPath)
+			if err != nil {
+				t.Fatalf("extract csv (%s): %v", tc.name, err)
+			}
+			if !utf8.ValidString(gotCSV) {
+				t.Fatalf("extracted csv (%s) is not valid UTF-8: %q", tc.name, gotCSV)
+			}
+			if strings.Contains(gotCSV, "\uFEFF") {
+				t.Fatalf("expected no BOM in csv (%s), got %q", tc.name, gotCSV)
+			}
+			if !strings.Contains(gotCSV, "文件：records.csv。字段：") || !strings.Contains(gotCSV, "第2行：姓名：") {
+				t.Fatalf("unexpected csv (%s) output: %q", tc.name, gotCSV)
+			}
+		})
+	}
+}
+
+func TestExtractDocumentTextUTF8StraddlingDetectSampleBoundary(t *testing.T) {
+	// 构造一个有效 UTF-8 文件，使 3 字节中文字符正好跨过 64 KiB 检测样本边界。
+	prefix := strings.Repeat("a", encodingDetectSampleBytes-1)
+	suffix := "边界中文字符不会被误判为GB18030"
+	content := prefix + suffix
+
+	path := filepath.Join(t.TempDir(), "boundary.txt")
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write boundary txt: %v", err)
+	}
+
+	got, err := ExtractDocumentText(path)
+	if err != nil {
+		t.Fatalf("extract boundary txt: %v", err)
+	}
+	if !strings.HasSuffix(got, suffix) {
+		t.Fatalf("expected UTF-8 suffix %q to be preserved across sample boundary, got tail %q", suffix, got[len(got)-min(len(got), 64):])
+	}
+}
+
+func TestExtractPlainTextEnforcesByteLimit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "large.txt")
+	if err := os.WriteFile(path, []byte(strings.Repeat("甲", 100)), 0o644); err != nil {
+		t.Fatalf("write large txt: %v", err)
+	}
+
+	_, err := extractPlainTextFileWithLimits(path, documentExtractLimits{maxTextBytes: 64})
+	if !errors.Is(err, ErrDocumentExtractLimitExceeded) {
+		t.Fatalf("expected ErrDocumentExtractLimitExceeded, got %v", err)
+	}
+}
+
+func TestExtractCSVEnforcesRowColumnAndByteLimits(t *testing.T) {
+	dir := t.TempDir()
+
+	// 行数超限
+	rowPath := filepath.Join(dir, "many_rows.csv")
+	var rowBuf strings.Builder
+	rowBuf.WriteString("姓名,部门\n")
+	for i := 0; i < 10; i++ {
+		fmt.Fprintf(&rowBuf, "员工%d,研发部\n", i)
+	}
+	if err := os.WriteFile(rowPath, []byte(rowBuf.String()), 0o644); err != nil {
+		t.Fatalf("write many_rows.csv: %v", err)
+	}
+	if _, err := extractCSVTextWithLimits(rowPath, documentExtractLimits{maxRows: 5}); !errors.Is(err, ErrDocumentExtractLimitExceeded) {
+		t.Fatalf("expected row limit ErrDocumentExtractLimitExceeded, got %v", err)
+	}
+
+	// 列数超限
+	colPath := filepath.Join(dir, "wide.csv")
+	if err := os.WriteFile(colPath, []byte("c1,c2,c3,c4,c5\n1,2,3,4,5\n"), 0o644); err != nil {
+		t.Fatalf("write wide.csv: %v", err)
+	}
+	if _, err := extractCSVTextWithLimits(colPath, documentExtractLimits{maxCols: 3}); !errors.Is(err, ErrDocumentExtractLimitExceeded) {
+		t.Fatalf("expected column limit ErrDocumentExtractLimitExceeded, got %v", err)
+	}
+
+	// 字节数超限
+	if _, err := extractCSVTextWithLimits(rowPath, documentExtractLimits{maxTextBytes: 120}); !errors.Is(err, ErrDocumentExtractLimitExceeded) {
+		t.Fatalf("expected byte limit ErrDocumentExtractLimitExceeded, got %v", err)
+	}
+}
+
+func TestExtractXLSXEnforcesUnzipRowColumnAndByteLimits(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "report.xlsx")
+
+	wb := excelize.NewFile()
+	defer func() { _ = wb.Close() }()
+	wb.SetSheetName("Sheet1", "明细")
+	if err := wb.SetSheetRow("明细", "A1", &[]string{"编号", "项目", "金额", "备注"}); err != nil {
+		t.Fatalf("set header: %v", err)
+	}
+	for i := 2; i <= 12; i++ {
+		if err := wb.SetSheetRow("明细", fmt.Sprintf("A%d", i), &[]string{
+			fmt.Sprintf("ID-%d", i),
+			fmt.Sprintf("测试项目-%d", i),
+			"10000",
+			strings.Repeat("说明", 10),
+		}); err != nil {
+			t.Fatalf("set row %d: %v", i, err)
+		}
+	}
+	if err := wb.SaveAs(path); err != nil {
+		t.Fatalf("save xlsx: %v", err)
+	}
+
+	// 解压体积超限
+	if _, err := extractXLSXTextWithLimits(path, documentExtractLimits{
+		xlsxUnzipSizeLimit:    1024,
+		xlsxUnzipXMLSizeLimit: 1024,
+	}); !errors.Is(err, ErrDocumentExtractLimitExceeded) {
+		t.Fatalf("expected unzip limit ErrDocumentExtractLimitExceeded, got %v", err)
+	}
+
+	// 行数超限
+	if _, err := extractXLSXTextWithLimits(path, documentExtractLimits{maxRows: 5}); !errors.Is(err, ErrDocumentExtractLimitExceeded) {
+		t.Fatalf("expected xlsx row limit ErrDocumentExtractLimitExceeded, got %v", err)
+	}
+
+	// 列数超限
+	if _, err := extractXLSXTextWithLimits(path, documentExtractLimits{maxCols: 2}); !errors.Is(err, ErrDocumentExtractLimitExceeded) {
+		t.Fatalf("expected xlsx col limit ErrDocumentExtractLimitExceeded, got %v", err)
+	}
+
+	// 提取文本字节超限
+	if _, err := extractXLSXTextWithLimits(path, documentExtractLimits{maxTextBytes: 256}); !errors.Is(err, ErrDocumentExtractLimitExceeded) {
+		t.Fatalf("expected xlsx byte limit ErrDocumentExtractLimitExceeded, got %v", err)
+	}
+
+	// 正常限额下应成功提取且格式正确
+	text, err := ExtractDocumentText(path)
+	if err != nil {
+		t.Fatalf("extract valid xlsx: %v", err)
+	}
+	if !strings.Contains(text, "文件：report.xlsx。工作表：明细。字段：编号、项目、金额、备注。数据行数：11。") {
+		t.Fatalf("unexpected xlsx summary: %q", text)
+	}
+}
+
+func TestPDFGoLibGuardHandlesPanicTimeoutAndMalformedPDF(t *testing.T) {
+	// Panic 恢复
+	if _, err := runPDFGoLibGuarded(time.Second, func() (string, error) {
+		panic("simulated pdf parser panic")
+	}); !errors.Is(err, ErrPDFExtractPanic) {
+		t.Fatalf("expected ErrPDFExtractPanic, got %v", err)
+	}
+
+	// 超时保护
+	start := time.Now()
+	if _, err := runPDFGoLibGuarded(40*time.Millisecond, func() (string, error) {
+		time.Sleep(500 * time.Millisecond)
+		return "too late", nil
+	}); !errors.Is(err, ErrPDFExtractTimeout) {
+		t.Fatalf("expected ErrPDFExtractTimeout, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 400*time.Millisecond {
+		t.Fatalf("expected guarded call to return promptly on timeout, took %s", elapsed)
+	}
+
+	// 损坏 PDF 文件不会崩溃进程，应返回错误
+	corruptPath := filepath.Join(t.TempDir(), "corrupt.pdf")
+	if err := os.WriteFile(corruptPath, []byte("%PDF-1.4\n1 0 obj\n<< /Length 999999 >>\nstream\n\x00\xffcorrupt\nendstream\nendobj\n%%EOF\n"), 0o644); err != nil {
+		t.Fatalf("write corrupt pdf: %v", err)
+	}
+	if _, err := extractPDFTextWithGoLib(corruptPath); err == nil {
+		t.Fatalf("expected error from malformed pdf")
+	}
+}
+
+func TestExtractTextToleratesBadBytesAndBlankFormattedCells(t *testing.T) {
+	dir := t.TempDir()
+	damaged := filepath.Join(dir, "damaged.txt")
+	body := strings.Repeat("知识库正文保持可读。", 20)
+	if err := os.WriteFile(damaged, append([]byte(body), 0xFF), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	text, err := ExtractDocumentText(damaged)
+	if err != nil || !strings.Contains(text, body) {
+		t.Fatalf("expected readable UTF-8 body to survive a damaged byte, got %q, %v", text, err)
+	}
+
+	blank := filepath.Join(dir, "blank.csv")
+	rows := "姓名,城市" + strings.Repeat(",", 20) + "\n" + strings.Repeat(strings.Repeat(",", 21)+"\n", 20) + "张三,上海\n"
+	if err := os.WriteFile(blank, []byte(rows), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	text, err = extractCSVTextWithLimits(blank, documentExtractLimits{maxRows: 2, maxCols: 2})
+	if err != nil || !strings.Contains(text, "姓名：张三") {
+		t.Fatalf("expected blank rows and columns to be ignored, got %q, %v", text, err)
+	}
+}
+
+func TestReadTextFileAsUTF8DecodesGBK(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "gbk.txt")
+	// “中文资料” 的 GBK 编码。
+	if err := os.WriteFile(path, []byte{0xD6, 0xD0, 0xCE, 0xC4, 0xD7, 0xCA, 0xC1, 0xCF}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if text, err := ReadTextFileAsUTF8(path); err != nil || text != "中文资料" {
+		t.Fatalf("unexpected decoded text %q, %v", text, err)
+	}
+}
