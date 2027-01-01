@@ -207,7 +207,7 @@ func splitCitationClaims(answer string) []citationClaim {
 	for _, line := range lines {
 		line = strings.TrimSpace(strings.Trim(line, "|"))
 		line = strings.TrimSpace(strings.TrimLeft(line, "#> -*+"))
-		line = strings.TrimSpace(orderedListPrefixPattern.ReplaceAllString(line, ""))
+		line = stripOrderedListPrefix(line)
 		if line == "" || isCitationSeparatorLine(line) || strings.HasPrefix(strings.ToLower(line), "```mermaid") {
 			continue
 		}
@@ -228,6 +228,20 @@ func splitCitationClaims(answer string) []citationClaim {
 		}
 	}
 	return claims
+}
+
+// stripOrderedListPrefix 去掉行首列表序号。“10、20 号”这类并列数字和“99．95%”
+// 这类全角小数与序号写法相同，后面紧跟数字时保留原文，避免漏检错误数字。
+func stripOrderedListPrefix(line string) string {
+	prefix := orderedListPrefixPattern.FindString(line)
+	if prefix == "" {
+		return line
+	}
+	rest := strings.TrimSpace(line[len(prefix):])
+	if strings.ContainsAny(prefix, "、．") && rest != "" && rest[0] >= '0' && rest[0] <= '9' {
+		return line
+	}
+	return rest
 }
 
 func splitCitationSentences(value string) []string {

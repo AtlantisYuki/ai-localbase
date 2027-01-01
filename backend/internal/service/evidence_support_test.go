@@ -674,3 +674,31 @@ func TestAssessCitationSupportDirectWikiAndFactScopedPrimarySources(t *testing.T
 		}
 	})
 }
+
+func TestAssessCitationSupportKeepsLeadingEnumeratedNumbers(t *testing.T) {
+	sources := []map[string]string{{
+		"knowledgeBaseId": "kb-1",
+		"documentId":      "doc-gateway",
+		"documentName":    "网关部署.md",
+		"chunkId":         "chunk-gateway",
+		"evidenceId":      "ev-gateway",
+		"snippet":         "10、20 号机房部署了网关服务。\n2026 年网关服务完成升级。",
+	}}
+	for _, tc := range []struct {
+		answer string
+		want   string
+	}{
+		{"10、20 号机房部署了网关服务。", "supported"},
+		{"30、20 号机房部署了网关服务。", "unsupported"},
+		{"- 30、 20 号机房部署了网关服务。", "unsupported"},
+		{"1. 30、20 号机房部署了网关服务。", "unsupported"},
+		{"1、10、20 号机房部署了网关服务。", "supported"},
+		{"1、2026 年网关服务完成升级。", "supported"},
+		{"12、网关服务完成升级。", "supported"},
+	} {
+		report := AssessCitationSupport("哪些机房部署网关服务？", tc.answer, sources, "kb-1", "")
+		if report.Status != tc.want {
+			t.Errorf("answer %q: status = %q, want %q (%+v)", tc.answer, report.Status, tc.want, report)
+		}
+	}
+}
