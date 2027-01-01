@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -400,5 +402,588 @@ func TestWikiLintFingerprintIgnoresUnrelatedDocumentAndPreservesNotesOnReopen(t 
 	}
 	if !strings.Contains(reopened.Reason, manualNote) {
 		t.Fatalf("expected reopened issue reason to preserve manual note %q, got %q", manualNote, reopened.Reason)
+	}
+}
+
+// TestWikiSemanticLintBatches20PlusPagesWithSharedSources 验证 20+ 页共享来源文档时按 DocumentID 去重并分批完成语义体检，同时对单份超预算来源返回明确 partial 状态。
+func TestWikiSemanticLintBatches20PlusPagesWithSharedSources(t *testing.T) {
+	var calls atomic.Int32
+	var seenPayloads []wikiLintBatchPayload
+	s, kbID, _ := wikiFixture(t, func(req model.ChatCompletionRequest) (string, int) {
+		calls.Add(1)
+		userMsg := req.Messages[len(req.Messages)-1].Content
+		if len([]rune(userMsg)) > wikiLintMaxPromptRunes {
+			t.Errorf("batch prompt exceeded %d runes: %d", wikiLintMaxPromptRunes, len([]rune(userMsg)))
+		}
+		var payload wikiLintBatchPayload
+		if err := json.Unmarshal([]byte(userMsg), &payload); err != nil {
+			t.Errorf("failed to unmarshal batch payload: %v", err)
+		}
+		seenPayloads = append(seenPayloads, payload)
+		return `{"issues":[]}`, 200
+	})
+
+	// 共享来源约 5,000 rune；若按页面重复拼接 20 次将达到 100,000+ rune 导致超限中止。
+	sharedContent := "退款期限为七天。" + strings.Repeat("共享条款正文内容", 600)
+	sharedPath := filepath.Join(t.TempDir(), "shared-source.txt")
+	if err := os.WriteFile(sharedPath, []byte(sharedContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sharedSource := s.AddDocument(kbID, model.Document{
+		ID:              "doc-shared-large",
+		KnowledgeBaseID: kbID,
+		Name:            "共享大条款.txt",
+		Path:            sharedPath,
+		ContentChecksum: hashDocumentContent(sharedContent),
+	})
+
+	const totalPages = 22
+	changes := make([]model.WikiPageChange, 0, totalPages)
+	for i := 0; i < totalPages; i++ {
+		changes = append(changes, model.WikiPageChange{
+			Title:    fmt.Sprintf("共享来源页 %02d", i),
+			PageType: "topic",
+			Markdown: fmt.Sprintf("第 %02d 页总结：退款期限为七天。", i),
+			SourceRefs: []model.WikiSourceRef{
+				{DocumentID: sharedSource.ID, Checksum: sharedSource.ContentChecksum, Quote: "退款期限为七天。"},
+				// 同一页面重复引用同一来源，也应按 DocumentID 去重。
+				{DocumentID: sharedSource.ID, Checksum: sharedSource.ContentChecksum, Quote: "共享条款正文内容"},
+			},
+		})
+	}
+	if _, err := s.publishWikiPlan(kbID, "", model.WikiPlan{Pages: changes[:15]}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.publishWikiPlan(kbID, "", model.WikiPlan{Pages: changes[15:]}); err != nil {
+		t.Fatal(err)
+	}
+
+	job, _, err := s.StartWikiJob(kbID, model.WikiJobRequest{Kind: "lint", RequestKey: "lint-22-pages", Semantic: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job = waitWikiJob(t, s, kbID, job.ID)
+	if job.Status != "succeeded" || job.SemanticStatus != "completed" {
+		t.Fatalf("expected succeeded/completed, got %+v", job)
+	}
+	if job.TotalPages != totalPages || job.CheckedPages != totalPages {
+		t.Fatalf("expected %d/%d pages checked, got %d/%d", totalPages, totalPages, job.CheckedPages, job.TotalPages)
+	}
+	if job.TotalBatches < 2 || job.ProcessedBatches != job.TotalBatches || int(calls.Load()) != job.TotalBatches {
+		t.Fatalf("expected >=2 completed batches, got total=%d processed=%d calls=%d", job.TotalBatches, job.ProcessedBatches, calls.Load())
+	}
+	for i, p := range seenPayloads {
+		if len(p.Sources) != 1 {
+			t.Fatalf("batch %d expected 1 deduplicated source, got %d", i, len(p.Sources))
+		}
+		if _, ok := p.Sources[sharedSource.ID]; !ok {
+			t.Fatalf("batch %d missing deduplicated shared source %s", i, sharedSource.ID)
+		}
+	}
+
+	// 单份超长来源（> 60,000 rune）即使独占批次也无法装入，应保留其余批次结果并给出明确 partial 状态。
+	hugeContent := "超长条款。" + strings.Repeat("甲", 61000)
+	hugePath := filepath.Join(t.TempDir(), "huge-source.txt")
+	if err := os.WriteFile(hugePath, []byte(hugeContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	hugeSource := s.AddDocument(kbID, model.Document{
+		ID:              "doc-huge-source",
+		KnowledgeBaseID: kbID,
+		Name:            "超长原始资料.txt",
+		Path:            hugePath,
+		ContentChecksum: hashDocumentContent(hugeContent),
+	})
+	if _, err := s.publishWikiPlan(kbID, "", model.WikiPlan{Pages: []model.WikiPageChange{{
+		Title:      "引用超长来源页",
+		PageType:   "topic",
+		Markdown:   "引用了超过 60000 字符的来源。",
+		SourceRefs: []model.WikiSourceRef{{DocumentID: hugeSource.ID, Checksum: hugeSource.ContentChecksum, Quote: "超长条款。"}},
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+
+	job2, _, err := s.StartWikiJob(kbID, model.WikiJobRequest{Kind: "lint", RequestKey: "lint-oversized", Semantic: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job2 = waitWikiJob(t, s, kbID, job2.ID)
+	if job2.Status != "partial" || job2.SemanticStatus != "partial" || job2.CheckedPages != totalPages {
+		t.Fatalf("expected partial with %d checked pages for oversized source, got %+v", totalPages, job2)
+	}
+	if !strings.Contains(job2.Error, "semantic context budget exceeded") {
+		t.Fatalf("expected clear budget error, got %q", job2.Error)
+	}
+}
+
+// TestWikiSemanticLintPartialBatchFailurePreservesProgress 验证前序批次成功提交后，后续批次失败会保留已提交的问题与覆盖进度。
+func TestWikiSemanticLintPartialBatchFailurePreservesProgress(t *testing.T) {
+	var calls atomic.Int32
+	var firstBatchPageID string
+	s, kbID, source := wikiFixture(t, func(req model.ChatCompletionRequest) (string, int) {
+		n := calls.Add(1)
+		if n == 1 {
+			body, _ := json.Marshal(map[string]any{
+				"issues": []model.WikiIssue{{
+					Type:    "unsupported-claim",
+					PageIDs: []string{firstBatchPageID},
+					Reason:  "第一批检出的无支撑结论",
+				}},
+			})
+			return string(body), 200
+		}
+		return "", 503
+	})
+
+	changes := make([]model.WikiPageChange, 0, 20)
+	for i := 0; i < 20; i++ {
+		changes = append(changes, model.WikiPageChange{
+			Title:      fmt.Sprintf("分批页 %02d", i),
+			PageType:   "topic",
+			Markdown:   "退款期限为七天。",
+			SourceRefs: []model.WikiSourceRef{{DocumentID: source.ID, Checksum: source.ContentChecksum, Quote: "退款期限为七天。"}},
+		})
+	}
+	ids1, err := s.publishWikiPlan(kbID, "", model.WikiPlan{Pages: changes[:15]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.publishWikiPlan(kbID, "", model.WikiPlan{Pages: changes[15:]}); err != nil {
+		t.Fatal(err)
+	}
+	firstBatchPageID = ids1[0]
+
+	job, _, err := s.StartWikiJob(kbID, model.WikiJobRequest{Kind: "lint", RequestKey: "lint-partial-batch", Semantic: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job = waitWikiJob(t, s, kbID, job.ID)
+	if job.Status != "partial" || job.SemanticStatus != "partial" {
+		t.Fatalf("expected partial/partial, got %+v", job)
+	}
+	if job.CheckedPages != 15 || job.TotalBatches != 2 || job.ProcessedBatches != 1 {
+		t.Fatalf("unexpected batch progress: checked=%d totalBatches=%d processedBatches=%d", job.CheckedPages, job.TotalBatches, job.ProcessedBatches)
+	}
+	issuesResp, err := s.WikiIssues(kbID, "open", 0, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, issue := range issuesResp["items"].([]model.WikiIssue) {
+		if issue.Type == "unsupported-claim" && len(issue.PageIDs) == 1 && issue.PageIDs[0] == firstBatchPageID {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected first batch issue to be committed and preserved, got %+v", issuesResp["items"])
+	}
+}
+
+// TestWikiSemanticLintFencedJSONAndTrimHelper 验证语义体检、parseWikiPlan 与 resolveWikiExtract 均支持 ```json 与裸 ``` 围栏并拒绝畸形 JSON。
+func TestWikiSemanticLintFencedJSONAndTrimHelper(t *testing.T) {
+	// 直接验证 parseWikiPlan 和 resolveWikiExtract 支持裸围栏和 ```json 围栏。
+	for _, rawPlan := range []string{
+		"```json\n{\"pages\":[]}\n```",
+		"```\n{\"pages\":[]}\n```",
+		"  ```JSON\r\n{\"pages\":[]}\r\n```  ",
+	} {
+		plan, err := parseWikiPlan(rawPlan)
+		if err != nil || plan.Pages == nil {
+			t.Fatalf("parseWikiPlan failed for %q: %v", rawPlan, err)
+		}
+	}
+	for _, rawExtract := range []string{
+		"```json\n[{\"claim\":\"退款期限\",\"quote\":\"退款期限为七天。\"}]\n```",
+		"```\n[{\"claim\":\"退款期限\",\"quote\":\"退款期限为七天。\"}]\n```",
+	} {
+		if _, err := resolveWikiExtract(rawExtract, "退款期限为七天。"); err != nil {
+			t.Fatalf("resolveWikiExtract failed for %q: %v", rawExtract, err)
+		}
+	}
+
+	cases := []struct {
+		name       string
+		wrap       func(raw string) string
+		wantStatus string
+		wantSem    string
+	}{
+		{
+			name:       "json-fence",
+			wrap:       func(raw string) string { return "```json\n" + raw + "\n```" },
+			wantStatus: "succeeded",
+			wantSem:    "completed",
+		},
+		{
+			name:       "bare-fence",
+			wrap:       func(raw string) string { return "```\n" + raw + "\n```" },
+			wantStatus: "succeeded",
+			wantSem:    "completed",
+		},
+		{
+			name:       "malformed-json",
+			wrap:       func(string) string { return "```json\n{not-valid-json\n```" },
+			wantStatus: "partial",
+			wantSem:    "unavailable",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var pageID string
+			s, kbID, source := wikiFixture(t, func(model.ChatCompletionRequest) (string, int) {
+				raw, _ := json.Marshal(map[string]any{
+					"issues": []model.WikiIssue{{
+						Type:    "unsupported-claim",
+						PageIDs: []string{pageID},
+						Reason:  "围栏 JSON 检出的疑点",
+					}},
+				})
+				return tc.wrap(string(raw)), 200
+			})
+			ids, err := s.publishWikiPlan(kbID, "", model.WikiPlan{Pages: []model.WikiPageChange{{
+				Title:      "围栏测试页",
+				PageType:   "topic",
+				Markdown:   "退款期限为七天。",
+				SourceRefs: []model.WikiSourceRef{{DocumentID: source.ID, Checksum: source.ContentChecksum, Quote: "退款期限为七天。"}},
+			}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			pageID = ids[0]
+
+			job, _, err := s.StartWikiJob(kbID, model.WikiJobRequest{Kind: "lint", RequestKey: "fence-" + tc.name, Semantic: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			job = waitWikiJob(t, s, kbID, job.ID)
+			if job.Status != tc.wantStatus || job.SemanticStatus != tc.wantSem {
+				t.Fatalf("case %s: want %s/%s got %+v", tc.name, tc.wantStatus, tc.wantSem, job)
+			}
+			if tc.wantStatus == "succeeded" {
+				resp, _ := s.WikiIssues(kbID, "open", 0, 20)
+				if resp["total"] != 1 {
+					t.Fatalf("case %s: expected 1 saved issue, got %+v", tc.name, resp)
+				}
+			} else if job.Error != "invalid semantic lint response" {
+				t.Fatalf("case %s: expected invalid semantic lint response, got %q", tc.name, job.Error)
+			}
+		})
+	}
+}
+
+// TestWikiSemanticLintL1L2CoverageAndReadSetValidation 验证语义体检覆盖活跃 L2 事实与 L1 硬口径、支持 explicit-rule-conflict，并拒绝越界引用和并发变更。
+func TestWikiSemanticLintL1L2CoverageAndReadSetValidation(t *testing.T) {
+	var responder func(wikiLintBatchPayload) string
+	s, kbID, source := wikiFixture(t, func(req model.ChatCompletionRequest) (string, int) {
+		var payload wikiLintBatchPayload
+		if err := json.Unmarshal([]byte(req.Messages[len(req.Messages)-1].Content), &payload); err != nil {
+			t.Errorf("unmarshal batch payload: %v", err)
+		}
+		return responder(payload), 200
+	})
+
+	// 添加一个未被任何页/事实/规则引用的无关来源文档。
+	unreadPath := filepath.Join(t.TempDir(), "unread-source.txt")
+	unreadText := "未读来源正文。"
+	if err := os.WriteFile(unreadPath, []byte(unreadText), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	unreadSource := s.AddDocument(kbID, model.Document{
+		ID:              "doc-unread-source",
+		KnowledgeBaseID: kbID,
+		Name:            "未读来源.txt",
+		Path:            unreadPath,
+		ContentChecksum: hashDocumentContent(unreadText),
+	})
+
+	pageIDs, err := s.publishWikiPlan(kbID, "", model.WikiPlan{Pages: []model.WikiPageChange{{
+		Title:      "退款口径页",
+		PageType:   "topic",
+		Markdown:   "退款期限为七天。",
+		SourceRefs: []model.WikiSourceRef{{DocumentID: source.ID, Checksum: source.ContentChecksum, Quote: "退款期限为七天。"}},
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pageID := pageIDs[0]
+
+	if err := s.commitWikiChange(kbID, func(kb *model.KnowledgeBase) error {
+		kb.Wiki.Facts = []model.WikiFact{
+			{
+				ID:         "fact-active-1",
+				Entity:     "退款",
+				Attribute:  "期限",
+				Statement:  "退款期限为七天。",
+				Status:     WikiFactStatusActive,
+				Freshness:  "fresh",
+				SourceRefs: []model.WikiSourceRef{{DocumentID: source.ID, Checksum: source.ContentChecksum, Quote: "退款期限为七天。"}},
+				PageID:     pageID,
+				UpdatedAt:  "2026-01-01T00:00:00Z",
+			},
+			{
+				ID:        "fact-archived-1",
+				Entity:    "退款",
+				Attribute: "旧期限",
+				Statement: "退款期限为三天。",
+				Status:    WikiFactStatusArchived,
+				Freshness: "fresh",
+				UpdatedAt: "2025-01-01T00:00:00Z",
+			},
+		}
+		kb.ExplicitRules = []model.ExplicitRule{
+			{
+				ID:        "rule-active-1",
+				Module:    "售后",
+				Title:     "退款硬口径",
+				Rule:      "退款期限统一为十五天。",
+				Status:    ExplicitRuleStatusActive,
+				UpdatedAt: "2026-01-01T00:00:00Z",
+			},
+			{
+				ID:        "rule-archived-1",
+				Module:    "售后",
+				Title:     "已归档硬口径",
+				Rule:      "旧规则",
+				Status:    ExplicitRuleStatusArchived,
+				UpdatedAt: "2025-01-01T00:00:00Z",
+			},
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 正常场景：仅传入活跃 L2 事实与 L1 规则，并成功提交三类语义问题。
+	responder = func(payload wikiLintBatchPayload) string {
+		if len(payload.Facts) != 1 || payload.Facts[0].FactID != "fact-active-1" {
+			t.Errorf("expected only active fact in payload, got %+v", payload.Facts)
+		}
+		if len(payload.ExplicitRules) != 1 || payload.ExplicitRules[0].RuleID != "rule-active-1" {
+			t.Errorf("expected only active rule in payload, got %+v", payload.ExplicitRules)
+		}
+		raw, _ := json.Marshal(map[string]any{
+			"issues": []model.WikiIssue{
+				{
+					Type:    "explicit-rule-conflict",
+					FactIDs: []string{"fact-active-1"},
+					RuleIDs: []string{"rule-active-1"},
+					Reason:  "活跃事实（七天）与顶层硬口径（十五天）冲突",
+				},
+				{
+					Type:    "suspected-contradiction",
+					PageIDs: []string{pageID},
+					FactIDs: []string{"fact-active-1"},
+					Reason:  "页面与事实表述需核对",
+				},
+				{
+					Type:       "unsupported-claim",
+					FactIDs:    []string{"fact-active-1"},
+					Reason:     "需要补充适用范围证据",
+					SourceRefs: []model.WikiSourceRef{{DocumentID: source.ID, Checksum: source.ContentChecksum, Quote: "退款期限为七天。"}},
+				},
+			},
+		})
+		return string(raw)
+	}
+	job, _, err := s.StartWikiJob(kbID, model.WikiJobRequest{Kind: "lint", RequestKey: "l1l2-valid", Semantic: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job = waitWikiJob(t, s, kbID, job.ID)
+	if job.Status != "succeeded" || job.SemanticStatus != "completed" {
+		t.Fatalf("expected l1/l2 lint succeeded, got %+v", job)
+	}
+	issuesResp, _ := s.WikiIssues(kbID, "open", 0, 50)
+	if issuesResp["total"] != 3 {
+		t.Fatalf("expected 3 saved L1/L2 semantic issues, got %+v", issuesResp)
+	}
+
+	// 2. 越界引用校验：引用未读（非活跃）事实、未读（非活跃）规则、未读来源均应被拒绝。
+	rejectCases := []struct {
+		name      string
+		issue     model.WikiIssue
+		wantError string
+	}{
+		{
+			name:      "unread-fact",
+			issue:     model.WikiIssue{Type: "suspected-contradiction", FactIDs: []string{"fact-archived-1"}, Reason: "越界引用非活跃事实"},
+			wantError: "semantic issue references an unread fact",
+		},
+		{
+			name:      "unread-rule",
+			issue:     model.WikiIssue{Type: "explicit-rule-conflict", FactIDs: []string{"fact-active-1"}, RuleIDs: []string{"rule-archived-1"}, Reason: "越界引用已归档规则"},
+			wantError: "semantic issue references an unread rule",
+		},
+		{
+			name: "unread-source",
+			issue: model.WikiIssue{
+				Type:       "unsupported-claim",
+				FactIDs:    []string{"fact-active-1"},
+				Reason:     "越界引用未读来源",
+				SourceRefs: []model.WikiSourceRef{{DocumentID: unreadSource.ID, Checksum: unreadSource.ContentChecksum, Quote: unreadText}},
+			},
+			wantError: "semantic issue references an unread source",
+		},
+	}
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			responder = func(wikiLintBatchPayload) string {
+				raw, _ := json.Marshal(map[string]any{"issues": []model.WikiIssue{tc.issue}})
+				return string(raw)
+			}
+			j, _, err := s.StartWikiJob(kbID, model.WikiJobRequest{Kind: "lint", RequestKey: "reject-" + tc.name, Semantic: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			j = waitWikiJob(t, s, kbID, j.ID)
+			if j.Status != "partial" || j.Error != tc.wantError {
+				t.Fatalf("case %s: want partial with %q, got %+v", tc.name, tc.wantError, j)
+			}
+		})
+	}
+
+	// 3. 并发修改校验：模型执行期间 L2 事实或 L1 规则更新时间戳变化时拒绝提交。
+	for _, kind := range []string{"fact-changed", "rule-changed"} {
+		t.Run(kind, func(t *testing.T) {
+			responder = func(wikiLintBatchPayload) string {
+				if err := s.commitWikiChange(kbID, func(kb *model.KnowledgeBase) error {
+					if kind == "fact-changed" {
+						kb.Wiki.Facts[0].UpdatedAt = "2026-06-01T00:00:00Z"
+					} else {
+						kb.ExplicitRules[0].UpdatedAt = "2026-06-01T00:00:00Z"
+					}
+					return nil
+				}); err != nil {
+					t.Error(err)
+				}
+				return `{"issues":[]}`
+			}
+			j, _, err := s.StartWikiJob(kbID, model.WikiJobRequest{Kind: "lint", RequestKey: "concurrent-" + kind, Semantic: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			j = waitWikiJob(t, s, kbID, j.ID)
+			wantErr := "semantic fact changed during inspection"
+			if kind == "rule-changed" {
+				wantErr = "semantic rule changed during inspection"
+			}
+			if j.Status != "partial" || j.CheckedPages != 0 || j.Error != wantErr {
+				t.Fatalf("case %s: want partial with %q, got %+v", kind, wantErr, j)
+			}
+		})
+	}
+}
+
+// TestUpdateWikiIssueRefreshesFingerprintAndReopensOnLaterEdit 验证先编辑关联页面/来源再关闭问题时刷新指纹避免下次误重开，关闭后再次编辑仍会重开并保留人工备注。
+func TestUpdateWikiIssueRefreshesFingerprintAndReopensOnLaterEdit(t *testing.T) {
+	for _, closeStatus := range []string{"resolved", "dismissed"} {
+		t.Run(closeStatus, func(t *testing.T) {
+			s, kbID, source := wikiFixture(t, func(model.ChatCompletionRequest) (string, int) { return `{"pages":[]}`, 200 })
+			pageIDs, err := s.publishWikiPlan(kbID, "", model.WikiPlan{Pages: []model.WikiPageChange{
+				{
+					Key:        "main",
+					Title:      "退款说明",
+					PageType:   "question",
+					Markdown:   "退款期限为七天。",
+					Links:      []string{"target"},
+					SourceRefs: []model.WikiSourceRef{{DocumentID: source.ID, Checksum: source.ContentChecksum, Quote: "退款期限为七天。"}},
+				},
+				{
+					Key:      "target",
+					Title:    "待删目标",
+					PageType: "question",
+					Markdown: "临时目标",
+				},
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.DeleteDocument(kbID, pageIDs[1]); err != nil {
+				t.Fatal(err)
+			}
+
+			runLint := func(key string) {
+				t.Helper()
+				job, _, err := s.StartWikiJob(kbID, model.WikiJobRequest{Kind: "lint", RequestKey: key})
+				if err != nil {
+					t.Fatal(err)
+				}
+				job = waitWikiJob(t, s, kbID, job.ID)
+				if job.Status != "succeeded" {
+					t.Fatalf("lint %s failed: %+v", key, job)
+				}
+			}
+
+			runLint("init-" + closeStatus)
+			openResp, _ := s.WikiIssues(kbID, "open", 0, 20)
+			openIssues := openResp["items"].([]model.WikiIssue)
+			if len(openIssues) != 1 {
+				t.Fatalf("expected 1 open issue, got %+v", openIssues)
+			}
+			issueID := openIssues[0].ID
+			initialFP := openIssues[0].EvidenceFingerprint
+
+			// 先编辑关联页面（提升 Revision），再关闭问题：UpdateWikiIssue 必须刷新 EvidenceFingerprint。
+			if err := s.commitWikiChange(kbID, func(kb *model.KnowledgeBase) error {
+				for i := range kb.Documents {
+					if kb.Documents[i].ID == pageIDs[0] {
+						kb.Documents[i].Wiki.Revision++
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			note := "人工已修订页面并确认关闭"
+			updated, err := s.UpdateWikiIssue(kbID, issueID, closeStatus, note)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if updated.EvidenceFingerprint == initialFP {
+				t.Fatalf("expected UpdateWikiIssue(%s) to refresh EvidenceFingerprint, still %s", closeStatus, updated.EvidenceFingerprint)
+			}
+
+			// 再次体检：因关闭时已刷新指纹，问题应保持关闭而不被误重开。
+			runLint("after-close-" + closeStatus)
+			closedResp, _ := s.WikiIssues(kbID, closeStatus, 0, 20)
+			if closedResp["total"] != 1 {
+				t.Fatalf("expected issue to stay %s after lint, got %+v", closeStatus, closedResp)
+			}
+
+			// 关闭后再次编辑关联来源：指纹再次变化，问题应重新打开并保留人工备注。
+			if err := s.commitWikiChange(kbID, func(kb *model.KnowledgeBase) error {
+				for i := range kb.Documents {
+					if kb.Documents[i].ID == source.ID {
+						kb.Documents[i].ContentChecksum = hashDocumentContent("退款期限改为三十天。")
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			runLint("after-later-edit-" + closeStatus)
+			reopenedResp, _ := s.WikiIssues(kbID, "open", 0, 20)
+			reopenedItems := reopenedResp["items"].([]model.WikiIssue)
+			var reopened *model.WikiIssue
+			for _, item := range reopenedItems {
+				if item.ID == issueID {
+					cp := item
+					reopened = &cp
+					break
+				}
+			}
+			if reopened == nil {
+				t.Fatalf("expected issue %s to reopen after later source edit, open=%+v", issueID, reopenedItems)
+			}
+			if reopened.EvidenceFingerprint == updated.EvidenceFingerprint {
+				t.Fatalf("expected reopened fingerprint to differ from closed fingerprint")
+			}
+			if !strings.Contains(reopened.Reason, note) {
+				t.Fatalf("expected reopened reason to preserve manual note %q, got %q", note, reopened.Reason)
+			}
+		})
 	}
 }

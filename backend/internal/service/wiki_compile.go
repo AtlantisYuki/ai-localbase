@@ -124,12 +124,25 @@ func isWikiTransientDialError(message string) bool {
 	return strings.Contains(lower, "dial tcp") || strings.Contains(lower, "tls handshake timeout")
 }
 
+// trimJSONCodeFence 去除模型回复外层的 Markdown 代码块围栏（支持 ```json 与裸 ```），保留正文供 json.Unmarshal 严格校验。
+func trimJSONCodeFence(text string) string {
+	text = strings.TrimSpace(text)
+	if !strings.HasPrefix(text, "```") || !strings.HasSuffix(text, "```") || len(text) < 6 {
+		return text
+	}
+	inner := strings.TrimSuffix(strings.TrimPrefix(text, "```"), "```")
+	if idx := strings.IndexByte(inner, '\n'); idx >= 0 {
+		lang := strings.TrimSpace(inner[:idx])
+		if lang == "" || strings.EqualFold(lang, "json") {
+			inner = inner[idx+1:]
+		}
+	}
+	return strings.TrimSpace(inner)
+}
+
 // parseWikiPlan 检查模型计划的 JSON 结构和问题必填字段，发布时继续校验页面及来源。
 func parseWikiPlan(text string) (model.WikiPlan, error) {
-	text = strings.TrimSpace(text)
-	if strings.HasPrefix(text, "```json\n") && strings.HasSuffix(text, "\n```") {
-		text = strings.TrimSuffix(strings.TrimPrefix(text, "```json\n"), "\n```")
-	}
+	text = trimJSONCodeFence(text)
 	var plan model.WikiPlan
 	if err := json.Unmarshal([]byte(text), &plan); err != nil {
 		return plan, fmt.Errorf("invalid wiki plan JSON: %w", err)
@@ -614,10 +627,7 @@ func resolveWikiExtract(facts, segment string) (string, error) {
 		StartLine int    `json:"startLine"`
 		EndLine   int    `json:"endLine"`
 	}
-	facts = strings.TrimSpace(facts)
-	if strings.HasPrefix(facts, "```json\n") && strings.HasSuffix(facts, "\n```") {
-		facts = strings.TrimSuffix(strings.TrimPrefix(facts, "```json\n"), "\n```")
-	}
+	facts = trimJSONCodeFence(facts)
 	if err := json.Unmarshal([]byte(facts), &entries); err != nil {
 		return "", err
 	}
