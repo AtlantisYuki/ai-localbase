@@ -659,3 +659,50 @@ func buildMinimalTestPDF(lines []string) []byte {
 	fmt.Fprintf(&pdfBuf, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(objects)+1, xrefOffset)
 	return pdfBuf.Bytes()
 }
+
+func TestTextEditableDocumentPathAndInMemoryExtraction(t *testing.T) {
+	allowed := []string{"notes.txt", "README.MD", "/tmp/data/customers.csv", "  /tmp/report.Csv  "}
+	for _, p := range allowed {
+		if !IsTextEditableDocumentPath(p) {
+			t.Fatalf("expected %q to be text-editable", p)
+		}
+		if err := ValidateTextEditableDocumentPath(p); err != nil {
+			t.Fatalf("expected %q to pass validation, got %v", p, err)
+		}
+	}
+
+	rejected := []string{"report.pdf", "REPORT.PDF", "sheet.xlsx", "/tmp/book.XLSX", "archive.zip", "no_extension", ""}
+	for _, p := range rejected {
+		if IsTextEditableDocumentPath(p) {
+			t.Fatalf("expected %q to be rejected as non-text-editable", p)
+		}
+		if err := ValidateTextEditableDocumentPath(p); err == nil {
+			t.Fatalf("expected validation error for %q", p)
+		}
+	}
+
+	txtExtracted, err := ExtractTextEditableDocumentContent("/tmp/note.txt", "\uFEFF第一行\r\n\r\n\r\n第二行")
+	if err != nil {
+		t.Fatalf("extract txt in memory: %v", err)
+	}
+	if txtExtracted != "第一行\n\n第二行" {
+		t.Fatalf("unexpected normalized txt: %q", txtExtracted)
+	}
+
+	csvExtracted, err := ExtractTextEditableDocumentContent("/tmp/customers.csv", "姓名,城市\n张三,上海\n")
+	if err != nil {
+		t.Fatalf("extract csv in memory: %v", err)
+	}
+	if !strings.Contains(csvExtracted, "文件：customers.csv。字段：姓名、城市。数据行数：1。") ||
+		!strings.Contains(csvExtracted, "第2行：姓名：张三。城市：上海。") {
+		t.Fatalf("unexpected csv extracted text: %q", csvExtracted)
+	}
+
+	if _, err := ExtractTextEditableDocumentContent("/tmp/customers.csv", "姓名,城市\n\"未闭合引号,上海\n"); err == nil {
+		t.Fatal("expected malformed csv to fail in-memory extraction")
+	}
+	if _, err := ExtractTextEditableDocumentContent("/tmp/report.pdf", "plain text"); err == nil {
+		t.Fatal("expected pdf to be rejected by ExtractTextEditableDocumentContent")
+	}
+}
+

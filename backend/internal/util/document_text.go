@@ -56,6 +56,40 @@ func (b *limitedBuffer) String() string {
 	return b.buf.String()
 }
 
+func IsTextEditableDocumentPath(path string) bool {
+	switch strings.ToLower(filepath.Ext(strings.TrimSpace(path))) {
+	case ".txt", ".md", ".csv":
+		return true
+	default:
+		return false
+	}
+}
+
+func ValidateTextEditableDocumentPath(path string) error {
+	if IsTextEditableDocumentPath(path) {
+		return nil
+	}
+	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(path)))
+	if ext == "" {
+		return fmt.Errorf("direct text rewrite is only supported for .txt, .md, and .csv documents (got unknown file type)")
+	}
+	return fmt.Errorf("direct text rewrite is only supported for .txt, .md, and .csv documents (got %s)", ext)
+}
+
+func ExtractTextEditableDocumentContent(path, content string) (string, error) {
+	if err := ValidateTextEditableDocumentPath(path); err != nil {
+		return "", err
+	}
+	switch strings.ToLower(filepath.Ext(strings.TrimSpace(path))) {
+	case ".txt", ".md":
+		return normalizeExtractedText(content), nil
+	case ".csv":
+		return extractCSVTextFromReader(filepath.Base(path), strings.NewReader(content))
+	default:
+		return "", ValidateTextEditableDocumentPath(path)
+	}
+}
+
 func ExtractDocumentText(path string) (string, error) {
 	ext := strings.ToLower(filepath.Ext(path))
 	switch ext {
@@ -269,14 +303,18 @@ func extractCSVText(path string) (string, error) {
 	}
 	defer file.Close()
 
-	reader := csv.NewReader(stripLeadingUTF8BOMReader(file))
+	return extractCSVTextFromReader(filepath.Base(path), file)
+}
+
+func extractCSVTextFromReader(fileName string, r io.Reader) (string, error) {
+	reader := csv.NewReader(stripLeadingUTF8BOMReader(r))
 	reader.FieldsPerRecord = -1
 	records, err := reader.ReadAll()
 	if err != nil {
 		return "", fmt.Errorf("read csv: %w", err)
 	}
 
-	return normalizeExtractedText(buildDelimitedTableText(filepath.Base(path), "", records)), nil
+	return normalizeExtractedText(buildDelimitedTableText(fileName, "", records)), nil
 }
 
 func extractXLSXText(path string) (string, error) {

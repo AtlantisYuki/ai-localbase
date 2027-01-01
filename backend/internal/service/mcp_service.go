@@ -318,7 +318,7 @@ func (s *MCPService) ToolsList() []model.MCPTool {
 		),
 		newMCPTool(
 			"document_append",
-			"向指定知识库中的文档追加文本内容并重建索引；大文档可传 async=true 走服务端后台任务",
+			"向指定知识库中的纯文本文档（仅支持 .txt、.md、.csv 直接文本改写）追加文本内容并重建索引；大文档可传 async=true 走服务端后台任务",
 			[]model.MCPToolParameter{
 				{Name: "knowledgeBaseId", Type: "string", Required: true, Description: "目标知识库 ID"},
 				{Name: "documentId", Type: "string", Required: true, Description: "目标文档 ID"},
@@ -337,7 +337,7 @@ func (s *MCPService) ToolsList() []model.MCPTool {
 		),
 		newMCPTool(
 			"document_update",
-			"用完整文本覆盖指定知识库中的文档内容并重建索引；大文档可传 async=true 走服务端后台任务",
+			"用完整文本覆盖指定知识库中的纯文本文档（仅支持 .txt、.md、.csv 直接文本改写）内容并重建索引；大文档可传 async=true 走服务端后台任务",
 			[]model.MCPToolParameter{
 				{Name: "knowledgeBaseId", Type: "string", Required: true, Description: "目标知识库 ID"},
 				{Name: "documentId", Type: "string", Required: true, Description: "目标文档 ID"},

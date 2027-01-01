@@ -56,6 +56,12 @@ func (s *AppService) AppendDocumentContent(kbID, docID, addition string) (model.
 	if err != nil {
 		return model.Document{}, err
 	}
+	if document.Wiki != nil {
+		return model.Document{}, &WikiError{409, "wiki_revision_required", "wiki pages must be changed through a versioned compilation"}
+	}
+	if err := validateDocumentTextEditable(document); err != nil {
+		return model.Document{}, err
+	}
 	body, err := os.ReadFile(document.Path)
 	if err != nil {
 		return model.Document{}, fmt.Errorf("read document for append: %w", err)
