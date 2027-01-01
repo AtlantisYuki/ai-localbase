@@ -78,6 +78,67 @@ func TestSemanticCacheMaxEntries(t *testing.T) {
 	}
 }
 
+func TestSemanticCacheSelectsHighestSimilarityEntry(t *testing.T) {
+	cache := NewSemanticCache(0.92, 10, time.Minute)
+	nearVec := normalizeFloat32Vector([]float32{0.95, 0.31225, 0})
+	exactVec := normalizeFloat32Vector([]float32{1, 0, 0})
+	queryVec := normalizeFloat32Vector([]float32{1, 0, 0})
+
+	nearChunks := []RetrievedChunk{{DocumentChunk: DocumentChunk{ID: "c-near", DocumentName: "near.md", Text: "near"}}}
+	exactChunks := []RetrievedChunk{{DocumentChunk: DocumentChunk{ID: "c-exact", DocumentName: "exact.md", Text: "exact"}}}
+	otherChunks := []RetrievedChunk{{DocumentChunk: DocumentChunk{ID: "c-other", DocumentName: "other.md", Text: "other"}}}
+
+	cache.Set(nearVec, "query-near", nearChunks, "scope-1")
+	cache.Set(exactVec, "query-exact", exactChunks, "scope-1")
+	cache.Set(exactVec, "query-other-scope", otherChunks, "scope-2")
+
+	entry, ok := cache.Get(queryVec, "scope-1")
+	if !ok || entry == nil {
+		t.Fatalf("expected cache hit")
+	}
+	if entry.Query != "query-exact" {
+		t.Fatalf("expected highest-similarity entry query-exact, got %q", entry.Query)
+	}
+	if entry.HitCount != 1 {
+		t.Fatalf("expected winning entry hit count 1, got %d", entry.HitCount)
+	}
+	if cache.entries[0].HitCount != 0 || cache.entries[1].HitCount != 1 || cache.entries[2].HitCount != 0 {
+		t.Fatalf("expected hit count incremented only on winning entry, got [%d, %d, %d]",
+			cache.entries[0].HitCount, cache.entries[1].HitCount, cache.entries[2].HitCount)
+	}
+	if hits := cache.Stats()["hits"].(int); hits != 1 {
+		t.Fatalf("expected total hits 1, got %d", hits)
+	}
+
+	// Mutating returned clone must not alter cached entry.
+	entry.Chunks[0].Text = "mutated"
+	if cache.entries[1].Chunks[0].Text != "exact" {
+		t.Fatalf("expected returned entry to be a clone, got %q", cache.entries[1].Chunks[0].Text)
+	}
+}
+
+func TestSemanticCacheTieBreakingIsDeterministic(t *testing.T) {
+	cache := NewSemanticCache(0.92, 10, time.Minute)
+	vec := normalizeFloat32Vector([]float32{1, 0, 0})
+
+	cache.Set(vec, "query-first", []RetrievedChunk{{DocumentChunk: DocumentChunk{ID: "c1", Text: "first"}}}, "scope-tie")
+	cache.Set(vec, "query-second", []RetrievedChunk{{DocumentChunk: DocumentChunk{ID: "c2", Text: "second"}}}, "scope-tie")
+
+	for attempt := 1; attempt <= 2; attempt++ {
+		entry, ok := cache.Get(vec, "scope-tie")
+		if !ok || entry == nil {
+			t.Fatalf("attempt %d: expected cache hit", attempt)
+		}
+		if entry.Query != "query-first" {
+			t.Fatalf("attempt %d: expected deterministic tie-breaker query-first, got %q", attempt, entry.Query)
+		}
+	}
+	if cache.entries[0].HitCount != 2 || cache.entries[1].HitCount != 0 {
+		t.Fatalf("expected only first tied entry to accumulate hits, got [%d, %d]",
+			cache.entries[0].HitCount, cache.entries[1].HitCount)
+	}
+}
+
 func normalizeFloat32Vector(vec []float32) []float32 {
 	var sum float64
 	for _, v := range vec {

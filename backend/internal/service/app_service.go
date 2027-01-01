@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"ai-localbase/internal/model"
 	"ai-localbase/internal/util"
@@ -155,8 +156,8 @@ func (c *LLMContextCompressor) SetChatConfigProvider(provider func() model.ChatM
 }
 
 // Compress 使用 LLM 压缩上下文
-// 只在 chunks 总字符数超过阈值（默认 2000 字符）时才压缩
-// prompt："请从以下文档中提取与问题最相关的信息，简洁总结（不超过{maxTokens}个token）。\n问题：{query}\n文档：{chunks}"
+// 只在 chunks 总字符数（按 Unicode rune 计数）超过阈值（默认 2000 字符）时才压缩，
+// 并要求保留 [DocumentName#Index] 来源标签及关键数字、日期、术语以便后续引用校验。
 func (c *LLMContextCompressor) Compress(ctx context.Context, query string, chunks []RetrievedChunk) (string, error) {
 	if c == nil || !c.enabled {
 		return "", nil
@@ -168,7 +169,14 @@ func (c *LLMContextCompressor) Compress(ctx context.Context, query string, chunk
 		return "", nil
 	}
 	chunkText := buildChunkText(chunks)
-	prompt := fmt.Sprintf("请从以下文档中提取与问题最相关的信息，简洁总结（不超过%d个token）。\n问题：%s\n文档：%s", c.maxTokens, query, chunkText)
+	prompt := fmt.Sprintf(
+		"请从以下文档中提取与问题最相关的信息，简洁总结（不超过%d个token）。\n"+
+			"要求：\n"+
+			"1. 保留每条相关片段原有的 [DocumentName#Index] 来源标签，不要删除或改写来源标签。\n"+
+			"2. 原样保留关键数字、日期、专有名词和核心术语，不要随意改写或省略，以便后续引用校验。\n"+
+			"问题：%s\n文档：%s",
+		c.maxTokens, query, chunkText,
+	)
 	request := model.ChatCompletionRequest{
 		Messages: []model.ChatMessage{{Role: "user", Content: prompt}},
 	}
@@ -2154,19 +2162,23 @@ func (s *AppService) retrieveRelevantChunks(req model.ChatCompletionRequest, que
 	embeddingConfig := s.resolveEmbeddingConfig(req)
 	ctx := context.Background()
 
-	// 当前问题由向量相似度匹配；只有改写需要的前序历史才进入范围键并复用于查询改写。
+	// 当前问题由向量相似度匹配；只有改写需要的前序历史与对话模型配置才进入范围键并复用于查询改写。
 	var rewriteHistory []string
+	var rewriteChatConfig model.ChatModelConfig
 	if s.queryRewriter != nil {
 		rewriteHistory = priorConversationHistory(req.Messages, 3)
+		rewriteChatConfig = s.resolveChatConfig(req)
 	}
+	useSemanticReranker := s.serverConfig.EnableSemanticReranker && s.reranker != nil
 
 	var queryEmbedding []float32
-	// 范围、排序参数、模型及对话历史共同决定检索结果，不能只凭问题向量复用。
+	// 范围、排序参数、重排状态、模型及对话历史共同决定检索结果，不能只凭问题向量复用。
 	cacheScope := ""
 	if s.semanticCache != nil {
-		cacheScope = fmt.Sprintf("%d|%q|%q|%q|%v|%t|%t|%q|%q|%q|%q",
-			s.retrievalRevision.Load(), knowledgeBaseIDs, req.DocumentID, retrievalScope, params, useHybrid, s.queryRewriter != nil,
-			embeddingConfig.Provider, embeddingConfig.BaseURL, embeddingConfig.Model, rewriteHistory)
+		cacheScope = fmt.Sprintf("%d|%q|%q|%q|%v|%t|%t|%t|%q|%q|%q|%q|%q|%q|%q",
+			s.retrievalRevision.Load(), knowledgeBaseIDs, req.DocumentID, retrievalScope, params, useHybrid, useSemanticReranker, s.queryRewriter != nil,
+			embeddingConfig.Provider, embeddingConfig.BaseURL, embeddingConfig.Model,
+			rewriteChatConfig.Provider, rewriteChatConfig.BaseURL, rewriteChatConfig.Model, rewriteHistory)
 		if len(queryVector) == 0 {
 			vectors, err := s.rag.EmbedTexts(ctx, embeddingConfig, []string{query}, s.qdrantVectorSize())
 			if err != nil || len(vectors) == 0 {
@@ -2183,7 +2195,7 @@ func (s *AppService) retrieveRelevantChunks(req model.ChatCompletionRequest, que
 	var queries []string
 	var vectors [][]float64
 	if s.queryRewriter != nil {
-		rewriteResult, err := s.queryRewriter.Rewrite(ctx, query, rewriteHistory, s.resolveChatConfig(req))
+		rewriteResult, err := s.queryRewriter.Rewrite(ctx, query, rewriteHistory, rewriteChatConfig)
 		if err != nil {
 			// 改写只是增强手段，失败时退回原问题检索；降级结果不写入语义缓存，避免恢复后仍被复用。
 			log.Printf("query rewrite failed, fallback to original query: %v", err)
@@ -2522,7 +2534,7 @@ func chunksTotalChars(chunks []RetrievedChunk) int {
 	}
 	count := 0
 	for _, chunk := range chunks {
-		count += len(chunk.Text)
+		count += utf8.RuneCountInString(chunk.Text)
 	}
 	return count
 }

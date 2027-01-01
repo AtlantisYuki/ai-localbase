@@ -53,7 +53,7 @@ func NewSemanticCache(threshold float32, maxEntries int, ttl time.Duration) *Sem
 }
 
 // Get 在 scopes 指定的检索范围内查找语义相似条目，未传范围时兼容独立缓存调用。
-// 遍历所有 entries，计算 cosine similarity，返回第一个超过阈值的
+// 遍历所有未过期 entries，计算 cosine similarity，返回达到阈值且相似度最高的条目（同分按插入顺序稳定决胜）
 // 同时清理过期条目
 func (c *SemanticCache) Get(queryEmbedding []float32, scopes ...string) (*SemanticCacheEntry, bool) {
 	if c == nil || len(queryEmbedding) == 0 {
@@ -80,18 +80,27 @@ func (c *SemanticCache) Get(queryEmbedding []float32, scopes ...string) (*Semant
 	}
 	c.entries = filtered
 
+	var bestEntry *SemanticCacheEntry
+	var bestSimilarity float32
 	for _, entry := range c.entries {
 		if entry.Scope != scope || len(entry.QueryEmbedding) == 0 {
 			continue
 		}
 		similarity := cosineSimilarityLocal(queryEmbedding, entry.QueryEmbedding)
-		if similarity >= c.similarityThreshold {
-			entry.HitCount++
-			return cloneSemanticCacheEntry(entry), true
+		if similarity < c.similarityThreshold {
+			continue
+		}
+		if bestEntry == nil || similarity > bestSimilarity {
+			bestEntry = entry
+			bestSimilarity = similarity
 		}
 	}
 
-	return nil, false
+	if bestEntry == nil {
+		return nil, false
+	}
+	bestEntry.HitCount++
+	return cloneSemanticCacheEntry(bestEntry), true
 }
 
 // Set 存入检索条目并记录 scopes 指定的数据版本和范围，防止跨范围命中。
