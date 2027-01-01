@@ -1382,18 +1382,38 @@ func (s *AppService) DeleteDocument(knowledgeBaseID, documentID string) (model.D
 				}
 			}
 		}
+		survivingSources := make(map[string]bool, len(kb.Documents))
+		for _, doc := range kb.Documents {
+			if doc.Wiki == nil {
+				survivingSources[doc.ID] = true
+			}
+		}
+		now := util.NowRFC3339()
 		for i := range kb.Wiki.Facts {
+			referenced := false
+			hasSurvivingSource := false
 			for _, ref := range kb.Wiki.Facts[i].SourceRefs {
 				if ref.DocumentID == documentID {
-					kb.Wiki.Facts[i].Freshness = "missing-source"
-					invalidated = append(invalidated, invalidatedVectorTarget{
-						TargetKind: indexTargetFact,
-						DocumentID: kb.Wiki.Facts[i].ID,
-						Previous:   kb.Wiki.Facts[i].IndexGeneration,
-					})
-					kb.Wiki.Facts[i].IndexGeneration = ""
-					break
+					referenced = true
 				}
+				if survivingSources[ref.DocumentID] {
+					hasSurvivingSource = true
+				}
+			}
+			if !referenced {
+				continue
+			}
+			kb.Wiki.Facts[i].Freshness = "missing-source"
+			invalidated = append(invalidated, invalidatedVectorTarget{
+				TargetKind: indexTargetFact,
+				DocumentID: kb.Wiki.Facts[i].ID,
+				Previous:   kb.Wiki.Facts[i].IndexGeneration,
+			})
+			kb.Wiki.Facts[i].IndexGeneration = ""
+			if !hasSurvivingSource && kb.Wiki.Facts[i].Status != WikiFactStatusArchived {
+				kb.Wiki.Facts[i].Status = WikiFactStatusArchived
+				kb.Wiki.Facts[i].ResolutionNote = fmt.Sprintf("原始来源文档已全部删除（最后删除：%s），事实自动归档", documentID)
+				kb.Wiki.Facts[i].UpdatedAt = now
 			}
 		}
 		pruneOrphanWikiIssues(&kb)

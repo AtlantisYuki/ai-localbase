@@ -552,7 +552,7 @@ func (s *AppService) CallWikiTool(action string, arguments map[string]any) (map[
 	case "wiki_issue_adjudicate":
 		result, err = s.AdjudicateWikiIssue(kb, input.IssueID, input.WinnerFactID, input.LoserFactIDs, input.Reason)
 	case "wiki_fact_list":
-		result, err = s.WikiFacts(kb, input.Status, input.Entity, input.Query, offset, input.Limit)
+		result, err = s.WikiFacts(kb, input.Status, input.Freshness, input.Entity, input.Query, offset, input.Limit)
 	case "wiki_fact_get":
 		result, err = s.WikiFactDetail(kb, input.FactID)
 	case "wiki_fact_update":
@@ -592,7 +592,7 @@ func wikiMCPTools() []model.MCPTool {
 		{"wiki_capture", "从服务端保存回答及证据沉淀知识页", []string{"conversationId", "messageId", "requestKey"}, []string{"targetPageId"}},
 		{"wiki_issue_list", "分页查看内容问题", nil, []string{"status", "cursor", "limit"}},
 		{"wiki_issue_update", "保存问题处理状态及理由", []string{"issueId", "status", "reason"}, nil},
-		{"wiki_fact_list", "分页浏览 L2 原子事实条目（默认返回 active，可查 superseded/conflict/archived/all）", nil, []string{"status", "entity", "query", "cursor", "limit"}},
+		{"wiki_fact_list", "分页浏览 L2 原子事实条目（默认返回 active，可查 superseded/conflict/archived/all，可按 freshness 筛选）", nil, []string{"status", "freshness", "entity", "query", "cursor", "limit"}},
 		{"wiki_fact_get", "读取单条 L2 原子事实及其覆盖演进链与来源证据", []string{"factId"}, nil},
 		{"wiki_fact_update", "人工裁决、修正或停用单条 L2 原子事实并同步向量索引", []string{"factId", "reason"}, []string{"status", "statement", "entity", "attribute", "effectiveDate"}},
 		{"wiki_fact_promote", "将已验证的活跃 L2 原子事实一键升格为 L1 顶层现行硬口径", []string{"factId"}, []string{"module", "title", "priority", "confirmedBy", "supersedesId"}},

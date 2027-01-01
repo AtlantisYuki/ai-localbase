@@ -459,7 +459,7 @@ func selectWikiActiveFactsForBatch(kb model.KnowledgeBase, batch []wikiSourceInp
 	}
 	candidates := make([]scoredFact, 0, len(kb.Wiki.Facts))
 	for _, fact := range kb.Wiki.Facts {
-		if fact.Status != WikiFactStatusActive || strings.TrimSpace(fact.ID) == "" {
+		if !wikiFactUsable(kb, fact) || strings.TrimSpace(fact.ID) == "" {
 			continue
 		}
 		score := 0

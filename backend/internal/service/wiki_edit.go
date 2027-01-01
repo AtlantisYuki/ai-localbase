@@ -8,11 +8,13 @@ import (
 	"ai-localbase/internal/util"
 )
 
-// WikiPageEdit 只接收人工调整的标题和正文；来源、链接及页面类型从当前页面继承。
+// WikiPageEdit 接收人工调整的标题、正文以及可选的来源修复与页面类型切换；未提供来源或类型时从当前页面继承。
 type WikiPageEdit struct {
-	BaseRevision int    `json:"baseRevision"` // 完整读取的当前修订，用于拒绝过期覆盖。
-	Title        string `json:"title"`        // 修改后的知识页标题，不允许为空。
-	Markdown     string `json:"markdown"`     // 完整 Markdown 正文，不能用分页预览覆盖。
+	BaseRevision int                   `json:"baseRevision"`         // 完整读取的当前修订，用于拒绝过期覆盖。
+	Title        string                `json:"title"`                // 修改后的知识页标题，不允许为空。
+	Markdown     string                `json:"markdown"`             // 完整 Markdown 正文，不能用分页预览覆盖。
+	SourceRefs   []model.WikiSourceRef `json:"sourceRefs,omitempty"` // 可选：人工修复后的来源证据列表；省略时继承当前页面来源。
+	PageType     string                `json:"pageType,omitempty"`   // 可选：人工切换页面类型（如无来源时改为 question）；省略时继承当前类型。
 }
 
 // WikiPageEditResult 区分正文已发布与检索索引结果，索引失败不能诱导用户重复保存。
@@ -47,15 +49,23 @@ func (s *AppService) EditWikiPage(kbID, pageID string, input WikiPageEdit) (Wiki
 	if current.Wiki.Revision != input.BaseRevision {
 		return result, &WikiError{409, "conflict", "知识页已有新修订，请保留草稿并重新读取当前版本后合并"}
 	}
-	// 客户端不能替换来源证据；发布时还会再次检查基线，防止读取后发生并发更新。
+	// 未显式提交来源或页面类型时沿用当前页面配置；显式提交时仍交由 publishWikiPlan 执行完整校验。
+	pageType := strings.TrimSpace(input.PageType)
+	if pageType == "" {
+		pageType = current.Wiki.PageType
+	}
+	sourceRefs := current.Wiki.SourceRefs
+	if input.SourceRefs != nil {
+		sourceRefs = input.SourceRefs
+	}
 	change := model.WikiPageChange{
 		PageID:       pageID,
 		BaseRevision: input.BaseRevision,
 		Title:        input.Title,
 		Markdown:     input.Markdown,
-		PageType:     current.Wiki.PageType,
+		PageType:     pageType,
 		Aliases:      current.Wiki.Aliases,
-		SourceRefs:   current.Wiki.SourceRefs,
+		SourceRefs:   sourceRefs,
 		Links:        current.Wiki.Links,
 	}
 	_, err = s.publishWikiPlan(kbID, util.NextID("manual"), model.WikiPlan{Pages: []model.WikiPageChange{change}})

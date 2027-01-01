@@ -32,6 +32,7 @@ func (s *AppService) WikiOverview(kbID string) (map[string]any, error) {
 		"stale":           0,
 		"issues":          0,
 		"factsActive":     0,
+		"factsStale":      0,
 		"factsSuperseded": 0,
 		"factsConflict":   0,
 		"explicitRules":   0,
@@ -47,7 +48,11 @@ func (s *AppService) WikiOverview(kbID string) (map[string]any, error) {
 	for _, fact := range state.Facts {
 		switch fact.Status {
 		case WikiFactStatusActive:
-			counts["factsActive"]++
+			if fact.Freshness == "fresh" {
+				counts["factsActive"]++
+			} else {
+				counts["factsStale"]++
+			}
 		case WikiFactStatusSuperseded:
 			counts["factsSuperseded"]++
 		case WikiFactStatusConflict:
