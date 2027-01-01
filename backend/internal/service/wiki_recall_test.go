@@ -448,7 +448,7 @@ func TestWikiCompileGenericFilenameContentRecallAndSupersede(t *testing.T) {
 		t.Fatalf("expected semantically recalled fact ranked first in activeFacts, got %+v", activeCopy)
 	}
 
-	supersededResp, err := s.WikiFacts(kbID, WikiFactStatusSuperseded, "", "", 0, 20)
+	supersededResp, err := s.WikiFacts(kbID, WikiFactStatusSuperseded, "", "", "", 0, 20)
 	if err != nil {
 		t.Fatal(err)
 	}

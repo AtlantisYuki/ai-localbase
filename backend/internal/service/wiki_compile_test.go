@@ -983,7 +983,7 @@ func TestWikiCompileMultiBatchKeylessAddAndConflictGuardRecovery(t *testing.T) {
 		t.Fatalf("expected recovery after conflict guard rejection, job=%+v attempts=%d sawPrompt=%v", job, batch2Attempts.Load(), sawConflictGuardPrompt.Load())
 	}
 
-	activeResp, err := s.WikiFacts(kbID, WikiFactStatusActive, "", "", 0, 20)
+	activeResp, err := s.WikiFacts(kbID, WikiFactStatusActive, "", "", "", 0, 20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -992,7 +992,7 @@ func TestWikiCompileMultiBatchKeylessAddAndConflictGuardRecovery(t *testing.T) {
 		t.Fatalf("expected 1 active fact with 2 merged sourceRefs, got %+v", activeFacts)
 	}
 
-	conflictResp, err := s.WikiFacts(kbID, WikiFactStatusConflict, "", "", 0, 20)
+	conflictResp, err := s.WikiFacts(kbID, WikiFactStatusConflict, "", "", "", 0, 20)
 	if err != nil {
 		t.Fatal(err)
 	}

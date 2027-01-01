@@ -2280,7 +2280,7 @@ func TestWikiMultiBatchKeylessAddExposedAndPublishedCleanly(t *testing.T) {
 		}
 	}
 
-	activeResp, err := s.WikiFacts(kbID, WikiFactStatusActive, "", "", 0, 20)
+	activeResp, err := s.WikiFacts(kbID, WikiFactStatusActive, "", "", "", 0, 20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2302,7 +2302,7 @@ func TestWikiMultiBatchKeylessAddExposedAndPublishedCleanly(t *testing.T) {
 		t.Fatalf("expected superseded keyless fact to resolve SupersedesID to final fact ID, got %+v", byAttr["手续费率"])
 	}
 
-	supersededResp, err := s.WikiFacts(kbID, WikiFactStatusSuperseded, "", "", 0, 20)
+	supersededResp, err := s.WikiFacts(kbID, WikiFactStatusSuperseded, "", "", "", 0, 20)
 	if err != nil {
 		t.Fatal(err)
 	}
