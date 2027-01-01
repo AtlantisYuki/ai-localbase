@@ -16,15 +16,25 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	pdf "github.com/ledongthuc/pdf"
 	"github.com/xuri/excelize/v2"
+	"golang.org/x/text/encoding/simplifiedchinese"
+	xunicode "golang.org/x/text/encoding/unicode"
+	"golang.org/x/text/transform"
 )
 
 const (
-	defaultPDFExtractTimeout = 60 * time.Second
-	maxPDFExtractTextBytes   = 20 * 1024 * 1024
-	maxPDFStderrBytes        = 256 * 1024
+	defaultPDFExtractTimeout     = 60 * time.Second
+	maxPDFExtractTextBytes       = 20 * 1024 * 1024
+	maxPDFStderrBytes            = 256 * 1024
+	defaultMaxExtractTextBytes   = maxPDFExtractTextBytes
+	defaultMaxExtractRows        = 100000
+	defaultMaxExtractCols        = 512
+	defaultXLSXUnzipSizeLimit    = 50 * 1024 * 1024
+	defaultXLSXUnzipXMLSizeLimit = 16 * 1024 * 1024
+	encodingDetectSampleBytes    = 64 * 1024
 )
 
 var (
@@ -32,7 +42,52 @@ var (
 	ErrPDFExtractLimitExceeded = errors.New("pdf extracted text exceeds safety limit")
 	// ErrPDFExtractTimeout 表示外部 PDF 解析器在限定时间内未完成。
 	ErrPDFExtractTimeout = errors.New("pdf extraction timed out")
+	// ErrPDFExtractPanic 表示 Go PDF 解析库发生 panic 并已被安全捕获。
+	ErrPDFExtractPanic = errors.New("pdf extraction panicked")
+	// ErrDocumentExtractLimitExceeded 表示文档解析超过安全字节、行列或解压上限，防止大文件耗尽内存。
+	ErrDocumentExtractLimitExceeded = errors.New("document extracted text exceeds safety limit")
 )
+
+type documentExtractLimits struct {
+	maxTextBytes          int64
+	maxRows               int
+	maxCols               int
+	xlsxUnzipSizeLimit    int64
+	xlsxUnzipXMLSizeLimit int64
+}
+
+func defaultDocumentExtractLimits() documentExtractLimits {
+	return documentExtractLimits{
+		maxTextBytes:          defaultMaxExtractTextBytes,
+		maxRows:               defaultMaxExtractRows,
+		maxCols:               defaultMaxExtractCols,
+		xlsxUnzipSizeLimit:    defaultXLSXUnzipSizeLimit,
+		xlsxUnzipXMLSizeLimit: defaultXLSXUnzipXMLSizeLimit,
+	}
+}
+
+func (l documentExtractLimits) normalized() documentExtractLimits {
+	defaults := defaultDocumentExtractLimits()
+	if l.maxTextBytes <= 0 {
+		l.maxTextBytes = defaults.maxTextBytes
+	}
+	if l.maxRows <= 0 {
+		l.maxRows = defaults.maxRows
+	}
+	if l.maxCols <= 0 {
+		l.maxCols = defaults.maxCols
+	}
+	if l.xlsxUnzipSizeLimit <= 0 {
+		l.xlsxUnzipSizeLimit = defaults.xlsxUnzipSizeLimit
+	}
+	if l.xlsxUnzipXMLSizeLimit <= 0 {
+		l.xlsxUnzipXMLSizeLimit = defaults.xlsxUnzipXMLSizeLimit
+	}
+	if l.xlsxUnzipXMLSizeLimit > l.xlsxUnzipSizeLimit {
+		l.xlsxUnzipXMLSizeLimit = l.xlsxUnzipSizeLimit
+	}
+	return l
+}
 
 type limitedBuffer struct {
 	buf   bytes.Buffer
@@ -159,9 +214,25 @@ func isMarkdownTableSeparator(line string) bool {
 }
 
 func extractPlainTextFile(path string) (string, error) {
-	content, err := os.ReadFile(path)
+	return extractPlainTextFileWithLimits(path, defaultDocumentExtractLimits())
+}
+
+func extractPlainTextFileWithLimits(path string, limits documentExtractLimits) (string, error) {
+	limits = limits.normalized()
+	file, err := os.Open(path)
 	if err != nil {
 		return "", err
+	}
+	defer file.Close()
+
+	decodedReader, err := newDecodedUTF8Reader(file)
+	if err != nil {
+		return "", fmt.Errorf("detect text encoding: %w", err)
+	}
+
+	content, err := readAllBoundedWithLimitErr(decodedReader, limits.maxTextBytes, ErrDocumentExtractLimitExceeded)
+	if err != nil {
+		return "", fmt.Errorf("read text file: %w", err)
 	}
 
 	return normalizeExtractedText(string(content)), nil
@@ -229,20 +300,95 @@ func runCommandBounded(parent context.Context, timeout time.Duration, maxBytes i
 }
 
 func readAllBounded(reader io.Reader, maxBytes int64) ([]byte, error) {
+	return readAllBoundedWithLimitErr(reader, maxBytes, ErrPDFExtractLimitExceeded)
+}
+
+func readAllBoundedWithLimitErr(reader io.Reader, maxBytes int64, limitErr error) ([]byte, error) {
 	if maxBytes <= 0 {
 		maxBytes = maxPDFExtractTextBytes
+	}
+	if limitErr == nil {
+		limitErr = ErrDocumentExtractLimitExceeded
 	}
 	content, err := io.ReadAll(io.LimitReader(reader, maxBytes+1))
 	if err != nil {
 		return nil, err
 	}
 	if int64(len(content)) > maxBytes {
-		return nil, fmt.Errorf("%w (>%d bytes)", ErrPDFExtractLimitExceeded, maxBytes)
+		return nil, fmt.Errorf("%w (>%d bytes)", limitErr, maxBytes)
 	}
 	return content, nil
 }
 
+type limitedStreamReader struct {
+	reader    io.Reader
+	remaining int64
+	limitErr  error
+}
+
+func newLimitedStreamReader(r io.Reader, maxBytes int64, limitErr error) *limitedStreamReader {
+	return &limitedStreamReader{
+		reader:    r,
+		remaining: maxBytes,
+		limitErr:  limitErr,
+	}
+}
+
+func (l *limitedStreamReader) Read(p []byte) (int, error) {
+	if l.remaining < 0 {
+		return 0, l.limitErr
+	}
+	if int64(len(p)) > l.remaining+1 {
+		p = p[:l.remaining+1]
+	}
+	n, err := l.reader.Read(p)
+	l.remaining -= int64(n)
+	if l.remaining < 0 {
+		return 0, fmt.Errorf("%w (stream bytes limit exceeded)", l.limitErr)
+	}
+	return n, err
+}
+
+type pdfExtractResult struct {
+	text string
+	err  error
+}
+
+func runPDFGoLibGuarded(timeout time.Duration, fn func() (string, error)) (string, error) {
+	if timeout <= 0 {
+		timeout = defaultPDFExtractTimeout
+	}
+	resultCh := make(chan pdfExtractResult, 1)
+	go func() {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				resultCh <- pdfExtractResult{
+					err: fmt.Errorf("%w: %v", ErrPDFExtractPanic, recovered),
+				}
+			}
+		}()
+		text, err := fn()
+		resultCh <- pdfExtractResult{text: text, err: err}
+	}()
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	select {
+	case res := <-resultCh:
+		return res.text, res.err
+	case <-timer.C:
+		return "", fmt.Errorf("%w (%s)", ErrPDFExtractTimeout, timeout)
+	}
+}
+
 func extractPDFTextWithGoLib(path string) (string, error) {
+	return runPDFGoLibGuarded(defaultPDFExtractTimeout, func() (string, error) {
+		return extractPDFTextWithGoLibRaw(path)
+	})
+}
+
+func extractPDFTextWithGoLibRaw(path string) (string, error) {
 	file, reader, err := pdf.Open(path)
 	if err != nil {
 		return "", fmt.Errorf("open pdf: %w", err)
@@ -263,44 +409,207 @@ func extractPDFTextWithGoLib(path string) (string, error) {
 }
 
 func extractCSVText(path string) (string, error) {
+	return extractCSVTextWithLimits(path, defaultDocumentExtractLimits())
+}
+
+func extractCSVTextWithLimits(path string, limits documentExtractLimits) (string, error) {
+	limits = limits.normalized()
 	file, err := os.Open(path)
 	if err != nil {
 		return "", err
 	}
 	defer file.Close()
 
-	reader := csv.NewReader(stripLeadingUTF8BOMReader(file))
-	reader.FieldsPerRecord = -1
-	records, err := reader.ReadAll()
+	decodedReader, err := newDecodedUTF8Reader(file)
 	if err != nil {
-		return "", fmt.Errorf("read csv: %w", err)
+		return "", fmt.Errorf("detect csv encoding: %w", err)
 	}
 
-	return normalizeExtractedText(buildDelimitedTableText(filepath.Base(path), "", records)), nil
+	// 限制解码后输入流字节上限，防止超长单行/单单元格在 csv.Reader.Read 阶段耗尽内存。
+	rawCap := limits.maxTextBytes * 2
+	if rawCap < limits.maxTextBytes {
+		rawCap = limits.maxTextBytes
+	}
+	reader := csv.NewReader(newLimitedStreamReader(decodedReader, rawCap, ErrDocumentExtractLimitExceeded))
+	reader.FieldsPerRecord = -1
+
+	state := &tableExtractState{}
+	text, err := streamDelimitedTableText(filepath.Base(path), "", limits, state, func() ([]string, bool, error) {
+		record, readErr := reader.Read()
+		if errors.Is(readErr, io.EOF) {
+			return nil, false, nil
+		}
+		if readErr != nil {
+			return nil, false, fmt.Errorf("read csv: %w", readErr)
+		}
+		return record, true, nil
+	})
+	if err != nil {
+		return "", err
+	}
+
+	return normalizeExtractedText(text), nil
 }
 
 func extractXLSXText(path string) (string, error) {
-	workbook, err := excelize.OpenFile(path)
+	return extractXLSXTextWithLimits(path, defaultDocumentExtractLimits())
+}
+
+func extractXLSXTextWithLimits(path string, limits documentExtractLimits) (string, error) {
+	limits = limits.normalized()
+	workbook, err := excelize.OpenFile(path, excelize.Options{
+		UnzipSizeLimit:    limits.xlsxUnzipSizeLimit,
+		UnzipXMLSizeLimit: limits.xlsxUnzipXMLSizeLimit,
+	})
 	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "unzip size") {
+			return "", fmt.Errorf("open xlsx: %w: %v", ErrDocumentExtractLimitExceeded, err)
+		}
 		return "", fmt.Errorf("open xlsx: %w", err)
 	}
 	defer func() { _ = workbook.Close() }()
 
 	sheets := workbook.GetSheetList()
 	sections := make([]string, 0, len(sheets))
+	state := &tableExtractState{}
+	fileName := filepath.Base(path)
 	for _, sheet := range sheets {
-		rows, err := workbook.GetRows(sheet)
+		text, err := extractXLSXSheetText(workbook, fileName, sheet, limits, state)
 		if err != nil {
-			return "", fmt.Errorf("read xlsx sheet %s: %w", sheet, err)
+			return "", err
 		}
-		text := buildDelimitedTableText(filepath.Base(path), sheet, rows)
 		if strings.TrimSpace(text) == "" {
 			continue
+		}
+		if len(sections) > 0 {
+			state.totalBytes += 2 // "\n\n" section separator
+			if state.totalBytes > limits.maxTextBytes {
+				return "", fmt.Errorf("%w (>%d bytes)", ErrDocumentExtractLimitExceeded, limits.maxTextBytes)
+			}
 		}
 		sections = append(sections, text)
 	}
 
 	return normalizeExtractedText(strings.Join(sections, "\n\n")), nil
+}
+
+func extractXLSXSheetText(workbook *excelize.File, fileName, sheet string, limits documentExtractLimits, state *tableExtractState) (string, error) {
+	rows, err := workbook.Rows(sheet)
+	if err != nil {
+		return "", fmt.Errorf("read xlsx sheet %s: %w", sheet, err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	text, err := streamDelimitedTableText(fileName, sheet, limits, state, func() ([]string, bool, error) {
+		if !rows.Next() {
+			if rowErr := rows.Error(); rowErr != nil {
+				return nil, false, fmt.Errorf("read xlsx sheet %s: %w", sheet, rowErr)
+			}
+			return nil, false, nil
+		}
+		row, colErr := rows.Columns()
+		if colErr != nil {
+			return nil, false, fmt.Errorf("read xlsx sheet %s: %w", sheet, colErr)
+		}
+		return row, true, nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return text, nil
+}
+
+type tableExtractState struct {
+	totalRows  int
+	totalBytes int64
+}
+
+func streamDelimitedTableText(
+	fileName, sheetName string,
+	limits documentExtractLimits,
+	state *tableExtractState,
+	nextRow func() ([]string, bool, error),
+) (string, error) {
+	limits = limits.normalized()
+	if state == nil {
+		state = &tableExtractState{}
+	}
+
+	var (
+		hasHeader    bool
+		headerRow    []string
+		headers      []string
+		maxCols      int
+		dataRowCount int
+		bodyBuilder  strings.Builder
+	)
+
+	for {
+		row, ok, err := nextRow()
+		if err != nil {
+			return "", err
+		}
+		if !ok {
+			break
+		}
+
+		state.totalRows++
+		if state.totalRows > limits.maxRows {
+			return "", fmt.Errorf("%w (>%d rows)", ErrDocumentExtractLimitExceeded, limits.maxRows)
+		}
+		if len(row) > limits.maxCols {
+			return "", fmt.Errorf("%w (>%d columns)", ErrDocumentExtractLimitExceeded, limits.maxCols)
+		}
+		if !rowHasContent(row) {
+			continue
+		}
+
+		trimmed := trimTrailingEmptyCells(row)
+		if !hasHeader {
+			hasHeader = true
+			headerRow = trimmed
+			maxCols = len(headerRow)
+			headers = normalizeTableHeadersWithWidth(headerRow, maxCols)
+			continue
+		}
+
+		if len(trimmed) > maxCols {
+			maxCols = len(trimmed)
+			headers = normalizeTableHeadersWithWidth(headerRow, maxCols)
+		}
+		dataRowCount++
+		line := buildTableRowLine(headers, trimmed)
+		if line == "" {
+			continue
+		}
+		if sheetName != "" {
+			fmt.Fprintf(&bodyBuilder, "第%d行：工作表：%s；%s\n", dataRowCount+1, sheetName, line)
+		} else {
+			fmt.Fprintf(&bodyBuilder, "第%d行：%s\n", dataRowCount+1, line)
+		}
+		if state.totalBytes+int64(bodyBuilder.Len()) > limits.maxTextBytes {
+			return "", fmt.Errorf("%w (>%d bytes)", ErrDocumentExtractLimitExceeded, limits.maxTextBytes)
+		}
+	}
+
+	if !hasHeader {
+		return "", nil
+	}
+
+	headers = normalizeTableHeadersWithWidth(headerRow, maxCols)
+	var summaryBuilder strings.Builder
+	if sheetName != "" {
+		fmt.Fprintf(&summaryBuilder, "文件：%s。工作表：%s。字段：%s。数据行数：%d。\n", fileName, sheetName, strings.Join(headers, "、"), dataRowCount)
+	} else {
+		fmt.Fprintf(&summaryBuilder, "文件：%s。字段：%s。数据行数：%d。\n", fileName, strings.Join(headers, "、"), dataRowCount)
+	}
+
+	result := strings.TrimSpace(summaryBuilder.String() + bodyBuilder.String())
+	state.totalBytes += int64(len(result))
+	if state.totalBytes > limits.maxTextBytes {
+		return "", fmt.Errorf("%w (>%d bytes)", ErrDocumentExtractLimitExceeded, limits.maxTextBytes)
+	}
+	return result, nil
 }
 
 func buildDelimitedTableText(fileName, sheetName string, rows [][]string) string {
@@ -425,7 +734,11 @@ func trimTrailingEmptyCells(row []string) []string {
 
 const utf8BOM = "\uFEFF"
 
-var utf8BOMBytes = []byte{0xEF, 0xBB, 0xBF}
+var (
+	utf8BOMBytes    = []byte{0xEF, 0xBB, 0xBF}
+	utf16LEBOMBytes = []byte{0xFF, 0xFE}
+	utf16BEBOMBytes = []byte{0xFE, 0xFF}
+)
 
 func stripLeadingUTF8BOM(text string) string {
 	return strings.TrimPrefix(text, utf8BOM)
@@ -438,6 +751,65 @@ func stripLeadingUTF8BOMReader(r io.Reader) io.Reader {
 		_, _ = br.Discard(len(utf8BOMBytes))
 	}
 	return br
+}
+
+// newDecodedUTF8Reader 检测文本流编码并返回 UTF-8 解码读取器：
+// 优先识别 UTF-8 / UTF-16LE / UTF-16BE BOM；无 BOM 时若样本为合法 UTF-8 则原样透传，否则按 GB18030（兼容 GBK）解码。
+func newDecodedUTF8Reader(r io.Reader) (io.Reader, error) {
+	sample := make([]byte, encodingDetectSampleBytes)
+	n, err := io.ReadFull(r, sample)
+	eof := false
+	if err != nil {
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			eof = true
+		} else {
+			return nil, err
+		}
+	}
+	sample = sample[:n]
+
+	var fullReader io.Reader
+	if eof {
+		fullReader = bytes.NewReader(sample)
+	} else {
+		fullReader = io.MultiReader(bytes.NewReader(sample), r)
+	}
+
+	switch {
+	case len(sample) >= len(utf8BOMBytes) && bytes.Equal(sample[:len(utf8BOMBytes)], utf8BOMBytes):
+		trimmed := sample[len(utf8BOMBytes):]
+		if eof {
+			return bytes.NewReader(trimmed), nil
+		}
+		return io.MultiReader(bytes.NewReader(trimmed), r), nil
+	case len(sample) >= len(utf16LEBOMBytes) && bytes.Equal(sample[:len(utf16LEBOMBytes)], utf16LEBOMBytes):
+		return transform.NewReader(fullReader, xunicode.UTF16(xunicode.LittleEndian, xunicode.ExpectBOM).NewDecoder()), nil
+	case len(sample) >= len(utf16BEBOMBytes) && bytes.Equal(sample[:len(utf16BEBOMBytes)], utf16BEBOMBytes):
+		return transform.NewReader(fullReader, xunicode.UTF16(xunicode.BigEndian, xunicode.ExpectBOM).NewDecoder()), nil
+	case isValidUTF8Sample(sample, eof):
+		return fullReader, nil
+	default:
+		return transform.NewReader(fullReader, simplifiedchinese.GB18030.NewDecoder()), nil
+	}
+}
+
+func isValidUTF8Sample(sample []byte, eof bool) bool {
+	if !eof && len(sample) > 0 {
+		// 样本在固定字节处截断时，可能切开末尾一个多字节 UTF-8 字符；回退最多 3 字节跳过不完整字符，避免误判为 GB18030。
+		limit := len(sample) - utf8.UTFMax + 1
+		if limit < 0 {
+			limit = 0
+		}
+		for i := len(sample) - 1; i >= limit; i-- {
+			if utf8.RuneStart(sample[i]) {
+				if !utf8.FullRune(sample[i:]) {
+					sample = sample[:i]
+				}
+				break
+			}
+		}
+	}
+	return utf8.Valid(sample)
 }
 
 func normalizeExtractedText(text string) string {

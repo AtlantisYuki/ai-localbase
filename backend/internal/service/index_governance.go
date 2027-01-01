@@ -3,11 +3,13 @@ package service
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
 
 	"ai-localbase/internal/model"
+	"ai-localbase/internal/util"
 )
 
 const (
@@ -43,20 +45,22 @@ func classifyIndexErrorCode(err error) string {
 	if errorAs(err, &duplicate) {
 		return indexErrorDuplicate
 	}
+	if errors.Is(err, util.ErrDocumentExtractLimitExceeded) ||
+		errors.Is(err, util.ErrPDFExtractLimitExceeded) ||
+		errors.Is(err, util.ErrPDFExtractTimeout) ||
+		errors.Is(err, util.ErrPDFExtractPanic) {
+		return indexErrorSourceUnreadable
+	}
 	message := strings.ToLower(err.Error())
 	switch {
-	case strings.Contains(message, "no such file") || strings.Contains(message, "file does not exist"):
+	case errors.Is(err, os.ErrNotExist) || strings.Contains(message, "no such file") || strings.Contains(message, "file does not exist"):
 		return indexErrorSourceMissing
-	case strings.Contains(message, "permission denied") || strings.Contains(message, "extract document text"):
-		if _, statErr := os.Stat(message); statErr != nil && os.IsNotExist(statErr) {
-			return indexErrorSourceMissing
-		}
-		if strings.Contains(message, "no such file") {
-			return indexErrorSourceMissing
-		}
-		if strings.Contains(message, "extract") {
-			return indexErrorSourceUnreadable
-		}
+	case strings.Contains(message, "permission denied") ||
+		strings.Contains(message, "extract document text") ||
+		strings.Contains(message, "extract uploaded document text") ||
+		strings.Contains(message, "exceeds safety limit") ||
+		strings.Contains(message, "extraction timed out") ||
+		strings.Contains(message, "extraction panicked"):
 		return indexErrorSourceUnreadable
 	case strings.Contains(message, "dimension") || strings.Contains(message, "vector size"):
 		return indexErrorVectorDimensionMismatch
