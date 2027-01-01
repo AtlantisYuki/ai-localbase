@@ -401,18 +401,24 @@ func (s *AppService) WikiPageContent(kbID, pageID string, revision, offset, limi
 // snapshotWikiSource 保存启用库的完整来源正文版本；同内容重复处理只复用快照。
 // 调用方负责随后保存返回元数据，模型不可修改这些来源文件。
 func (s *AppService) snapshotWikiSource(document model.Document, content string) (model.Document, error) {
+	doc, _, err := s.snapshotWikiSourceTracked(document, content)
+	return doc, err
+}
+
+// snapshotWikiSourceTracked 保存来源正文快照并返回本次新创建的文件路径，供调用方在后续失败时回滚。
+func (s *AppService) snapshotWikiSourceTracked(document model.Document, content string) (model.Document, string, error) {
 	kb, err := s.WikiSnapshot(document.KnowledgeBaseID)
 	if err != nil {
-		return document, err
+		return document, "", err
 	}
 	if document.Wiki != nil || kb.Wiki == nil || !kb.Wiki.Enabled {
-		return document, nil
+		return document, "", nil
 	}
 	checksum := hashDocumentContent(content)
 	for _, version := range document.SourceRevisions {
 		if version.Checksum == checksum {
 			document.ContentChecksum = checksum
-			return document, nil
+			return document, "", nil
 		}
 	}
 	root := s.serverConfig.UploadDir
@@ -424,33 +430,37 @@ func (s *AppService) snapshotWikiSource(document model.Document, content string)
 	s.stateSaveMu.Lock()
 	defer s.stateSaveMu.Unlock()
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-		return document, err
+		return document, "", err
 	}
 	// 中断留下的同内容快照可以复用，不能覆盖不同正文来掩盖版本冲突。
+	createdPath := ""
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
 	if os.IsExist(err) {
 		existing, readErr := os.ReadFile(path)
 		if readErr != nil {
-			return document, readErr
+			return document, "", readErr
 		}
 		if string(existing) != content {
-			return document, fmt.Errorf("source snapshot content mismatch")
+			return document, "", fmt.Errorf("source snapshot content mismatch")
 		}
 	} else if err != nil {
-		return document, err
+		return document, "", err
 	} else {
 		_, writeErr := file.WriteString(content)
 		closeErr := file.Close()
 		if writeErr != nil {
-			return document, writeErr
+			_ = os.Remove(path)
+			return document, "", writeErr
 		}
 		if closeErr != nil {
-			return document, closeErr
+			_ = os.Remove(path)
+			return document, "", closeErr
 		}
+		createdPath = path
 	}
 	document.Kind, document.ContentChecksum = "source", checksum
 	document.SourceRevisions = append(document.SourceRevisions, model.SourceRevision{Checksum: checksum, SnapshotPath: path, CreatedAt: util.NowRFC3339()})
-	return document, nil
+	return document, createdPath, nil
 }
 
 // recordWikiSourceChange 将正文变化及依赖页面失效写入同一快照，随后由任务队列处理。

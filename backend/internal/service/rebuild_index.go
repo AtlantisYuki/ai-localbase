@@ -23,12 +23,16 @@ const (
 // ErrRebuildConfirmationRequired 表示恢复接口缺少显式确认，调用方必须主动传 confirm=true。
 var ErrRebuildConfirmationRequired = fmt.Errorf("rebuild qdrant index requires confirm=true")
 
+// ErrRebuildKnowledgeBaseNotFound 表示默认按状态重建指定知识库时，目标知识库未在应用状态中登记。
+var ErrRebuildKnowledgeBaseNotFound = fmt.Errorf("knowledge base not found")
+
 // RebuildQdrantIndexRequest 描述从 uploads 重建 Qdrant 索引的受控请求。
 type RebuildQdrantIndexRequest struct {
-	Confirm           bool
-	KnowledgeBaseID   string
-	KnowledgeBaseName string
-	IncludeArchives   bool
+	Confirm              bool
+	KnowledgeBaseID      string
+	KnowledgeBaseName    string
+	IncludeArchives      bool
+	DiscoverUnregistered bool
 }
 
 // RebuildQdrantIndexResult 汇总恢复结果，供 API 和脚本输出核对。
@@ -160,6 +164,20 @@ func (s *AppService) RebuildQdrantIndexFromUploads(ctx context.Context, req Rebu
 	previousKBs := cloneKnowledgeBases(s.state.KnowledgeBases)
 	s.state.Mu.RUnlock()
 
+	if scopedRebuild && !req.DiscoverUnregistered {
+		if _, exists := previousKBs[targetKBID]; !exists {
+			notFoundErr := fmt.Errorf("%w: %s", ErrRebuildKnowledgeBaseNotFound, targetKBID)
+			s.recordRebuildIndexLog(correlationID, logKBID, logKBName, "validate_kb", model.OperationStatusFailed, startedAt, RebuildQdrantIndexResult{
+				StateBackupPath: backupPath,
+				UploadDir:       uploadDir,
+			}, notFoundErr, map[string]any{
+				"includeArchives":      req.IncludeArchives,
+				"discoverUnregistered": req.DiscoverUnregistered,
+			})
+			return RebuildQdrantIndexResult{}, notFoundErr
+		}
+	}
+
 	docLookup := newRebuildDocumentLookup(previousKBs)
 	sanitizedToKBID := make(map[string]string, len(previousKBs))
 	for id := range previousKBs {
@@ -187,6 +205,7 @@ func (s *AppService) RebuildQdrantIndexFromUploads(ctx context.Context, req Rebu
 	var filesByKB map[string][]string
 	discoveredCount := 0
 	var targetKBIDs []string
+	allSkipped := make([]RebuildSkippedFile, 0)
 
 	if scopedRebuild {
 		files, discoverErr := discoverUploadFilesForKnowledgeBase(uploadDir, targetKBID, req.IncludeArchives)
@@ -196,14 +215,19 @@ func (s *AppService) RebuildQdrantIndexFromUploads(ctx context.Context, req Rebu
 				StateBackupPath:    backupPath,
 				UploadDir:          uploadDir,
 			}, discoverErr, map[string]any{
-				"includeArchives": req.IncludeArchives,
+				"includeArchives":      req.IncludeArchives,
+				"discoverUnregistered": req.DiscoverUnregistered,
 			})
 			return RebuildQdrantIndexResult{}, discoverErr
 		}
-		filesByKB = map[string][]string{targetKBID: files}
-		assignKnownRebuildFiles(filesByKB, previousKBs, []string{targetKBID})
 		discoveredCount = len(files)
 		targetKBIDs = []string{targetKBID}
+		if req.DiscoverUnregistered {
+			filesByKB = map[string][]string{targetKBID: files}
+			assignKnownRebuildFiles(filesByKB, previousKBs, targetKBIDs)
+		} else {
+			filesByKB, allSkipped = selectRegisteredRebuildFiles(files, previousKBs, targetKBIDs)
+		}
 	} else {
 		files, discoverErr := discoverUploadFiles(uploadDir, req.IncludeArchives)
 		if discoverErr != nil {
@@ -212,36 +236,45 @@ func (s *AppService) RebuildQdrantIndexFromUploads(ctx context.Context, req Rebu
 				StateBackupPath:    backupPath,
 				UploadDir:          uploadDir,
 			}, discoverErr, map[string]any{
-				"includeArchives": req.IncludeArchives,
+				"includeArchives":      req.IncludeArchives,
+				"discoverUnregistered": req.DiscoverUnregistered,
 			})
 			return RebuildQdrantIndexResult{}, discoverErr
 		}
 		discoveredCount = len(files)
-		filesByKB = groupUploadFilesByKnowledgeBase(uploadDir, files, sanitizedToKBID)
+		if req.DiscoverUnregistered {
+			filesByKB = groupUploadFilesByKnowledgeBase(uploadDir, files, sanitizedToKBID)
 
-		kbIDSet := map[string]struct{}{}
-		previousIDs := make([]string, 0, len(previousKBs))
-		for id := range previousKBs {
-			kbIDSet[id] = struct{}{}
-			previousIDs = append(previousIDs, id)
+			kbIDSet := map[string]struct{}{}
+			previousIDs := make([]string, 0, len(previousKBs))
+			for id := range previousKBs {
+				kbIDSet[id] = struct{}{}
+				previousIDs = append(previousIDs, id)
+			}
+			assignKnownRebuildFiles(filesByKB, previousKBs, previousIDs)
+			for id := range filesByKB {
+				kbIDSet[id] = struct{}{}
+			}
+			if len(kbIDSet) == 0 {
+				kbIDSet[defaultRebuildKnowledgeBaseID] = struct{}{}
+			}
+			targetKBIDs = make([]string, 0, len(kbIDSet))
+			for id := range kbIDSet {
+				targetKBIDs = append(targetKBIDs, id)
+			}
+			sort.Strings(targetKBIDs)
+		} else {
+			targetKBIDs = make([]string, 0, len(previousKBs))
+			for id := range previousKBs {
+				targetKBIDs = append(targetKBIDs, id)
+			}
+			sort.Strings(targetKBIDs)
+			filesByKB, allSkipped = selectRegisteredRebuildFiles(files, previousKBs, targetKBIDs)
 		}
-		assignKnownRebuildFiles(filesByKB, previousKBs, previousIDs)
-		for id := range filesByKB {
-			kbIDSet[id] = struct{}{}
-		}
-		if len(kbIDSet) == 0 {
-			kbIDSet[defaultRebuildKnowledgeBaseID] = struct{}{}
-		}
-		targetKBIDs = make([]string, 0, len(kbIDSet))
-		for id := range kbIDSet {
-			targetKBIDs = append(targetKBIDs, id)
-		}
-		sort.Strings(targetKBIDs)
 	}
 
 	rebuiltMap := make(map[string]model.KnowledgeBase, len(targetKBIDs))
 	rebuiltList := make([]model.KnowledgeBase, 0, len(targetKBIDs))
-	allSkipped := make([]RebuildSkippedFile, 0)
 	totalIndexed := 0
 	usedDocIDs := map[string]struct{}{}
 	if scopedRebuild {
@@ -311,8 +344,9 @@ func (s *AppService) RebuildQdrantIndexFromUploads(ctx context.Context, req Rebu
 	if err := s.saveState(); err != nil {
 		wrappedErr := fmt.Errorf("save rebuilt app state: %w", err)
 		s.recordRebuildIndexLog(correlationID, finalLogKBID, finalLogKBName, "save_state", model.OperationStatusFailed, startedAt, result, wrappedErr, map[string]any{
-			"includeArchives": req.IncludeArchives,
-			"discoveredFiles": discoveredCount,
+			"includeArchives":      req.IncludeArchives,
+			"discoverUnregistered": req.DiscoverUnregistered,
+			"discoveredFiles":      discoveredCount,
 		})
 		return RebuildQdrantIndexResult{}, wrappedErr
 	}
@@ -334,10 +368,49 @@ func (s *AppService) RebuildQdrantIndexFromUploads(ctx context.Context, req Rebu
 		status = model.OperationStatusPartialSuccess
 	}
 	s.recordRebuildIndexLog(correlationID, finalLogKBID, finalLogKBName, "complete", status, startedAt, result, nil, map[string]any{
-		"includeArchives": req.IncludeArchives,
-		"discoveredFiles": discoveredCount,
+		"includeArchives":      req.IncludeArchives,
+		"discoverUnregistered": req.DiscoverUnregistered,
+		"discoveredFiles":      discoveredCount,
 	})
 	return result, nil
+}
+
+// selectRegisteredRebuildFiles 仅按已持久化状态选择待重建文件，并将磁盘上未登记的文件记录为跳过项。
+func selectRegisteredRebuildFiles(discovered []string, previous map[string]model.KnowledgeBase, targetKBIDs []string) (map[string][]string, []RebuildSkippedFile) {
+	known := map[string]struct{}{}
+	for _, kb := range previous {
+		for _, doc := range kb.Documents {
+			for _, key := range append(rebuildPathKeys(doc.Path), rebuildPathKeys(doc.MarkdownPath)...) {
+				known[key] = struct{}{}
+			}
+		}
+	}
+	skipped := make([]RebuildSkippedFile, 0)
+	for _, path := range discovered {
+		registered := false
+		for _, key := range rebuildPathKeys(path) {
+			if _, ok := known[key]; ok {
+				registered = true
+				break
+			}
+		}
+		if !registered {
+			skipped = append(skipped, RebuildSkippedFile{
+				Path:   path,
+				Reason: "unregistered file on disk",
+			})
+		}
+	}
+	filesByKB := make(map[string][]string, len(targetKBIDs))
+	for _, id := range targetKBIDs {
+		for _, doc := range previous[id].Documents {
+			if doc.Wiki == nil && strings.TrimSpace(doc.Path) != "" {
+				filesByKB[id] = append(filesByKB[id], doc.Path)
+			}
+		}
+		sort.Strings(filesByKB[id])
+	}
+	return filesByKB, skipped
 }
 
 // assignKnownRebuildFiles 以重建前的登记为准分配文件：已登记的文件只归原知识库，

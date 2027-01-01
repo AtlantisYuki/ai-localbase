@@ -154,7 +154,9 @@ func (s *AppService) indexStagedJobUpload(state *indexJobState, kbID, uploadID s
 		return item
 	}
 	err := s.staging.claimUploads([]string{uploadID}, state.job.ID)
+	copyAttempted := false
 	if err == nil {
+		copyAttempted = true
 		err = s.staging.copyForJob(uploadID, state.job.ID, document.Path)
 	}
 	if err == nil {
@@ -179,6 +181,9 @@ func (s *AppService) indexStagedJobUpload(state *indexJobState, kbID, uploadID s
 		_, err = s.IndexDocumentWithLog(document, model.OperationSourceWeb, state.job.ID)
 	}
 	if err != nil {
+		if copyAttempted && isPathWithinDir(s.serverConfig.UploadDir, document.Path) {
+			_ = os.Remove(document.Path)
+		}
 		item.ErrorCode, item.Error = classifyIndexErrorCode(err), err.Error()
 		return item
 	}

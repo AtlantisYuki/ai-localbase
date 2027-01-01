@@ -173,7 +173,8 @@ func TestRebuildQdrantIndexFullMultiKBIsolationAndMetadataPreservation(t *testin
 	}
 
 	result, err := env.service.RebuildQdrantIndexFromUploads(context.Background(), RebuildQdrantIndexRequest{
-		Confirm: true,
+		Confirm:              true,
+		DiscoverUnregistered: true,
 	})
 	if err != nil {
 		t.Fatalf("full rebuild failed: %v", err)
@@ -294,8 +295,9 @@ func TestRebuildQdrantIndexSingleKBScopedLeavesOthersUntouched(t *testing.T) {
 	env.service.state.Mu.Unlock()
 
 	result, err := env.service.RebuildQdrantIndexFromUploads(context.Background(), RebuildQdrantIndexRequest{
-		Confirm:         true,
-		KnowledgeBaseID: "kb-1",
+		Confirm:              true,
+		KnowledgeBaseID:      "kb-1",
+		DiscoverUnregistered: true,
 	})
 	if err != nil {
 		t.Fatalf("scoped rebuild failed: %v", err)
@@ -351,8 +353,9 @@ func TestRebuildDocumentMetadataDuplicateRejectionAndVectorHealth(t *testing.T) 
 	env.service.state.Mu.Unlock()
 
 	result, err := env.service.RebuildQdrantIndexFromUploads(context.Background(), RebuildQdrantIndexRequest{
-		Confirm:         true,
-		KnowledgeBaseID: "kb-1",
+		Confirm:              true,
+		KnowledgeBaseID:      "kb-1",
+		DiscoverUnregistered: true,
 	})
 	if err != nil {
 		t.Fatalf("rebuild failed: %v", err)
@@ -784,7 +787,10 @@ func TestRebuildQdrantIndexKeepsRegisteredKnowledge(t *testing.T) {
 	}}
 	env.service.state.Mu.Unlock()
 
-	result, err := env.service.RebuildQdrantIndexFromUploads(context.Background(), RebuildQdrantIndexRequest{Confirm: true})
+	result, err := env.service.RebuildQdrantIndexFromUploads(context.Background(), RebuildQdrantIndexRequest{
+		Confirm:              true,
+		DiscoverUnregistered: true,
+	})
 	if err != nil {
 		t.Fatalf("rebuild: %v", err)
 	}
@@ -811,5 +817,546 @@ func TestRebuildQdrantIndexKeepsRegisteredKnowledge(t *testing.T) {
 	fact := result.KnowledgeBase.Wiki.Facts[0]
 	if fact.IndexGeneration == "" || env.qdrantMock.pointCount("test_kb_kb-4", "fact-1", fact.IndexGeneration) == 0 {
 		t.Fatalf("expected fact to be reindexed, got %#v", fact)
+	}
+}
+
+func TestDeleteKnowledgeBaseRemovesFilesAndPreventsResurrectionOnRebuild(t *testing.T) {
+	env := newRebuildTestEnv(t, "test_kb_")
+
+	kb1Upload := util.BuildKnowledgeBaseUploadPath(env.uploadDir, "kb-1", "doc-1_active.md")
+	kb2Upload := util.BuildKnowledgeBaseUploadPath(env.uploadDir, "kb-2", "doc-2_deleted.md")
+	kb2Archive := filepath.Join(env.uploadDir, "md", "kb-2", "doc-2.md")
+	kb2WikiSource := filepath.Join(env.uploadDir, "wiki", "kb-2", "sources", "doc-2", "abc.md")
+	kb2WikiPage := filepath.Join(env.uploadDir, "wiki", "kb-2", "pages", "wiki-2", "1.md")
+	kb2LegacyRoot := filepath.Join(env.uploadDir, "1776757219680994827_legacy_kb2.md")
+
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "must_not_delete.md")
+
+	writeRebuildTestFile(t, kb1Upload, strings.Repeat("保留知识库文档正文。", 15))
+	writeRebuildTestFile(t, kb2Upload, strings.Repeat("待删除知识库文档正文。", 15))
+	writeRebuildTestFile(t, kb2Archive, "# archive")
+	writeRebuildTestFile(t, kb2WikiSource, "source snapshot")
+	writeRebuildTestFile(t, kb2WikiPage, "# wiki page")
+	writeRebuildTestFile(t, kb2LegacyRoot, strings.Repeat("旧版根目录文档。", 15))
+	writeRebuildTestFile(t, outsideFile, "outside upload root")
+
+	env.qdrantMock.seedCollection("test_kb_kb-1")
+	env.qdrantMock.seedCollection("test_kb_kb-2")
+
+	env.service.state.Mu.Lock()
+	env.service.state.KnowledgeBases = map[string]model.KnowledgeBase{
+		"kb-1": {
+			ID:        "kb-1",
+			Name:      "保留库",
+			CreatedAt: "2026-01-01T00:00:00Z",
+			Documents: []model.Document{{
+				ID:              "doc-1",
+				KnowledgeBaseID: "kb-1",
+				Name:            "active.md",
+				Path:            kb1Upload,
+			}},
+		},
+		"kb-2": {
+			ID:        "kb-2",
+			Name:      "待删除库",
+			CreatedAt: "2026-01-02T00:00:00Z",
+			Documents: []model.Document{
+				{
+					ID:              "doc-2",
+					KnowledgeBaseID: "kb-2",
+					Name:            "deleted.md",
+					Path:            kb2Upload,
+					MarkdownPath:    kb2Archive,
+					SourceRevisions: []model.SourceRevision{{Checksum: "abc", SnapshotPath: kb2WikiSource}},
+				},
+				{
+					ID:              "doc-3",
+					KnowledgeBaseID: "kb-2",
+					Name:            "legacy_kb2.md",
+					Path:            kb2LegacyRoot,
+				},
+				{
+					ID:              "doc-outside",
+					KnowledgeBaseID: "kb-2",
+					Name:            "outside.md",
+					Path:            outsideFile,
+				},
+			},
+		},
+		"kb-empty": {
+			ID:        "kb-empty",
+			Name:      "无文件夹库",
+			CreatedAt: "2026-01-03T00:00:00Z",
+		},
+	}
+	env.service.state.Mu.Unlock()
+
+	remaining, err := env.service.DeleteKnowledgeBase("kb-2")
+	if err != nil {
+		t.Fatalf("DeleteKnowledgeBase(kb-2) failed: %v", err)
+	}
+	if remaining != 2 {
+		t.Fatalf("expected 2 remaining KBs, got %d", remaining)
+	}
+
+	// 验证 kb-2 的所有目录及受控追踪文件均已删除。
+	for _, removed := range []string{
+		util.KnowledgeBaseUploadDir(env.uploadDir, "kb-2"),
+		filepath.Join(env.uploadDir, "md", "kb-2"),
+		filepath.Join(env.uploadDir, "wiki", "kb-2"),
+		kb2LegacyRoot,
+	} {
+		if _, err := os.Stat(removed); !os.IsNotExist(err) {
+			t.Fatalf("expected %s to be deleted, stat err=%v", removed, err)
+		}
+	}
+	// 验证 uploads 根之外的文件不会被删除，且 kb-1 文件保持完好。
+	if _, err := os.Stat(outsideFile); err != nil {
+		t.Fatalf("expected outside file to remain untouched: %v", err)
+	}
+	if _, err := os.Stat(kb1Upload); err != nil {
+		t.Fatalf("expected kb-1 upload to remain untouched: %v", err)
+	}
+
+	// 验证删除不存在对应子目录的知识库时也能干净成功。
+	if _, err := env.service.DeleteKnowledgeBase("kb-empty"); err != nil {
+		t.Fatalf("DeleteKnowledgeBase(kb-empty) should tolerate absent folders, got: %v", err)
+	}
+
+	// 即使磁盘上残留孤儿目录，默认完整重建也不会复活已删除知识库。
+	orphanDeletedFile := util.BuildKnowledgeBaseUploadPath(env.uploadDir, "kb-2", "doc-99_resurrect.md")
+	writeRebuildTestFile(t, orphanDeletedFile, strings.Repeat("不应复活的孤儿文件。", 15))
+
+	result, err := env.service.RebuildQdrantIndexFromUploads(context.Background(), RebuildQdrantIndexRequest{
+		Confirm: true,
+	})
+	if err != nil {
+		t.Fatalf("default full rebuild failed: %v", err)
+	}
+	if len(result.KnowledgeBases) != 1 || result.KnowledgeBases[0].ID != "kb-1" {
+		t.Fatalf("expected only kb-1 after rebuild, got %#v", result.KnowledgeBases)
+	}
+	if result.IndexedDocuments != 1 {
+		t.Fatalf("expected 1 indexed document, got %d", result.IndexedDocuments)
+	}
+	if len(result.SkippedFiles) != 1 || result.SkippedFiles[0].Path != orphanDeletedFile {
+		t.Fatalf("expected orphan file reported as skipped, got %#v", result.SkippedFiles)
+	}
+}
+
+func TestRebuildQdrantIndexDefaultIsStateAuthoritative(t *testing.T) {
+	env := newRebuildTestEnv(t, "test_kb_")
+
+	kb1Registered := util.BuildKnowledgeBaseUploadPath(env.uploadDir, "kb-1", "doc-1_registered.md")
+	kb1Orphan := util.BuildKnowledgeBaseUploadPath(env.uploadDir, "kb-1", "doc-2_unregistered.md")
+	orphanKBFile := util.BuildKnowledgeBaseUploadPath(env.uploadDir, "kb-deleted", "doc-3_orphan.md")
+	legacyRootOrphan := filepath.Join(env.uploadDir, "1776757219680994827_unregistered_root.md")
+
+	writeRebuildTestFile(t, kb1Registered, strings.Repeat("已登记的合法文档正文。", 15))
+	writeRebuildTestFile(t, kb1Orphan, strings.Repeat("同库未登记的孤儿文件。", 15))
+	writeRebuildTestFile(t, orphanKBFile, strings.Repeat("未登记目录中的孤儿文件。", 15))
+	writeRebuildTestFile(t, legacyRootOrphan, strings.Repeat("根目录未登记的孤儿文件。", 15))
+
+	env.service.state.Mu.Lock()
+	env.service.state.KnowledgeBases = map[string]model.KnowledgeBase{
+		"kb-1": {
+			ID:        "kb-1",
+			Name:      "生产知识库",
+			CreatedAt: "2026-01-01T00:00:00Z",
+			Documents: []model.Document{{
+				ID:              "doc-1",
+				KnowledgeBaseID: "kb-1",
+				Name:            "registered.md",
+				Path:            kb1Registered,
+			}},
+		},
+	}
+	env.service.state.Mu.Unlock()
+
+	// 1. 默认全量重建仅索引已登记的 kb-1 与 doc-1，所有未登记磁盘文件记入 SkippedFiles。
+	fullResult, err := env.service.RebuildQdrantIndexFromUploads(context.Background(), RebuildQdrantIndexRequest{
+		Confirm: true,
+	})
+	if err != nil {
+		t.Fatalf("default full rebuild failed: %v", err)
+	}
+	if len(fullResult.KnowledgeBases) != 1 || fullResult.KnowledgeBases[0].ID != "kb-1" {
+		t.Fatalf("expected only kb-1 in full rebuild, got %#v", fullResult.KnowledgeBases)
+	}
+	if fullResult.IndexedDocuments != 1 || len(fullResult.KnowledgeBases[0].Documents) != 1 || fullResult.KnowledgeBases[0].Documents[0].ID != "doc-1" {
+		t.Fatalf("expected only doc-1 indexed, got count=%d docs=%#v", fullResult.IndexedDocuments, fullResult.KnowledgeBases[0].Documents)
+	}
+	skippedPaths := make([]string, 0, len(fullResult.SkippedFiles))
+	for _, item := range fullResult.SkippedFiles {
+		skippedPaths = append(skippedPaths, item.Path)
+	}
+	sort.Strings(skippedPaths)
+	expectedSkipped := []string{kb1Orphan, legacyRootOrphan, orphanKBFile}
+	sort.Strings(expectedSkipped)
+	assertRebuildStringSlicesEqual(t, expectedSkipped, skippedPaths)
+
+	// 2. 默认单库重建仅索引该库已登记文档，同库未登记文件记入 SkippedFiles。
+	scopedResult, err := env.service.RebuildQdrantIndexFromUploads(context.Background(), RebuildQdrantIndexRequest{
+		Confirm:         true,
+		KnowledgeBaseID: "kb-1",
+	})
+	if err != nil {
+		t.Fatalf("default scoped rebuild failed: %v", err)
+	}
+	if scopedResult.IndexedDocuments != 1 || len(scopedResult.KnowledgeBase.Documents) != 1 {
+		t.Fatalf("expected only 1 registered document in scoped rebuild, got %#v", scopedResult.KnowledgeBase.Documents)
+	}
+	if len(scopedResult.SkippedFiles) != 1 || scopedResult.SkippedFiles[0].Path != kb1Orphan {
+		t.Fatalf("expected kb1Orphan in skippedFiles, got %#v", scopedResult.SkippedFiles)
+	}
+
+	// 3. 默认单库重建未在状态中登记的知识库应返回错误且不创建集合或知识库。
+	env.qdrantMock.seedCollection("test_kb_kb-deleted")
+	_, err = env.service.RebuildQdrantIndexFromUploads(context.Background(), RebuildQdrantIndexRequest{
+		Confirm:         true,
+		KnowledgeBaseID: "kb-deleted",
+	})
+	if !errors.Is(err, ErrRebuildKnowledgeBaseNotFound) {
+		t.Fatalf("expected ErrRebuildKnowledgeBaseNotFound for unregistered KB, got %v", err)
+	}
+	if !env.qdrantMock.hasCollection("test_kb_kb-deleted") {
+		t.Fatalf("expected unregistered KB collection not to be deleted on validation error")
+	}
+
+	// 4. 开启 DiscoverUnregistered 后仍可按灾难恢复模式导入未登记目录和根目录文件。
+	recoveryResult, err := env.service.RebuildQdrantIndexFromUploads(context.Background(), RebuildQdrantIndexRequest{
+		Confirm:              true,
+		DiscoverUnregistered: true,
+	})
+	if err != nil {
+		t.Fatalf("disaster recovery rebuild failed: %v", err)
+	}
+	if len(recoveryResult.KnowledgeBases) != 3 {
+		t.Fatalf("expected 3 KBs (kb-0, kb-1, kb-deleted) on opt-in discovery, got %#v", recoveryResult.KnowledgeBases)
+	}
+	if recoveryResult.IndexedDocuments != 4 {
+		t.Fatalf("expected 4 indexed documents on opt-in discovery, got %d", recoveryResult.IndexedDocuments)
+	}
+}
+
+func TestIndexStagedJobUploadCleansDestinationOnFailureDuplicateCancelAndSupportsRetry(t *testing.T) {
+	const vectorSize = 4
+	qdrantMock := newMockQdrantServer(t, vectorSize)
+
+	var embedMu sync.Mutex
+	failEmbed := true
+	embedServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		embedMu.Lock()
+		shouldFail := failEmbed
+		embedMu.Unlock()
+		if shouldFail {
+			http.Error(w, "embedding upstream failed", http.StatusInternalServerError)
+			return
+		}
+		var req struct {
+			Input any `json:"input"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		count := 1
+		if list, ok := req.Input.([]any); ok {
+			count = len(list)
+		}
+		data := make([]map[string]any, 0, count)
+		for i := 0; i < count; i++ {
+			data = append(data, map[string]any{
+				"index":     i,
+				"embedding": []float64{0.5, 0.5, 0.5, 0.5},
+			})
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+	}))
+	t.Cleanup(embedServer.Close)
+
+	rootDir := t.TempDir()
+	uploadDir := filepath.Join(rootDir, "uploads")
+	stateFile := filepath.Join(rootDir, "app_state.json")
+	if err := os.MkdirAll(uploadDir, 0o755); err != nil {
+		t.Fatalf("create upload dir: %v", err)
+	}
+	cfg := model.ServerConfig{
+		UploadDir:              uploadDir,
+		StagingDir:             filepath.Join(rootDir, "staging"),
+		StateFile:              stateFile,
+		QdrantURL:              qdrantMock.server.URL,
+		QdrantCollectionPrefix: "test_batch_",
+		QdrantVectorSize:       vectorSize,
+		QdrantDistance:         "Cosine",
+		QdrantTimeoutSeconds:   5,
+	}
+	svc := NewAppService(NewQdrantService(cfg), NewAppStateStore(stateFile), nil, cfg)
+	t.Cleanup(func() { _ = svc.Close() })
+	qdrantMock.reset()
+	svc.state.Mu.Lock()
+	svc.state.Config.Embedding = model.EmbeddingConfig{
+		Provider: "openai",
+		BaseURL:  embedServer.URL,
+		APIKey:   "test-key",
+		Model:    "test-embed",
+	}
+	svc.state.KnowledgeBases = map[string]model.KnowledgeBase{
+		"kb-1": {ID: "kb-1", Name: "批量上传库", CreatedAt: "2026-01-01T00:00:00Z"},
+	}
+	svc.state.Mu.Unlock()
+	if err := svc.ensureKnowledgeBaseCollection("kb-1"); err != nil {
+		t.Fatalf("ensure collection: %v", err)
+	}
+
+	// 1. 失败路径：嵌入失败时删除 uploads/kb-1/<docID>_<name>，但保留暂存副本供重试。
+	stagedFail, err := svc.StageUploadedBytes("retryable.md", []byte(strings.Repeat("可重试批量文档内容。", 15)))
+	if err != nil {
+		t.Fatalf("stage upload: %v", err)
+	}
+	failDocPath := util.BuildKnowledgeBaseUploadPath(uploadDir, "kb-1", "doc-fail_retryable.md")
+	failState := &indexJobState{
+		job:       &model.IndexJob{ID: "job-fail", KnowledgeBaseID: "kb-1"},
+		uploadIDs: []string{stagedFail.ID},
+		documents: map[string]model.Document{
+			stagedFail.ID: {
+				ID:              "doc-fail",
+				KnowledgeBaseID: "kb-1",
+				Name:            "retryable.md",
+				Path:            failDocPath,
+				Status:          "processing",
+				UploadedAt:      util.NowRFC3339(),
+			},
+		},
+	}
+	item := svc.indexStagedJobUpload(failState, "kb-1", stagedFail.ID)
+	if item.Success {
+		t.Fatalf("expected indexStagedJobUpload to fail when embedding fails")
+	}
+	if _, err := os.Stat(failDocPath); !os.IsNotExist(err) {
+		t.Fatalf("expected copied destination file %s to be removed on failure, stat err=%v", failDocPath, err)
+	}
+	if svc.staging.FileName(stagedFail.ID) == "" {
+		t.Fatalf("expected staged upload copy to remain available for retry")
+	}
+
+	// 重试同一任务：嵌入恢复后应能复用暂存副本并成功索引。
+	embedMu.Lock()
+	failEmbed = false
+	embedMu.Unlock()
+	retryItem := svc.indexStagedJobUpload(failState, "kb-1", stagedFail.ID)
+	if !retryItem.Success {
+		t.Fatalf("expected retry to succeed using preserved staged copy, got err=%s", retryItem.Error)
+	}
+	if _, err := os.Stat(failDocPath); err != nil {
+		t.Fatalf("expected destination file to exist after successful retry: %v", err)
+	}
+
+	// 2. 重复路径：相同内容第二次批量上传应删除目标拷贝文件并保留暂存副本。
+	stagedDup, err := svc.StageUploadedBytes("duplicate.md", []byte(strings.Repeat("可重试批量文档内容。", 15)))
+	if err != nil {
+		t.Fatalf("stage duplicate upload: %v", err)
+	}
+	dupDocPath := util.BuildKnowledgeBaseUploadPath(uploadDir, "kb-1", "doc-dup_duplicate.md")
+	dupState := &indexJobState{
+		job:       &model.IndexJob{ID: "job-dup", KnowledgeBaseID: "kb-1"},
+		uploadIDs: []string{stagedDup.ID},
+		documents: map[string]model.Document{
+			stagedDup.ID: {
+				ID:              "doc-dup",
+				KnowledgeBaseID: "kb-1",
+				Name:            "duplicate.md",
+				Path:            dupDocPath,
+				Status:          "processing",
+				UploadedAt:      util.NowRFC3339(),
+			},
+		},
+	}
+	dupItem := svc.indexStagedJobUpload(dupState, "kb-1", stagedDup.ID)
+	if dupItem.Success || dupItem.ErrorCode != indexErrorDuplicate {
+		t.Fatalf("expected duplicate failure, got %+v", dupItem)
+	}
+	if _, err := os.Stat(dupDocPath); !os.IsNotExist(err) {
+		t.Fatalf("expected duplicate destination file %s to be removed, stat err=%v", dupDocPath, err)
+	}
+	if svc.staging.FileName(stagedDup.ID) == "" {
+		t.Fatalf("expected staged upload copy to remain intact on duplicate")
+	}
+
+	// 3. 取消路径：任务被标记取消时发布守卫拒绝发布，目标拷贝文件必须被删除。
+	stagedCancel, err := svc.StageUploadedBytes("canceled.md", []byte(strings.Repeat("被取消的全新文档正文。", 15)))
+	if err != nil {
+		t.Fatalf("stage canceled upload: %v", err)
+	}
+	cancelDocPath := util.BuildKnowledgeBaseUploadPath(uploadDir, "kb-1", "doc-cancel_canceled.md")
+	cancelState := &indexJobState{
+		job:       &model.IndexJob{ID: "job-cancel", KnowledgeBaseID: "kb-1"},
+		uploadIDs: []string{stagedCancel.ID},
+		canceled:  true,
+		documents: map[string]model.Document{
+			stagedCancel.ID: {
+				ID:              "doc-cancel",
+				KnowledgeBaseID: "kb-1",
+				Name:            "canceled.md",
+				Path:            cancelDocPath,
+				Status:          "processing",
+				UploadedAt:      util.NowRFC3339(),
+			},
+		},
+	}
+	cancelItem := svc.indexStagedJobUpload(cancelState, "kb-1", stagedCancel.ID)
+	if cancelItem.Success {
+		t.Fatalf("expected canceled upload to fail publish")
+	}
+	if _, err := os.Stat(cancelDocPath); !os.IsNotExist(err) {
+		t.Fatalf("expected canceled destination file %s to be removed, stat err=%v", cancelDocPath, err)
+	}
+	if svc.staging.FileName(stagedCancel.ID) == "" {
+		t.Fatalf("expected staged upload copy to remain intact on cancel")
+	}
+}
+
+func TestIndexDocumentDuplicateAndFailureDoNotLeaveWikiSnapshot(t *testing.T) {
+	const vectorSize = 4
+	qdrantMock := newMockQdrantServer(t, vectorSize)
+
+	var embedMu sync.Mutex
+	failEmbed := false
+	embedServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		embedMu.Lock()
+		shouldFail := failEmbed
+		embedMu.Unlock()
+		if shouldFail {
+			http.Error(w, "embed failed", http.StatusInternalServerError)
+			return
+		}
+		var req struct {
+			Input any `json:"input"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		count := 1
+		if list, ok := req.Input.([]any); ok {
+			count = len(list)
+		}
+		data := make([]map[string]any, 0, count)
+		for i := 0; i < count; i++ {
+			data = append(data, map[string]any{
+				"index":     i,
+				"embedding": []float64{0.5, 0.5, 0.5, 0.5},
+			})
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+	}))
+	t.Cleanup(embedServer.Close)
+
+	rootDir := t.TempDir()
+	uploadDir := filepath.Join(rootDir, "uploads")
+	stateFile := filepath.Join(rootDir, "app_state.json")
+	if err := os.MkdirAll(uploadDir, 0o755); err != nil {
+		t.Fatalf("create upload dir: %v", err)
+	}
+	cfg := model.ServerConfig{
+		UploadDir:              uploadDir,
+		StagingDir:             filepath.Join(rootDir, "staging"),
+		StateFile:              stateFile,
+		QdrantURL:              qdrantMock.server.URL,
+		QdrantCollectionPrefix: "test_wiki_snap_",
+		QdrantVectorSize:       vectorSize,
+		QdrantDistance:         "Cosine",
+		QdrantTimeoutSeconds:   5,
+	}
+	svc := NewAppService(NewQdrantService(cfg), NewAppStateStore(stateFile), nil, cfg)
+	t.Cleanup(func() { _ = svc.Close() })
+	qdrantMock.reset()
+	svc.state.Mu.Lock()
+	svc.state.Config.Embedding = model.EmbeddingConfig{
+		Provider: "openai",
+		BaseURL:  embedServer.URL,
+		APIKey:   "test-key",
+		Model:    "test-embed",
+	}
+	svc.state.KnowledgeBases = map[string]model.KnowledgeBase{
+		"kb-1": {
+			ID:        "kb-1",
+			Name:      "Wiki 快照测试库",
+			CreatedAt: "2026-01-01T00:00:00Z",
+			Wiki:      &model.WikiState{Enabled: true, RulesVersion: defaultWikiRulesVersion, PendingSources: map[string]string{}},
+		},
+	}
+	svc.state.Mu.Unlock()
+	if err := svc.ensureKnowledgeBaseCollection("kb-1"); err != nil {
+		t.Fatalf("ensure collection: %v", err)
+	}
+
+	// 1. 先成功索引一份文档，生成合法的 wiki source snapshot。
+	origText := strings.Repeat("原始 Wiki 来源文档内容。", 15)
+	origPath := util.BuildKnowledgeBaseUploadPath(uploadDir, "kb-1", "doc-orig.md")
+	writeRebuildTestFile(t, origPath, origText)
+	indexed, err := svc.IndexDocument(model.Document{
+		ID:              "doc-orig",
+		KnowledgeBaseID: "kb-1",
+		Name:            "orig.md",
+		Path:            origPath,
+		Status:          "processing",
+		UploadedAt:      util.NowRFC3339(),
+	})
+	if err != nil {
+		t.Fatalf("index original document failed: %v", err)
+	}
+	if len(indexed.SourceRevisions) != 1 {
+		t.Fatalf("expected 1 wiki source revision for original document, got %#v", indexed.SourceRevisions)
+	}
+
+	// 2. 重复内容索引应在写快照之前被拦截，不产生 doc-dup 的任何快照文件。
+	dupPath := util.BuildKnowledgeBaseUploadPath(uploadDir, "kb-1", "doc-dup.md")
+	writeRebuildTestFile(t, dupPath, origText)
+	_, err = svc.IndexDocument(model.Document{
+		ID:              "doc-dup",
+		KnowledgeBaseID: "kb-1",
+		Name:            "dup.md",
+		Path:            dupPath,
+		Status:          "processing",
+		UploadedAt:      util.NowRFC3339(),
+	})
+	var dupErr *DuplicateDocumentError
+	if !errors.As(err, &dupErr) {
+		t.Fatalf("expected DuplicateDocumentError, got %v", err)
+	}
+	dupSnapshotDir := filepath.Join(uploadDir, "wiki", "kb-1", "sources", "doc-dup")
+	if _, statErr := os.Stat(dupSnapshotDir); !os.IsNotExist(statErr) {
+		t.Fatalf("expected no wiki source snapshot dir for duplicate doc, stat err=%v", statErr)
+	}
+
+	// 3. 后续嵌入步骤失败时，新创建的 wiki source snapshot 与 markdown archive 都必须被回滚清理。
+	embedMu.Lock()
+	failEmbed = true
+	embedMu.Unlock()
+	failText := strings.Repeat("嵌入失败的新文档正文。", 15)
+	failPath := util.BuildKnowledgeBaseUploadPath(uploadDir, "kb-1", "doc-embed-fail.md")
+	writeRebuildTestFile(t, failPath, failText)
+	_, err = svc.IndexDocument(model.Document{
+		ID:              "doc-embed-fail",
+		KnowledgeBaseID: "kb-1",
+		Name:            "embed_fail.md",
+		Path:            failPath,
+		Status:          "processing",
+		UploadedAt:      util.NowRFC3339(),
+	})
+	if err == nil {
+		t.Fatalf("expected indexing to fail when embedding fails")
+	}
+	failSnapshotPath := filepath.Join(uploadDir, "wiki", "kb-1", "sources", "doc-embed-fail", hashDocumentContent(failText)+".md")
+	if _, statErr := os.Stat(failSnapshotPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected wiki source snapshot %s to be rolled back on failure, stat err=%v", failSnapshotPath, statErr)
+	}
+	failArchivePath := filepath.Join(uploadDir, "md", "kb-1", "doc-embed-fail.md")
+	if _, statErr := os.Stat(failArchivePath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected markdown archive %s to be rolled back on failure, stat err=%v", failArchivePath, statErr)
 	}
 }
