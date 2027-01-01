@@ -1990,3 +1990,21 @@ func TestDeleteDocumentArchivesFactsWhenAllSourcesDeleted(t *testing.T) {
 		}
 	}
 }
+
+// TestSelectWikiActiveFactsForBatchKeepsStaleFactsOfUpdatedSource 验证原文修订后重新整理时，旧事实仍可被确认或取代。
+func TestSelectWikiActiveFactsForBatchKeepsStaleFactsOfUpdatedSource(t *testing.T) {
+	kb := model.KnowledgeBase{
+		ID:        "kb-updated",
+		Documents: []model.Document{{ID: "doc-updated", Name: "updated.md", ContentChecksum: "sum-new"}},
+		Wiki: &model.WikiState{Enabled: true, Facts: []model.WikiFact{{
+			ID: "fact-old", Entity: "退款", Attribute: "期限", Statement: "退款期限为三天。",
+			Status: WikiFactStatusActive, Freshness: "stale",
+			SourceRefs: []model.WikiSourceRef{{DocumentID: "doc-updated", Checksum: "sum-old", Quote: "三天"}},
+		}}},
+	}
+	batch := []wikiSourceInput{{DocumentID: "doc-updated", Name: "updated.md", Content: "退款期限为七天"}}
+	picked := selectWikiActiveFactsForBatch(kb, batch, map[string]bool{"doc-updated": true}, nil, nil, nil, 20000, 20)
+	if len(picked) != 1 || picked[0]["factId"] != "fact-old" {
+		t.Fatalf("expected stale fact of the updated source to stay available, got %+v", picked)
+	}
+}

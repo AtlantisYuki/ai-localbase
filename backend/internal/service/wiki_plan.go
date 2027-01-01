@@ -459,15 +459,17 @@ func selectWikiActiveFactsForBatch(kb model.KnowledgeBase, batch []wikiSourceInp
 	}
 	candidates := make([]scoredFact, 0, len(kb.Wiki.Facts))
 	for _, fact := range kb.Wiki.Facts {
-		if !wikiFactUsable(kb, fact) || strings.TrimSpace(fact.ID) == "" {
+		if fact.Status != WikiFactStatusActive || strings.TrimSpace(fact.ID) == "" {
+			continue
+		}
+		// 本批来源自己的旧事实即使已过期也要交给模型确认或取代，否则原文修订后新旧口径会并存；其余过期事实不进入提示。
+		fromBatch := slices.ContainsFunc(fact.SourceRefs, func(ref model.WikiSourceRef) bool { return batchDocIDs[ref.DocumentID] })
+		if !fromBatch && !wikiFactUsable(kb, fact) {
 			continue
 		}
 		score := 0
-		for _, ref := range fact.SourceRefs {
-			if batchDocIDs[ref.DocumentID] {
-				score = max(score, 400)
-				break
-			}
+		if fromBatch {
+			score = 400
 		}
 		if fact.PageID != "" {
 			if readPages[fact.PageID] {
