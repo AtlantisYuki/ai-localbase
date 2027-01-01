@@ -878,3 +878,135 @@ func TestWikiCompileOrdersSourcesChronologicallyAndFiltersProcessAutoIngest(t *t
 		t.Fatalf("expected rulesVersion=%q after publish, got %q", defaultWikiRulesVersion, kbAfter.Wiki.RulesVersion)
 	}
 }
+
+// TestWikiCompileMultiBatchKeylessAddAndConflictGuardRecovery 验证多批编译端到端流程：
+// 1) Batch 1 输出缺省 key 的 add 事实和一条 conflict 事实；
+// 2) Batch 2 首次尝试对 Batch 1 的 conflict 事实执行 supersede，在批次校验中以 invalid_model_evidence 拦截并触发纠错；
+// 3) Batch 2 纠错后改为 confirm Batch 1 的无 key 事实并发布，最终 conflict 事实保持完好并生成伴生告警，add 事实合并双批来源。
+func TestWikiCompileMultiBatchKeylessAddAndConflictGuardRecovery(t *testing.T) {
+	var batch2Attempts atomic.Int32
+	var sawConflictGuardPrompt atomic.Bool
+
+	s, kbID, _ := wikiFixture(t, func(req model.ChatCompletionRequest) (string, int) {
+		var payload struct {
+			Batch        int               `json:"batch"`
+			Sources      []wikiSourceInput `json:"sources"`
+			ActiveFacts  []map[string]any  `json:"activeFacts"`
+			PreviousPlan model.WikiPlan    `json:"previousPlan"`
+		}
+		if err := json.Unmarshal([]byte(req.Messages[len(req.Messages)-1].Content), &payload); err != nil {
+			t.Fatalf("decode compile payload: %v", err)
+		}
+		src := payload.Sources[0]
+		if payload.Batch == 1 {
+			plan := model.WikiPlan{
+				Pages: []model.WikiPageChange{},
+				Facts: []model.WikiFactOperation{
+					{
+						Op:            WikiFactOpAdd,
+						Entity:        "结算规则",
+						Attribute:     "结算周期",
+						Statement:     "标准商户结算周期为 T+1。",
+						EffectiveDate: "2026-01-01",
+						SourceRefs:    []model.WikiSourceRef{{DocumentID: src.DocumentID, Checksum: src.Checksum, Quote: "标准商户结算周期为T+1"}},
+					},
+					{
+						Op:            WikiFactOpConflict,
+						Key:           "f-b1-conflict-fee",
+						Entity:        "结算规则",
+						Attribute:     "加急费率",
+						Statement:     "草案提出加急结算免收手续费。",
+						EffectiveDate: "2026-01-01",
+						Reason:        "与既有费率口径存在矛盾",
+						SourceRefs:    []model.WikiSourceRef{{DocumentID: src.DocumentID, Checksum: src.Checksum, Quote: "草案提出加急结算免收手续费"}},
+					},
+				},
+			}
+			encoded, _ := json.Marshal(plan)
+			return string(encoded), http.StatusOK
+		}
+
+		attempt := batch2Attempts.Add(1)
+		if attempt == 1 {
+			// 确认 conflict 事实不会出现在 activeFacts 中，而无 key 的 add 事实已带临时 factId 出现。
+			if len(payload.ActiveFacts) != 1 || payload.ActiveFacts[0]["attribute"] != "结算周期" {
+				t.Errorf("expected only keyless active fact in batch 2 activeFacts, got %+v", payload.ActiveFacts)
+			}
+			plan := model.WikiPlan{
+				Pages: payload.PreviousPlan.Pages,
+				Facts: []model.WikiFactOperation{{
+					Op:            WikiFactOpSupersede,
+					TargetFactID:  "f-b1-conflict-fee",
+					Entity:        "结算规则",
+					Attribute:     "加急费率",
+					Statement:     "尝试直接覆盖冲突事实。",
+					EffectiveDate: "2026-01-03",
+					SourceRefs:    []model.WikiSourceRef{{DocumentID: src.DocumentID, Checksum: src.Checksum, Quote: "复核确认标准商户结算周期为T+1"}},
+				}},
+			}
+			encoded, _ := json.Marshal(plan)
+			return string(encoded), http.StatusOK
+		}
+
+		if strings.Contains(req.Messages[0].Content, "not active") {
+			sawConflictGuardPrompt.Store(true)
+		}
+		targetID, _ := payload.ActiveFacts[0]["factId"].(string)
+		plan := model.WikiPlan{
+			Pages: payload.PreviousPlan.Pages,
+			Facts: []model.WikiFactOperation{{
+				Op:           WikiFactOpConfirm,
+				TargetFactID: targetID,
+				SourceRefs:   []model.WikiSourceRef{{DocumentID: src.DocumentID, Checksum: src.Checksum, Quote: "复核确认标准商户结算周期为T+1"}},
+			}},
+		}
+		encoded, _ := json.Marshal(plan)
+		return string(encoded), http.StatusOK
+	})
+
+	docIDs := makeMultiBatchSourceDocs(t, s, kbID, [3]string{
+		"标准商户结算周期为T+1；草案提出加急结算免收手续费。",
+		"批次一补充说明。",
+		"复核确认标准商户结算周期为T+1。",
+	})
+
+	job, _, err := s.StartWikiJob(kbID, model.WikiJobRequest{
+		Kind:        "ingest",
+		DocumentIDs: docIDs,
+		RequestKey:  "compile-mb-keyless-and-conflict-recovery",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job = waitWikiJob(t, s, kbID, job.ID)
+	if job.Status != "succeeded" || batch2Attempts.Load() != 2 || !sawConflictGuardPrompt.Load() {
+		t.Fatalf("expected recovery after conflict guard rejection, job=%+v attempts=%d sawPrompt=%v", job, batch2Attempts.Load(), sawConflictGuardPrompt.Load())
+	}
+
+	activeResp, err := s.WikiFacts(kbID, WikiFactStatusActive, "", "", "", 0, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	activeFacts := activeResp["items"].([]model.WikiFact)
+	if len(activeFacts) != 1 || len(activeFacts[0].SourceRefs) != 2 {
+		t.Fatalf("expected 1 active fact with 2 merged sourceRefs, got %+v", activeFacts)
+	}
+
+	conflictResp, err := s.WikiFacts(kbID, WikiFactStatusConflict, "", "", "", 0, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conflictFacts := conflictResp["items"].([]model.WikiFact)
+	if len(conflictFacts) != 1 || conflictFacts[0].Attribute != "加急费率" {
+		t.Fatalf("expected 1 intact conflict fact, got %+v", conflictFacts)
+	}
+
+	issuesResp, err := s.WikiIssues(kbID, "open", 0, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issues := issuesResp["items"].([]model.WikiIssue)
+	if len(issues) != 1 || issues[0].Type != "suspected-contradiction" {
+		t.Fatalf("expected 1 companion conflict issue, got %+v", issues)
+	}
+}

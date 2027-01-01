@@ -1700,6 +1700,393 @@ func TestWikiFactSupersedeAllowsRevisedSourceDocument(t *testing.T) {
 	}
 }
 
+// TestWikiFactNormalizeKeysAvoidsCollisions 验证缺省 key 规范化具有确定性，且不会与持久化事实 ID、历史批次 key 或本批显式 key 冲突。
+func TestWikiFactNormalizeKeysAvoidsCollisions(t *testing.T) {
+	kb := model.KnowledgeBase{
+		ID: "kb-norm",
+		Wiki: &model.WikiState{
+			Enabled: true,
+			Facts: []model.WikiFact{
+				{ID: "fact-tmp-b1-1", Status: WikiFactStatusActive},
+			},
+		},
+	}
+	prior := []model.WikiFactOperation{
+		{Op: WikiFactOpAdd, Key: "fact-tmp-b1-2"},
+	}
+	ops := []model.WikiFactOperation{
+		{Op: WikiFactOpAdd},
+		{Op: WikiFactOpSupersede, Key: "fact-tmp-b1-3"},
+		{Op: WikiFactOpConflict},
+		{Op: WikiFactOpConfirm, TargetFactID: "fact-tmp-b1-1"},
+		{Op: WikiFactOpSupersede},
+	}
+	normalizeWikiFactOperationKeys(ops, 1, collectWikiFactReservedKeys(kb, prior))
+
+	if ops[0].Key != "fact-tmp-b1-4" {
+		t.Fatalf("expected ops[0] key=fact-tmp-b1-4, got %q", ops[0].Key)
+	}
+	if ops[1].Key != "fact-tmp-b1-3" {
+		t.Fatalf("expected model-supplied ops[1] key preserved, got %q", ops[1].Key)
+	}
+	if ops[2].Key != "fact-tmp-b1-5" {
+		t.Fatalf("expected ops[2] key=fact-tmp-b1-5, got %q", ops[2].Key)
+	}
+	if ops[3].Key != "" {
+		t.Fatalf("expected confirm op key to stay empty, got %q", ops[3].Key)
+	}
+	if ops[4].Key != "fact-tmp-b1-6" {
+		t.Fatalf("expected ops[4] key=fact-tmp-b1-6, got %q", ops[4].Key)
+	}
+}
+
+// TestWikiFactApplyRejectsConfirmOnNonActiveWith409 验证直接调用 applyWikiFactOperations 时，
+// 对 conflict/superseded/archived 事实执行 confirm 会返回 HTTP 409 conflict 且不修改原事实；
+// dry-run 校验则返回 HTTP 422 invalid_model_evidence。
+func TestWikiFactApplyRejectsConfirmOnNonActiveWith409(t *testing.T) {
+	body := "退款期限为七天。"
+	path := filepath.Join(t.TempDir(), "policy.md")
+	if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	sum := hashDocumentContent(body)
+
+	for _, status := range []string{WikiFactStatusConflict, WikiFactStatusSuperseded, WikiFactStatusArchived} {
+		t.Run(status, func(t *testing.T) {
+			kb := model.KnowledgeBase{
+				ID:        "kb-confirm-guard",
+				Documents: []model.Document{{ID: "doc-1", Name: "20260901-退款.md", Path: path, ContentChecksum: sum}},
+				Wiki: &model.WikiState{
+					Enabled: true,
+					Facts: []model.WikiFact{{
+						ID:            "fact-target",
+						Entity:        "退款政策",
+						Attribute:     "退款期限",
+						Statement:     "退款期限为七天。",
+						Status:        status,
+						Freshness:     "fresh",
+						EffectiveDate: "2026-09-01",
+						SourceRefs:    []model.WikiSourceRef{{DocumentID: "doc-1", Checksum: sum, Quote: body}},
+					}},
+				},
+			}
+			ops := []model.WikiFactOperation{{
+				Op:            WikiFactOpConfirm,
+				TargetFactID:  "fact-target",
+				EffectiveDate: "2026-09-10",
+				SourceRefs:    []model.WikiSourceRef{{DocumentID: "doc-1", Checksum: sum, Quote: body}},
+			}}
+
+			// dry-run 模式返回 422 invalid_model_evidence
+			dryErr := validateWikiFactOperations(ops, kb, map[string]string{}, map[string]bool{})
+			dryWikiErr, ok := dryErr.(*WikiError)
+			if !ok || dryWikiErr.Status != 422 || dryWikiErr.Code != "invalid_model_evidence" {
+				t.Fatalf("expected dry-run 422 invalid_model_evidence for %s target, got %#v", status, dryErr)
+			}
+
+			// commit 模式返回 409 conflict 且不污染原知识库
+			_, _, commitErr := applyWikiFactOperations(&kb, ops, map[string]string{}, map[string]bool{})
+			commitWikiErr, ok := commitErr.(*WikiError)
+			if !ok || commitWikiErr.Status != 409 || commitWikiErr.Code != "conflict" {
+				t.Fatalf("expected commit 409 conflict for %s target, got %#v", status, commitErr)
+			}
+			if kb.Wiki.Facts[0].Status != status || kb.Wiki.Facts[0].EffectiveDate != "2026-09-01" {
+				t.Fatalf("non-active fact was unexpectedly mutated: %+v", kb.Wiki.Facts[0])
+			}
+		})
+	}
+}
+
+// TestWikiFactSupersedeDateParityBetweenDryRunAndCommit 验证同文档修订（文件名带更早日期）执行 supersede 时，
+// dry-run 投影与 commit 发布得到的 EffectiveDate 与 SupersededAt 完全一致，且 dry-run 绝不修改原知识库。
+func TestWikiFactSupersedeDateParityBetweenDryRunAndCommit(t *testing.T) {
+	body := "退款期限改为十天。"
+	path := filepath.Join(t.TempDir(), "20260913-退款.md")
+	if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	sum := hashDocumentContent(body)
+
+	for _, explicitDate := range []string{"2026-09-13", ""} {
+		name := "explicit-older-date"
+		if explicitDate == "" {
+			name = "inferred-older-date"
+		}
+		t.Run(name, func(t *testing.T) {
+			baseKB := model.KnowledgeBase{
+				ID:        "kb-date-parity",
+				Documents: []model.Document{{ID: "doc-1", Name: "20260913-退款.md", Path: path, ContentChecksum: sum}},
+				Wiki: &model.WikiState{
+					Enabled: true,
+					Facts: []model.WikiFact{{
+						ID:            "fact-old",
+						Entity:        "退款政策",
+						Attribute:     "退款期限",
+						Statement:     "退款期限为七天。",
+						Status:        WikiFactStatusActive,
+						Freshness:     "fresh",
+						EffectiveDate: "2026-09-16",
+						SourceRefs:    []model.WikiSourceRef{{DocumentID: "doc-1", Checksum: "old-checksum", Quote: "七天"}},
+					}},
+				},
+			}
+			ops := []model.WikiFactOperation{{
+				Op:            WikiFactOpSupersede,
+				Key:           "f-b1-rev",
+				TargetFactID:  "fact-old",
+				Entity:        "退款政策",
+				Attribute:     "退款期限",
+				Statement:     "退款期限改为十天。",
+				EffectiveDate: explicitDate,
+				SourceRefs:    []model.WikiSourceRef{{DocumentID: "doc-1", Checksum: sum, Quote: body}},
+			}}
+
+			projectedKB, _, _, err := runWikiFactEngine(baseKB, ops, map[string]string{}, map[string]bool{}, wikiFactModeDryRun)
+			if err != nil {
+				t.Fatalf("dry-run supersede failed: %v", err)
+			}
+			// 确认 dry-run 未修改原始 baseKB
+			if len(baseKB.Wiki.Facts) != 1 || baseKB.Wiki.Facts[0].Status != WikiFactStatusActive || baseKB.Wiki.Facts[0].SupersededAt != "" {
+				t.Fatalf("dry-run unexpectedly mutated baseKB: %+v", baseKB.Wiki.Facts)
+			}
+
+			commitKB := cloneKnowledgeBaseForWorking(baseKB)
+			_, keyToID, err := applyWikiFactOperations(&commitKB, ops, map[string]string{}, map[string]bool{})
+			if err != nil {
+				t.Fatalf("commit supersede failed: %v", err)
+			}
+
+			if len(projectedKB.Wiki.Facts) != 2 || len(commitKB.Wiki.Facts) != 2 {
+				t.Fatalf("expected 2 facts in both dry-run (%d) and commit (%d)", len(projectedKB.Wiki.Facts), len(commitKB.Wiki.Facts))
+			}
+			if projectedKB.Wiki.Facts[0].SupersededAt != "2026-09-16" || commitKB.Wiki.Facts[0].SupersededAt != "2026-09-16" {
+				t.Fatalf("SupersededAt mismatch: dry-run=%q commit=%q", projectedKB.Wiki.Facts[0].SupersededAt, commitKB.Wiki.Facts[0].SupersededAt)
+			}
+			if projectedKB.Wiki.Facts[1].EffectiveDate != "2026-09-16" || commitKB.Wiki.Facts[1].EffectiveDate != "2026-09-16" {
+				t.Fatalf("EffectiveDate mismatch: dry-run=%q commit=%q", projectedKB.Wiki.Facts[1].EffectiveDate, commitKB.Wiki.Facts[1].EffectiveDate)
+			}
+			if projectedKB.Wiki.Facts[1].ID != "f-b1-rev" || keyToID["f-b1-rev"] != commitKB.Wiki.Facts[1].ID {
+				t.Fatalf("unexpected ID mapping: dry-run=%q commit=%q map=%v", projectedKB.Wiki.Facts[1].ID, commitKB.Wiki.Facts[1].ID, keyToID)
+			}
+		})
+	}
+}
+
+// TestWikiMultiBatchKeylessAddExposedAndPublishedCleanly 验证批次 1 省略 key 的 add 事实会被分配确定临时 key，
+// 通过 selectWikiActiveFactsForBatch 暴露给批次 2，批次 2 可直接 confirm/supersede 并干净发布无重复事实。
+func TestWikiMultiBatchKeylessAddExposedAndPublishedCleanly(t *testing.T) {
+	var batch2ActiveFacts []map[string]any
+
+	s, kbID, _ := wikiFixture(t, func(req model.ChatCompletionRequest) (string, int) {
+		var payload struct {
+			Batch        int               `json:"batch"`
+			Sources      []wikiSourceInput `json:"sources"`
+			ActiveFacts  []map[string]any  `json:"activeFacts"`
+			PreviousPlan model.WikiPlan    `json:"previousPlan"`
+		}
+		if err := json.Unmarshal([]byte(req.Messages[len(req.Messages)-1].Content), &payload); err != nil {
+			t.Fatalf("unmarshal payload: %v", err)
+		}
+		src := payload.Sources[0]
+		if payload.Batch == 1 {
+			plan := model.WikiPlan{
+				Pages: []model.WikiPageChange{},
+				Facts: []model.WikiFactOperation{
+					{
+						Op:            WikiFactOpAdd,
+						Entity:        "订单服务",
+						Attribute:     "重试次数",
+						Statement:     "支付回调失败默认重试 3 次。",
+						EffectiveDate: "2026-01-01",
+						SourceRefs:    []model.WikiSourceRef{{DocumentID: src.DocumentID, Checksum: src.Checksum, Quote: "失败重试3次"}},
+					},
+					{
+						Op:            WikiFactOpAdd,
+						Entity:        "订单服务",
+						Attribute:     "手续费率",
+						Statement:     "标准订单手续费率为 1%。",
+						EffectiveDate: "2026-01-01",
+						SourceRefs:    []model.WikiSourceRef{{DocumentID: src.DocumentID, Checksum: src.Checksum, Quote: "手续费率1%"}},
+					},
+				},
+			}
+			raw, _ := json.Marshal(plan)
+			return string(raw), 200
+		}
+
+		batch2ActiveFacts = payload.ActiveFacts
+		var retryID, feeID string
+		for _, item := range payload.ActiveFacts {
+			switch item["attribute"] {
+			case "重试次数":
+				retryID, _ = item["factId"].(string)
+			case "手续费率":
+				feeID, _ = item["factId"].(string)
+			}
+		}
+		plan := model.WikiPlan{
+			Pages: payload.PreviousPlan.Pages,
+			Facts: []model.WikiFactOperation{
+				{
+					Op:           WikiFactOpConfirm,
+					TargetFactID: retryID,
+					SourceRefs:   []model.WikiSourceRef{{DocumentID: src.DocumentID, Checksum: src.Checksum, Quote: "继续沿用失败重试3次"}},
+				},
+				{
+					Op:            WikiFactOpSupersede,
+					TargetFactID:  feeID,
+					Entity:        "订单服务",
+					Attribute:     "手续费率",
+					Statement:     "标准订单手续费率下调为 0.6%。",
+					EffectiveDate: "2026-01-03",
+					SourceRefs:    []model.WikiSourceRef{{DocumentID: src.DocumentID, Checksum: src.Checksum, Quote: "手续费率下调为0.6%"}},
+				},
+			},
+		}
+		raw, _ := json.Marshal(plan)
+		return string(raw), 200
+	})
+
+	docIDs := makeMultiBatchSourceDocs(t, s, kbID, [3]string{
+		"失败重试3次；手续费率1%。",
+		"批次一补充说明。",
+		"继续沿用失败重试3次；手续费率下调为0.6%。",
+	})
+
+	job, _, err := s.StartWikiJob(kbID, model.WikiJobRequest{Kind: "ingest", DocumentIDs: docIDs, RequestKey: "mb-keyless-add"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job = waitWikiJob(t, s, kbID, job.ID)
+	if job.Status != "succeeded" || job.TotalBatches != 2 || job.ProcessedBatches != 2 {
+		t.Fatalf("expected keyless multi-batch job to succeed, got %+v", job)
+	}
+	if len(batch2ActiveFacts) != 2 {
+		t.Fatalf("expected 2 keyless batch-1 facts exposed in batch-2 activeFacts, got %+v", batch2ActiveFacts)
+	}
+	for _, item := range batch2ActiveFacts {
+		id, _ := item["factId"].(string)
+		if strings.TrimSpace(id) == "" {
+			t.Fatalf("expected non-empty temporary factId in batch-2 activeFacts, got %+v", item)
+		}
+	}
+
+	activeResp, err := s.WikiFacts(kbID, WikiFactStatusActive, "", "", "", 0, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	activeFacts := activeResp["items"].([]model.WikiFact)
+	if len(activeFacts) != 2 {
+		t.Fatalf("expected 2 active facts without duplicates, got %d: %+v", len(activeFacts), activeFacts)
+	}
+	byAttr := map[string]model.WikiFact{}
+	for _, f := range activeFacts {
+		byAttr[f.Attribute] = f
+		if !strings.HasPrefix(f.ID, "fact-") || strings.HasPrefix(f.ID, "fact-tmp-") {
+			t.Fatalf("expected published fact to use final util.NextID id, got %q", f.ID)
+		}
+	}
+	if len(byAttr["重试次数"].SourceRefs) != 2 {
+		t.Fatalf("expected confirmed keyless fact to retain both batch sourceRefs, got %+v", byAttr["重试次数"].SourceRefs)
+	}
+	if byAttr["手续费率"].SupersedesID == "" || strings.HasPrefix(byAttr["手续费率"].SupersedesID, "fact-tmp-") {
+		t.Fatalf("expected superseded keyless fact to resolve SupersedesID to final fact ID, got %+v", byAttr["手续费率"])
+	}
+
+	supersededResp, err := s.WikiFacts(kbID, WikiFactStatusSuperseded, "", "", "", 0, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	supersededFacts := supersededResp["items"].([]model.WikiFact)
+	if len(supersededFacts) != 1 || supersededFacts[0].SupersededBy != byAttr["手续费率"].ID {
+		t.Fatalf("expected 1 superseded keyless fact pointing to new fact, got %+v", supersededFacts)
+	}
+}
+
+// TestWikiMultiBatchConflictTargetRejectedInValidation 验证批次 1 创建 conflict 事实后，
+// 批次 2 尝试对其 confirm 或 supersede 会在批次校验阶段以 invalid_model_evidence 拦截，绝不到达发布阶段。
+func TestWikiMultiBatchConflictTargetRejectedInValidation(t *testing.T) {
+	for _, badOp := range []string{WikiFactOpConfirm, WikiFactOpSupersede} {
+		t.Run(badOp, func(t *testing.T) {
+			var batch2Calls atomic.Int32
+			var sawCorrectionPrompt atomic.Bool
+
+			s, kbID, _ := wikiFixture(t, func(req model.ChatCompletionRequest) (string, int) {
+				var payload struct {
+					Batch        int               `json:"batch"`
+					Sources      []wikiSourceInput `json:"sources"`
+					PreviousPlan model.WikiPlan    `json:"previousPlan"`
+				}
+				_ = json.Unmarshal([]byte(req.Messages[len(req.Messages)-1].Content), &payload)
+				src := payload.Sources[0]
+				if payload.Batch == 1 {
+					plan := model.WikiPlan{
+						Pages: []model.WikiPageChange{},
+						Facts: []model.WikiFactOperation{{
+							Op:            WikiFactOpConflict,
+							Key:           "f-b1-conflict",
+							Entity:        "退款规则",
+							Attribute:     "退款期限",
+							Statement:     "草案提出 30 天退款期限。",
+							EffectiveDate: "2026-01-01",
+							Reason:        "与既有口径存在矛盾",
+							SourceRefs:    []model.WikiSourceRef{{DocumentID: src.DocumentID, Checksum: src.Checksum, Quote: "草案提出30天退款期限"}},
+						}},
+					}
+					raw, _ := json.Marshal(plan)
+					return string(raw), 200
+				}
+				if batch2Calls.Add(1) >= 2 && strings.Contains(req.Messages[0].Content, "not active") {
+					sawCorrectionPrompt.Store(true)
+				}
+				op := model.WikiFactOperation{
+					Op:           badOp,
+					TargetFactID: "f-b1-conflict",
+					SourceRefs:   []model.WikiSourceRef{{DocumentID: src.DocumentID, Checksum: src.Checksum, Quote: "确认30天退款期限"}},
+				}
+				if badOp == WikiFactOpSupersede {
+					op.Entity = "退款规则"
+					op.Attribute = "退款期限"
+					op.Statement = "强行覆盖冲突事实。"
+					op.EffectiveDate = "2026-01-03"
+				}
+				plan := model.WikiPlan{
+					Pages: payload.PreviousPlan.Pages,
+					Facts: []model.WikiFactOperation{op},
+				}
+				raw, _ := json.Marshal(plan)
+				return string(raw), 200
+			})
+
+			docIDs := makeMultiBatchSourceDocs(t, s, kbID, [3]string{
+				"草案提出30天退款期限。",
+				"批次一补充说明。",
+				"确认30天退款期限。",
+			})
+
+			job, _, err := s.StartWikiJob(kbID, model.WikiJobRequest{Kind: "ingest", DocumentIDs: docIDs, RequestKey: "mb-conflict-guard-" + badOp})
+			if err != nil {
+				t.Fatal(err)
+			}
+			job = waitWikiJob(t, s, kbID, job.ID)
+			if job.Status != "failed" || !strings.Contains(job.Error, "not active") {
+				t.Fatalf("expected batch validation failure for %s on in-batch conflict, got %+v", badOp, job)
+			}
+			// invalid_model_evidence 触发最多 2 次纠错重试（总计 3 次调用），且不会进入 publish 阶段。
+			if batch2Calls.Load() != 3 || !sawCorrectionPrompt.Load() {
+				t.Fatalf("expected 3 batch-2 attempts with correction prompt, calls=%d sawPrompt=%v", batch2Calls.Load(), sawCorrectionPrompt.Load())
+			}
+			snap, err := s.WikiSnapshot(kbID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(snap.Wiki.Facts) != 0 || len(snap.Wiki.Issues) != 0 {
+				t.Fatalf("expected persisted KB untouched after batch validation failure, got facts=%d issues=%d", len(snap.Wiki.Facts), len(snap.Wiki.Issues))
+			}
+		})
+	}
+}
+
 // TestSelectWikiActiveFactsForBatchExcludesStaleAndMissingSource 验证编译提示仅纳入 usable（active 且 fresh）的原子事实，
 // 即使 stale 或 missing-source 事实仍处于 active 状态也必须被排除。
 func TestSelectWikiActiveFactsForBatchExcludesStaleAndMissingSource(t *testing.T) {
