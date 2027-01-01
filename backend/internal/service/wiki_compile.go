@@ -5,11 +5,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"ai-localbase/internal/model"
 	"ai-localbase/internal/util"
@@ -17,6 +20,13 @@ import (
 
 // wikiExtractSegmentRunes 缩小单次提取的输入，减少长文生成事实列表时超时的风险。
 const wikiExtractSegmentRunes = 4000
+
+const (
+	// wikiBatchRecallMaxQueries 限制单批混合检索的查询数，控制嵌入调用与检索延迟上界。
+	wikiBatchRecallMaxQueries = 4
+	// wikiBatchRecallMaxQueryRunes 限制单条召回查询的最大字符数，聚焦关键语义片段。
+	wikiBatchRecallMaxQueryRunes = 320
+)
 
 // wikiSourceSegment 将原文片段与持久缓存键绑定；文本按 Unicode 字符范围切分。
 type wikiSourceSegment struct {
@@ -268,22 +278,11 @@ func (s *AppService) compileWiki(job *model.WikiJob, config model.ChatModelConfi
 			}
 		}
 	}
-	// 目录保留全部页面身份，正文优先关联来源、目标页和现有混合检索命中。
+	// 目录保留全部页面身份，正文优先关联来源、目标页和各批基于正文的混合检索命中。
 	directory := []map[string]any{}
 	selected := map[string]bool{}
-	semanticFactRank := map[string]int{}
 	if job.TargetPageID != "" {
 		selected[job.TargetPageID] = true
-	}
-	queryNames := []string{}
-	seenQueryNames := map[string]bool{}
-	for _, src := range sources {
-		name := strings.TrimSpace(src.Name)
-		if name == "" || seenQueryNames[name] {
-			continue
-		}
-		seenQueryNames[name] = true
-		queryNames = append(queryNames, name)
 	}
 	for _, doc := range kb.Documents {
 		if doc.Wiki == nil {
@@ -301,33 +300,337 @@ func (s *AppService) compileWiki(job *model.WikiJob, config model.ChatModelConfi
 			}
 		}
 	}
-	if s.qdrant != nil && s.qdrant.IsEnabled() && len(queryNames) > 0 {
-		queryText := strings.Join(queryNames, " ")
-		hits, err := s.EvaluateRetrieve(model.ChatCompletionRequest{KnowledgeBaseID: kb.ID, RetrievalScope: RetrievalScopeWiki, Messages: []model.ChatMessage{{Role: "user", Content: queryText}}})
-		if err != nil {
-			return model.WikiPlan{}, fmt.Errorf("retrieve related wiki pages: %w", err)
+	return s.compileWikiBatches(job, config, kb, sources, directory, selected, nil)
+}
+
+var genericWikiSourceNameTokens = map[string]struct{}{
+	"note": {}, "notes": {}, "meeting": {}, "minutes": {}, "doc": {}, "docs": {},
+	"document": {}, "documents": {}, "file": {}, "files": {}, "draft": {}, "drafts": {},
+	"update": {}, "updates": {}, "summary": {}, "memo": {}, "memos": {}, "log": {},
+	"logs": {}, "record": {}, "records": {}, "report": {}, "reports": {}, "readme": {},
+	"untitled": {}, "temp": {}, "tmp": {}, "new": {}, "copy": {}, "final": {},
+	"test": {}, "misc": {}, "info": {}, "data": {}, "knowledge": {}, "design": {},
+	"spec": {}, "reference": {}, "process": {}, "changelog": {}, "weekly": {}, "daily": {},
+	"monthly": {}, "sync": {}, "review": {}, "wiki": {},
+	"笔记": {}, "会议": {}, "纪要": {}, "会议纪要": {}, "会议记录": {}, "记录": {},
+	"文档": {}, "资料": {}, "草稿": {}, "更新": {}, "变更": {}, "说明": {},
+	"备注": {}, "总结": {}, "摘要": {}, "临时": {}, "未命名": {}, "附件": {},
+	"正文": {}, "测试": {}, "日志": {}, "周报": {}, "日报": {}, "月报": {},
+}
+
+func isDateOrVersionToken(token string) bool {
+	if token == "" {
+		return true
+	}
+	trimmed := strings.TrimPrefix(strings.ToLower(token), "v")
+	if trimmed == "" {
+		return true
+	}
+	allDigitsOrDots := true
+	hasDigit := false
+	for _, r := range trimmed {
+		if unicode.IsDigit(r) {
+			hasDigit = true
+			continue
 		}
-		for _, hit := range hits {
-			for _, doc := range kb.Documents {
-				if hit.DocumentID == doc.ID && doc.Wiki != nil {
-					selected[doc.ID] = true
+		if r == '.' || r == '年' || r == '月' || r == '日' || r == 'q' {
+			continue
+		}
+		allDigitsOrDots = false
+		break
+	}
+	return hasDigit && allDigitsOrDots
+}
+
+// nonGenericWikiSourceName 去除扩展名、日期/版本片段与泛化文件名词，仅保留有区分度的主题名称。
+func nonGenericWikiSourceName(name string) string {
+	base := strings.TrimSpace(name)
+	if base == "" {
+		return ""
+	}
+	ext := filepath.Ext(base)
+	if ext != "" && len(ext) <= 8 {
+		base = strings.TrimSuffix(base, ext)
+	}
+	parts := strings.FieldsFunc(base, func(r rune) bool {
+		return unicode.IsSpace(r) || r == '-' || r == '_' || r == '.' || r == '/' || r == '\\' || r == '（' || r == '）' || r == '(' || r == ')' || r == '[' || r == ']' || r == '【' || r == '】'
+	})
+	meaningful := make([]string, 0, len(parts))
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part == "" || isDateOrVersionToken(part) {
+			continue
+		}
+		lower := strings.ToLower(part)
+		if _, generic := genericWikiSourceNameTokens[lower]; generic {
+			continue
+		}
+		if utf8.RuneCountInString(part) < 2 {
+			continue
+		}
+		meaningful = append(meaningful, part)
+	}
+	return strings.Join(meaningful, " ")
+}
+
+func normalizeRecallText(text string) string {
+	fields := strings.Fields(text)
+	return strings.Join(fields, " ")
+}
+
+func truncateRunes(text string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	runes := []rune(text)
+	if len(runes) <= limit {
+		return text
+	}
+	return strings.TrimSpace(string(runes[:limit]))
+}
+
+func sampleRecallCandidates(candidates []string, maxCount int) []string {
+	if len(candidates) <= maxCount {
+		return candidates
+	}
+	if maxCount <= 1 {
+		return candidates[:1]
+	}
+	sampled := make([]string, 0, maxCount)
+	lastIdx := len(candidates) - 1
+	for i := 0; i < maxCount; i++ {
+		idx := i * lastIdx / (maxCount - 1)
+		sampled = append(sampled, candidates[idx])
+	}
+	return sampled
+}
+
+func buildEvidenceRecallQueries(src wikiSourceInput) []string {
+	prefix := nonGenericWikiSourceName(src.Name)
+	snippets := make([]string, 0, len(src.Evidences))
+	for _, ev := range src.Evidences {
+		claim := normalizeRecallText(ev.Claim)
+		quote := normalizeRecallText(ev.Quote)
+		if claim == "" && quote == "" {
+			continue
+		}
+		entry := claim
+		if quote != "" && quote != claim && !strings.Contains(claim, quote) {
+			quotePart := truncateRunes(quote, 120)
+			if entry != "" {
+				entry += " " + quotePart
+			} else {
+				entry = quotePart
+			}
+		}
+		if entry != "" {
+			snippets = append(snippets, entry)
+		}
+	}
+	if len(snippets) == 0 {
+		return nil
+	}
+	queries := make([]string, 0, wikiBatchRecallMaxQueries)
+	var current strings.Builder
+	startQuery := func() {
+		current.Reset()
+		if prefix != "" {
+			current.WriteString(prefix)
+		}
+	}
+	startQuery()
+	for _, snippet := range snippets {
+		sep := ""
+		if current.Len() > 0 {
+			sep = " "
+		}
+		candidate := current.String() + sep + snippet
+		if current.Len() > len(prefix) && utf8.RuneCountInString(candidate) > wikiBatchRecallMaxQueryRunes {
+			queries = append(queries, truncateRunes(current.String(), wikiBatchRecallMaxQueryRunes))
+			startQuery()
+			if current.Len() > 0 {
+				current.WriteByte(' ')
+			}
+			current.WriteString(snippet)
+			continue
+		}
+		current.WriteString(sep)
+		current.WriteString(snippet)
+	}
+	if current.Len() > 0 && current.String() != prefix {
+		queries = append(queries, truncateRunes(current.String(), wikiBatchRecallMaxQueryRunes))
+	}
+	return queries
+}
+
+func buildShortDocRecallQueries(src wikiSourceInput) []string {
+	prefix := nonGenericWikiSourceName(src.Name)
+	lines := strings.Split(src.Content, "\n")
+	headings := make([]string, 0, 6)
+	type docSection struct {
+		heading string
+		body    string
+	}
+	sections := make([]docSection, 0, 8)
+	currentHeading := ""
+	var paraLines []string
+	flushPara := func() {
+		text := normalizeRecallText(strings.Join(paraLines, " "))
+		paraLines = paraLines[:0]
+		if text == "" {
+			return
+		}
+		sections = append(sections, docSection{heading: currentHeading, body: text})
+	}
+	for _, rawLine := range lines {
+		trimmed := strings.TrimSpace(rawLine)
+		if trimmed == "" {
+			flushPara()
+			continue
+		}
+		if strings.HasPrefix(trimmed, "#") {
+			flushPara()
+			heading := normalizeRecallText(strings.TrimLeft(trimmed, "#"))
+			if heading != "" {
+				currentHeading = heading
+				if len(headings) < 6 {
+					headings = append(headings, heading)
+				}
+			}
+			continue
+		}
+		paraLines = append(paraLines, trimmed)
+	}
+	flushPara()
+
+	queries := make([]string, 0, wikiBatchRecallMaxQueries)
+	// 首条查询组合非泛化标题、文档标题层级与开头上下文。
+	var leadParts []string
+	if prefix != "" {
+		leadParts = append(leadParts, prefix)
+	}
+	if len(headings) > 0 {
+		leadParts = append(leadParts, truncateRunes(strings.Join(headings, " "), 100))
+	}
+	if len(sections) > 0 {
+		leadParts = append(leadParts, sections[0].body)
+	}
+	if lead := normalizeRecallText(strings.Join(leadParts, " ")); lead != "" {
+		queries = append(queries, truncateRunes(lead, wikiBatchRecallMaxQueryRunes))
+	}
+
+	// 若短文包含多个段落，提取后续代表性正文段，避免遗漏后半段主题。
+	if len(sections) > 1 {
+		remaining := sections[1:]
+		for _, sec := range remaining {
+			var parts []string
+			if sec.heading != "" {
+				parts = append(parts, sec.heading)
+			} else if prefix != "" {
+				parts = append(parts, prefix)
+			}
+			parts = append(parts, sec.body)
+			if q := normalizeRecallText(strings.Join(parts, " ")); q != "" {
+				queries = append(queries, truncateRunes(q, wikiBatchRecallMaxQueryRunes))
+			}
+		}
+	}
+	return queries
+}
+
+// buildWikiBatchRecallQueries 基于当前批次的实际正文或已提取证据构建有界语义召回查询。
+func buildWikiBatchRecallQueries(batch []wikiSourceInput) []string {
+	if len(batch) == 0 {
+		return nil
+	}
+	candidates := make([]string, 0, wikiBatchRecallMaxQueries*2)
+	for _, src := range batch {
+		if len(src.Evidences) > 0 {
+			candidates = append(candidates, buildEvidenceRecallQueries(src)...)
+		} else if strings.TrimSpace(src.Content) != "" {
+			candidates = append(candidates, buildShortDocRecallQueries(src)...)
+		}
+	}
+	// 仅在批次正文与证据全部为空时退回非空资料名。
+	if len(candidates) == 0 {
+		for _, src := range batch {
+			if name := normalizeRecallText(src.Name); name != "" {
+				candidates = append(candidates, truncateRunes(name, wikiBatchRecallMaxQueryRunes))
+			}
+		}
+	}
+	deduped := make([]string, 0, len(candidates))
+	seen := make(map[string]struct{}, len(candidates))
+	for _, q := range candidates {
+		q = truncateRunes(normalizeRecallText(q), wikiBatchRecallMaxQueryRunes)
+		if q == "" {
+			continue
+		}
+		if _, exists := seen[q]; exists {
+			continue
+		}
+		seen[q] = struct{}{}
+		deduped = append(deduped, q)
+	}
+	return sampleRecallCandidates(deduped, wikiBatchRecallMaxQueries)
+}
+
+// retrieveWikiBatchRecall 按批次执行知识页与原子事实混合检索，并按最优排名合并多条查询命中。
+// Qdrant 未启用时直接返回空结果；事实检索异常时优雅降级为纯词面打分而不中断编译。
+func (s *AppService) retrieveWikiBatchRecall(kb model.KnowledgeBase, batch []wikiSourceInput) (map[string]int, map[string]int, error) {
+	wikiPageRank := map[string]int{}
+	factRank := map[string]int{}
+	if s == nil || s.qdrant == nil || !s.qdrant.IsEnabled() {
+		return wikiPageRank, factRank, nil
+	}
+	queries := buildWikiBatchRecallQueries(batch)
+	if len(queries) == 0 {
+		return wikiPageRank, factRank, nil
+	}
+	wikiDocIDs := make(map[string]bool)
+	for _, doc := range kb.Documents {
+		if doc.Wiki != nil {
+			wikiDocIDs[doc.ID] = true
+		}
+	}
+	for _, queryText := range queries {
+		hits, err := s.EvaluateRetrieve(model.ChatCompletionRequest{
+			KnowledgeBaseID: kb.ID,
+			RetrievalScope:  RetrievalScopeWiki,
+			Messages:        []model.ChatMessage{{Role: "user", Content: queryText}},
+		})
+		if err != nil {
+			return nil, nil, fmt.Errorf("retrieve related wiki pages: %w", err)
+		}
+		for rank, hit := range hits {
+			if wikiDocIDs[hit.DocumentID] {
+				if prev, exists := wikiPageRank[hit.DocumentID]; !exists || rank < prev {
+					wikiPageRank[hit.DocumentID] = rank
 				}
 			}
 		}
-		if s.hasIndexedWikiFacts(kb.ID) {
-			factHits, factErr := s.EvaluateRetrieve(model.ChatCompletionRequest{KnowledgeBaseID: kb.ID, RetrievalScope: RetrievalScopeFact, TopK: 24, Messages: []model.ChatMessage{{Role: "user", Content: queryText}}})
-			if factErr == nil {
-				for rank, hit := range factHits {
-					if hit.DocumentID != "" {
-						if _, exists := semanticFactRank[hit.DocumentID]; !exists {
-							semanticFactRank[hit.DocumentID] = rank
-						}
+	}
+	if s.hasIndexedWikiFacts(kb.ID) {
+		for _, queryText := range queries {
+			factHits, factErr := s.EvaluateRetrieve(model.ChatCompletionRequest{
+				KnowledgeBaseID: kb.ID,
+				RetrievalScope:  RetrievalScopeFact,
+				TopK:            24,
+				Messages:        []model.ChatMessage{{Role: "user", Content: queryText}},
+			})
+			if factErr != nil {
+				continue
+			}
+			for rank, hit := range factHits {
+				if hit.DocumentID != "" {
+					if prev, exists := factRank[hit.DocumentID]; !exists || rank < prev {
+						factRank[hit.DocumentID] = rank
 					}
 				}
 			}
 		}
 	}
-	return s.compileWikiBatches(job, config, kb, sources, directory, selected, semanticFactRank)
+	return wikiPageRank, factRank, nil
 }
 
 // validateWikiPlanSources 检查模型计划中的证据；发布时仍会在保存锁内再次核验。

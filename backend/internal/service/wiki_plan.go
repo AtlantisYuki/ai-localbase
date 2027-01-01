@@ -133,6 +133,28 @@ func (s *AppService) compileWikiBatches(job *model.WikiJob, config model.ChatMod
 				"effectiveDate": rule.EffectiveDate,
 			})
 		}
+		batchWikiRank, batchFactRank, err := s.retrieveWikiBatchRecall(kb, batch)
+		if err != nil {
+			return plan, err
+		}
+		batchSelected := make(map[string]bool, len(selected)+len(batchWikiRank))
+		for id, ok := range selected {
+			if ok {
+				batchSelected[id] = true
+			}
+		}
+		for id := range batchWikiRank {
+			batchSelected[id] = true
+		}
+		effectiveFactRank := make(map[string]int, len(semanticFactRank)+len(batchFactRank))
+		for id, rank := range semanticFactRank {
+			effectiveFactRank[id] = rank
+		}
+		for id, rank := range batchFactRank {
+			if prev, exists := effectiveFactRank[id]; !exists || rank < prev {
+				effectiveFactRank[id] = rank
+			}
+		}
 		payload := map[string]any{"sources": batch, "directory": directory, "relatedPages": pages, "activeFacts": []map[string]any{}, "explicitRules": explicitRules, "previousPlan": previous, "protectedPages": protected, "batch": batchIndex + 1, "batchCount": len(batches), "captureText": job.CaptureText, "targetPageId": job.TargetPageID}
 		batchDocIDs := make(map[string]bool, len(batch))
 		for _, src := range batch {
@@ -147,7 +169,7 @@ func (s *AppService) compileWikiBatches(job *model.WikiJob, config model.ChatMod
 			}
 			remaining := wikiPlanSoftPayloadRunes - utf8.RuneCount(baseEncoded)
 			budget := min(wikiActiveFactsBudgetRunes, remaining)
-			payload["activeFacts"] = selectWikiActiveFactsForBatch(workingKB, batch, batchDocIDs, read, selected, semanticFactRank, budget, wikiActiveFactsMaxCount)
+			payload["activeFacts"] = selectWikiActiveFactsForBatch(workingKB, batch, batchDocIDs, read, batchSelected, effectiveFactRank, budget, wikiActiveFactsMaxCount)
 			return nil
 		}
 		// loadBaseline 在发送前读完整正文；目录身份不能当作已读基线。
@@ -198,11 +220,11 @@ func (s *AppService) compileWikiBatches(job *model.WikiJob, config model.ChatMod
 				return plan, err
 			}
 		}
-		// 优先加载与本批来源直接共享血缘或标题命中的已有页，防止无关大页抢占容量把目标合并页挤进 protectedPages。
-		prioritized := make([]string, 0, len(selected))
-		secondary := make([]string, 0, len(selected))
+		// 优先加载与本批来源直接共享血缘或标题命中的已有页，其次按本批语义召回排名加载，防止无关大页抢占容量把目标合并页挤进 protectedPages。
+		prioritized := make([]string, 0, len(batchSelected))
+		secondary := make([]string, 0, len(batchSelected))
 		for _, doc := range kb.Documents {
-			if !selected[doc.ID] || read[doc.ID] || doc.Wiki == nil {
+			if !batchSelected[doc.ID] || read[doc.ID] || doc.Wiki == nil {
 				continue
 			}
 			direct := false
@@ -225,6 +247,19 @@ func (s *AppService) compileWikiBatches(job *model.WikiJob, config model.ChatMod
 			} else {
 				secondary = append(secondary, doc.ID)
 			}
+		}
+		if len(batchWikiRank) > 0 && len(secondary) > 1 {
+			sort.SliceStable(secondary, func(i, j int) bool {
+				ri, oki := batchWikiRank[secondary[i]]
+				rj, okj := batchWikiRank[secondary[j]]
+				if oki != okj {
+					return oki
+				}
+				if oki && ri != rj {
+					return ri < rj
+				}
+				return false
+			})
 		}
 		for _, id := range append(prioritized, secondary...) {
 			if err := loadBaseline(id); err != nil {
@@ -451,7 +486,9 @@ func selectWikiActiveFactsForBatch(kb model.KnowledgeBase, batch []wikiSourceInp
 		batchTextBuilder.WriteString(src.searchText())
 		batchTextBuilder.WriteByte('\n')
 	}
-	batchTextLower := strings.ToLower(batchTextBuilder.String())
+	batchText := batchTextBuilder.String()
+	batchTextLower := strings.ToLower(batchText)
+	batchTokens := buildWikiLexicalTokenSet(batchText)
 
 	type scoredFact struct {
 		fact  model.WikiFact
@@ -492,6 +529,12 @@ func selectWikiActiveFactsForBatch(kb model.KnowledgeBase, batch []wikiSourceInp
 		}
 		if lexicalHits > 0 {
 			score += 80 + lexicalHits*10
+		}
+		if len(batchTokens) > 0 {
+			tokenScore := scoreWikiFactTokenOverlap(fact, batchTokens)
+			if tokenScore > 0 {
+				score += tokenScore
+			}
 		}
 		candidates = append(candidates, scoredFact{fact: fact, score: score})
 	}
@@ -538,6 +581,70 @@ func selectWikiActiveFactsForBatch(kb model.KnowledgeBase, batch []wikiSourceInp
 		usedRunes += entryRunes
 	}
 	return picked
+}
+
+var wikiLexicalEnglishStopwords = map[string]struct{}{
+	"the": {}, "and": {}, "for": {}, "with": {}, "from": {}, "that": {}, "this": {},
+	"are": {}, "was": {}, "were": {}, "will": {}, "have": {}, "has": {}, "had": {},
+	"not": {}, "but": {}, "can": {}, "into": {}, "per": {}, "via": {}, "use": {},
+	"used": {}, "all": {}, "any": {}, "its": {}, "our": {}, "you": {}, "your": {},
+	"been": {}, "also": {}, "only": {}, "when": {}, "than": {}, "then": {}, "each": {},
+}
+
+// buildWikiLexicalTokenSet 复用稀疏分词器提取高区分度词元（中文 bigram 与英文/数字词），
+// 过滤单汉字与常见英文虚词，避免大批量无关事实因单字巧合获得虚假得分。
+func buildWikiLexicalTokenSet(text string) map[string]struct{} {
+	tokens := splitSparseTokens(text)
+	if len(tokens) == 0 {
+		return nil
+	}
+	set := make(map[string]struct{}, len(tokens))
+	for _, token := range tokens {
+		if isSingleCJKToken(token) || utf8.RuneCountInString(token) < 2 {
+			continue
+		}
+		if _, stop := wikiLexicalEnglishStopwords[token]; stop {
+			continue
+		}
+		set[token] = struct{}{}
+	}
+	return set
+}
+
+func countWikiFieldTokenOverlap(text string, batchTokens map[string]struct{}) int {
+	if strings.TrimSpace(text) == "" || len(batchTokens) == 0 {
+		return 0
+	}
+	tokens := splitSparseTokens(text)
+	if len(tokens) == 0 {
+		return 0
+	}
+	matched := make(map[string]struct{}, 8)
+	for _, token := range tokens {
+		if isSingleCJKToken(token) || utf8.RuneCountInString(token) < 2 {
+			continue
+		}
+		if _, ok := batchTokens[token]; ok {
+			matched[token] = struct{}{}
+		}
+	}
+	return len(matched)
+}
+
+// scoreWikiFactTokenOverlap 计算事实 Entity/Attribute/Statement 与当前批次正文的稀疏词元重合得分，
+// 使同义改写、泛化文件名或同任务前批未入向量库的事实仍能获得正分进入 activeFacts。
+func scoreWikiFactTokenOverlap(fact model.WikiFact, batchTokens map[string]struct{}) int {
+	if len(batchTokens) == 0 {
+		return 0
+	}
+	entityScore := min(countWikiFieldTokenOverlap(fact.Entity, batchTokens)*12, 36)
+	attrScore := min(countWikiFieldTokenOverlap(fact.Attribute, batchTokens)*10, 30)
+	stmtScore := min(countWikiFieldTokenOverlap(fact.Statement, batchTokens)*4, 24)
+	total := entityScore + attrScore + stmtScore
+	if total > 75 {
+		return 75
+	}
+	return total
 }
 
 // dedupeWikiSourceRefs 去除同一页面内完全重复的来源引文条目，防止重复引文无限滚雪球。
