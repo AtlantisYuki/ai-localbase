@@ -402,16 +402,135 @@ func TestDeleteDocumentCleansUpDependentWikiAndFactVectors(t *testing.T) {
 		t.Fatalf("DeleteDocument(src-b) with disabled qdrant failed: %v", err)
 	}
 	intents, _ := filepath.Glob(s.store.Path() + ".indexes/*.json")
-	if len(intents) != 2 {
-		t.Fatalf("expected 2 pending delete intents (wiki-b + fact-b) when qdrant disabled, got %d: %v", len(intents), intents)
+	if len(intents) != 3 {
+		t.Fatalf("expected 3 pending delete intents (src-b + wiki-b + fact-b) when qdrant disabled, got %d: %v", len(intents), intents)
 	}
 	s.qdrant = savedQdrant
 	s.recoverIndexGenerations()
 	if intents, _ := filepath.Glob(s.store.Path() + ".indexes/*.json"); len(intents) != 0 {
 		t.Fatalf("expected all intents cleaned after recovery, got %v", intents)
 	}
-	if len(mockQ.pointsForDoc("wiki-b")) != 0 || len(mockQ.pointsForDoc("fact-b")) != 0 {
-		t.Fatalf("expected wiki-b and fact-b points deleted by recovery")
+	if len(mockQ.pointsForDoc("src-b")) != 0 || len(mockQ.pointsForDoc("wiki-b")) != 0 || len(mockQ.pointsForDoc("fact-b")) != 0 {
+		t.Fatalf("expected src-b, wiki-b and fact-b points deleted by recovery")
+	}
+}
+
+// TestDeleteDocumentSaveFailureKeepsStateAndSkipsQdrantDelete 验证 DeleteDocument 状态保存失败时不删除 Qdrant 向量且保持内存文档完整。
+func TestDeleteDocumentSaveFailureKeepsStateAndSkipsQdrantDelete(t *testing.T) {
+	mockQ := newStatefulMockQdrant(t, 3)
+	embedSrv := newStaticEmbeddingServer(t, []float64{1, 0, 0})
+	s, kbID := newVectorTestService(t, mockQ, embedSrv.URL)
+
+	doc := s.AddDocument(kbID, model.Document{
+		ID:              "doc-keep",
+		KnowledgeBaseID: kbID,
+		Name:            "keep.md",
+		Kind:            "source",
+		Status:          "indexed",
+		IndexGeneration: "gen-keep-1",
+	})
+	mockQ.putPoint("pt-keep", map[string]any{
+		"document_id":      doc.ID,
+		"document_kind":    "source",
+		"index_generation": doc.IndexGeneration,
+		"text":             "keep me",
+	}, 0.9)
+
+	// 让 store.Save 必然失败。
+	blocker := filepath.Join(t.TempDir(), "blocked")
+	if err := os.WriteFile(blocker, []byte("file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s.store = NewAppStateStore(filepath.Join(blocker, "state.json"))
+
+	if _, err := s.DeleteDocument(kbID, doc.ID); err == nil {
+		t.Fatal("expected DeleteDocument to fail when store.Save fails")
+	}
+
+	mockQ.mu.Lock()
+	deleteCount := mockQ.deleteCount
+	mockQ.mu.Unlock()
+	if deleteCount != 0 {
+		t.Fatalf("expected Qdrant delete never to be called on save failure, got %d calls", deleteCount)
+	}
+	if got := len(mockQ.pointsForDoc(doc.ID)); got != 1 {
+		t.Fatalf("expected Qdrant points to remain intact, got %d", got)
+	}
+	stored, err := s.GetDocument(kbID, doc.ID)
+	if err != nil {
+		t.Fatalf("expected document to remain in memory after save failure: %v", err)
+	}
+	if stored.Status != "indexed" || stored.IndexGeneration != "gen-keep-1" {
+		t.Fatalf("expected intact document metadata, got %+v", stored)
+	}
+}
+
+// TestDeleteDocumentQdrantFailurePersistsDeleteIntent 验证状态落盘后 Qdrant 删除失败时写入 .indexes 待恢复意图，恢复后清理向量。
+func TestDeleteDocumentQdrantFailurePersistsDeleteIntent(t *testing.T) {
+	mockQ := newStatefulMockQdrant(t, 3)
+	embedSrv := newStaticEmbeddingServer(t, []float64{1, 0, 0})
+	s, kbID := newVectorTestService(t, mockQ, embedSrv.URL)
+
+	doc := s.AddDocument(kbID, model.Document{
+		ID:              "doc-deferred-del",
+		KnowledgeBaseID: kbID,
+		Name:            "deferred.md",
+		Kind:            "source",
+		Status:          "indexed",
+		IndexGeneration: "gen-del-1",
+	})
+	mockQ.putPoint("pt-del", map[string]any{
+		"document_id":      doc.ID,
+		"document_kind":    "source",
+		"index_generation": doc.IndexGeneration,
+		"text":             "to be deleted",
+	}, 0.9)
+
+	mockQ.mu.Lock()
+	mockQ.failDelete = true
+	mockQ.mu.Unlock()
+
+	removed, err := s.DeleteDocument(kbID, doc.ID)
+	if err != nil {
+		t.Fatalf("expected DeleteDocument to succeed after state commit even when Qdrant delete fails, got: %v", err)
+	}
+	if removed.ID != doc.ID {
+		t.Fatalf("expected removed document ID %q, got %q", doc.ID, removed.ID)
+	}
+	if _, err := s.GetDocument(kbID, doc.ID); err == nil {
+		t.Fatal("expected document to be removed from in-memory state")
+	}
+
+	intents, err := filepath.Glob(s.store.Path() + ".indexes/*.json")
+	if err != nil {
+		t.Fatalf("glob intents: %v", err)
+	}
+	if len(intents) != 1 {
+		t.Fatalf("expected 1 durable delete intent under .indexes, got %d: %v", len(intents), intents)
+	}
+	body, err := os.ReadFile(intents[0])
+	if err != nil {
+		t.Fatalf("read intent: %v", err)
+	}
+	var intent indexGenerationIntent
+	if err := json.Unmarshal(body, &intent); err != nil {
+		t.Fatalf("unmarshal intent: %v", err)
+	}
+	if !intent.DeleteAll || intent.DocumentID != doc.ID || intent.KnowledgeBaseID != kbID {
+		t.Fatalf("unexpected delete intent payload: %+v", intent)
+	}
+
+	// Qdrant 恢复后，recoverIndexGenerations 应完成清理并删除意图文件。
+	mockQ.mu.Lock()
+	mockQ.failDelete = false
+	mockQ.mu.Unlock()
+	s.recoverIndexGenerations()
+
+	if remaining, _ := filepath.Glob(s.store.Path() + ".indexes/*.json"); len(remaining) != 0 {
+		t.Fatalf("expected delete intent removed after recovery, got %v", remaining)
+	}
+	if got := len(mockQ.pointsForDoc(doc.ID)); got != 0 {
+		t.Fatalf("expected Qdrant points deleted after recovery, got %d", got)
 	}
 }
 

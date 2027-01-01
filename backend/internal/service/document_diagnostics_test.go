@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/xuri/excelize/v2"
+
 	"ai-localbase/internal/model"
 	"ai-localbase/internal/util"
 )
@@ -317,5 +319,68 @@ func TestReindexDocumentPersistsFailureEvidenceBeforeDeletingPoints(t *testing.T
 	}
 	if strings.TrimSpace(stored.IndexError) == "" {
 		t.Fatal("expected reindex failure evidence to be persisted")
+	}
+}
+
+func TestReindexDocumentPreservesBinaryFileSize(t *testing.T) {
+	service := NewAppService(nil, nil, nil, model.ServerConfig{UploadDir: t.TempDir()})
+	defer service.Close()
+	configureFixtureEmbedding(t, service)
+	service.qdrant = fixtureWritableQdrant(t, 768)
+	knowledgeBase := service.ListKnowledgeBases()[0]
+
+	xlsxPath := filepath.Join(t.TempDir(), "metrics.xlsx")
+	book := excelize.NewFile()
+	if err := book.SetCellValue("Sheet1", "A1", "部门"); err != nil {
+		t.Fatalf("set cell A1: %v", err)
+	}
+	if err := book.SetCellValue("Sheet1", "B1", "人数"); err != nil {
+		t.Fatalf("set cell B1: %v", err)
+	}
+	if err := book.SetCellValue("Sheet1", "A2", "研发"); err != nil {
+		t.Fatalf("set cell A2: %v", err)
+	}
+	if err := book.SetCellValue("Sheet1", "B2", 12); err != nil {
+		t.Fatalf("set cell B2: %v", err)
+	}
+	if err := book.SaveAs(xlsxPath); err != nil {
+		t.Fatalf("save xlsx: %v", err)
+	}
+	_ = book.Close()
+
+	info, err := os.Stat(xlsxPath)
+	if err != nil {
+		t.Fatalf("stat xlsx: %v", err)
+	}
+	extracted, err := util.ExtractDocumentText(xlsxPath)
+	if err != nil {
+		t.Fatalf("extract xlsx text: %v", err)
+	}
+	if info.Size() == int64(len([]byte(extracted))) {
+		t.Fatalf("test precondition failed: xlsx file size (%d) must differ from extracted text length (%d)", info.Size(), len([]byte(extracted)))
+	}
+
+	service.AddDocument(knowledgeBase.ID, model.Document{
+		ID:              "doc-reindex-xlsx",
+		KnowledgeBaseID: knowledgeBase.ID,
+		Name:            "metrics.xlsx",
+		Path:            xlsxPath,
+		Size:            info.Size(),
+		SizeLabel:       util.FormatFileSize(info.Size()),
+		Status:          "indexed",
+		ChunkCount:      1,
+		IndexedAt:       "2026-01-01T00:00:00Z",
+	})
+
+	indexed, err := service.ReindexDocument(knowledgeBase.ID, "doc-reindex-xlsx")
+	if err != nil {
+		t.Fatalf("reindex xlsx document: %v", err)
+	}
+	if indexed.Size != info.Size() {
+		t.Fatalf("expected document.Size=%d from os.Stat, got %d (extracted text len=%d)", info.Size(), indexed.Size, len([]byte(extracted)))
+	}
+	wantLabel := util.FormatFileSize(info.Size())
+	if indexed.SizeLabel != wantLabel {
+		t.Fatalf("expected document.SizeLabel=%q, got %q", wantLabel, indexed.SizeLabel)
 	}
 }
