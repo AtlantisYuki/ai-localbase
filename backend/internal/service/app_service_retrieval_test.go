@@ -354,11 +354,8 @@ func TestSelectWithRetrievalPolicyReservesPrimarySourceLineageQuota(t *testing.T
 				}
 			}
 		}
-		if topDistilledCount != 1 {
-			t.Fatalf("expected distilled cap of 1 for doc-top lineage (perDocumentLimit=2), got %d: %+v", topDistilledCount, selected)
-		}
-		if hasFact2 {
-			t.Fatalf("expected second fact sharing doc-top lineage to be skipped, got %+v", selected)
+		if topDistilledCount != 2 || !hasFact2 {
+			t.Fatalf("expected both distinct facts from doc-top to be kept, got %d: %+v", topDistilledCount, selected)
 		}
 		if topSourceCount != 1 {
 			t.Fatalf("expected at least 1 primary source chunk from doc-top in strict pass, got %d: %+v", topSourceCount, selected)
@@ -401,11 +398,8 @@ func TestSelectWithRetrievalPolicyReservesPrimarySourceLineageQuota(t *testing.T
 				}
 			}
 		}
-		if topDistilledCount != 1 {
-			t.Fatalf("expected at most 1 distilled item for doc-top lineage, got %d: %+v", topDistilledCount, selected)
-		}
-		if hasWikiTop {
-			t.Fatalf("expected wiki-top to be skipped when fact-top already consumed doc-top distilled cap, got %+v", selected)
+		if topDistilledCount != 2 || !hasWikiTop {
+			t.Fatalf("expected fact-top and wiki-top to both be kept, got %d: %+v", topDistilledCount, selected)
 		}
 		if !hasWikiOther {
 			t.Fatalf("expected wiki-other from distinct lineage to remain eligible, got %+v", selected)
@@ -450,8 +444,7 @@ func TestSelectWithRetrievalPolicyBackfillsUnusedSlotsBounded(t *testing.T) {
 	})
 
 	t.Run("prioritizes uncovered primary source documents during backfill", func(t *testing.T) {
-		// perDocumentLimit=1 时，fact-a 占用 doc-a 唯一血缘配额，严格阶段跳过 doc-a#0；
-		// 阶段 2b 回填检查 docSelected[doc-a]==0 < 1，将尚未入选一手原文的 doc-a#0 补回。
+		// perDocumentLimit=1 时，fact-a 已占用 doc-a 的血缘配额，但 doc-a 尚无原文入选，仍应保留 doc-a#0。
 		candidates := []RetrievedChunk{
 			{DocumentChunk: DocumentChunk{DocumentID: "fact-a", Kind: "fact", FactEntity: "部署规范", FactAttribute: "端口", SourceRefs: []model.WikiSourceRef{{DocumentID: "doc-a"}}, Text: "后端服务默认监听 8080 端口。"}, Score: 0.95},
 			{DocumentChunk: DocumentChunk{DocumentID: "doc-a", Kind: "source", Text: "部署规范原文：端口配置与健康检查路径。", Index: 0}, Score: 0.90},
