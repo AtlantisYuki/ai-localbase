@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"sync"
@@ -19,6 +17,7 @@ import (
 const (
 	indexTargetDocument = "document"
 	indexTargetFact     = "fact"
+	indexCleanupTimeout = 30 * time.Second
 )
 
 // indexGenerationIntent 在写入向量之前落盘，重启后据已发布指针决定清理方向。
@@ -56,11 +55,17 @@ func (s *AppService) AppendDocumentContent(kbID, docID, addition string) (model.
 	if err != nil {
 		return model.Document{}, err
 	}
-	body, err := os.ReadFile(document.Path)
+	if document.Wiki != nil {
+		return model.Document{}, &WikiError{409, "wiki_revision_required", "wiki pages must be changed through a versioned compilation"}
+	}
+	if err := validateDocumentTextEditable(document); err != nil {
+		return model.Document{}, err
+	}
+	body, err := util.ReadTextFileAsUTF8(document.Path)
 	if err != nil {
 		return model.Document{}, fmt.Errorf("read document for append: %w", err)
 	}
-	return s.rewriteDocumentContent(kbID, docID, string(body)+addition)
+	return s.rewriteDocumentContent(kbID, docID, body+addition)
 }
 
 // writeDurableJSON 原子保存恢复记录；文件同步失败不能视为已登记。
@@ -248,10 +253,10 @@ func (s *AppService) cleanupIndexGeneration(intent indexGenerationIntent) error 
 				map[string]any{"key": "index_generation", "match": map[string]any{"value": currentGen}},
 			}
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_, err := s.qdrant.doJSON(ctx, http.MethodPost, "/collections/"+url.PathEscape(s.qdrant.CollectionName(intent.KnowledgeBaseID))+"/points/delete?wait=true", map[string]any{"filter": filter})
+		ctx, cancel := context.WithTimeout(context.Background(), indexCleanupTimeout)
+		err := s.qdrant.DeletePointsByFilter(ctx, intent.KnowledgeBaseID, filter)
 		cancel()
-		if err != nil && !isQdrantNotFound(err) {
+		if err != nil {
 			return err
 		}
 		return nil
@@ -276,10 +281,10 @@ func (s *AppService) cleanupIndexGeneration(intent indexGenerationIntent) error 
 		return fmt.Errorf("index cleanup deferred: qdrant is disabled")
 	}
 	for _, generation := range pending {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_, err := s.qdrant.doJSON(ctx, http.MethodPost, "/collections/"+url.PathEscape(s.qdrant.CollectionName(intent.KnowledgeBaseID))+"/points/delete?wait=true", map[string]any{"filter": generationFilter(intent.DocumentID, generation)})
+		ctx, cancel := context.WithTimeout(context.Background(), indexCleanupTimeout)
+		err := s.qdrant.DeletePointsByFilter(ctx, intent.KnowledgeBaseID, generationFilter(intent.DocumentID, generation))
 		cancel()
-		if err != nil && !isQdrantNotFound(err) {
+		if err != nil {
 			return err
 		}
 	}

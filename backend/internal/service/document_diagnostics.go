@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -173,8 +174,15 @@ func (s *AppService) ReindexDocument(knowledgeBaseID, documentID string) (model.
 		return model.Document{}, err
 	}
 	document.MarkdownPath = markdownPath
-	document.Size = int64(len([]byte(content)))
-	document.SizeLabel = util.FormatFileSize(document.Size)
+	info, err := os.Stat(document.Path)
+	if err != nil {
+		if persistErr := s.persistReindexError(document, err, false); persistErr != nil {
+			return model.Document{}, fmt.Errorf("stat document: %w; persist reindex error: %v", err, persistErr)
+		}
+		return model.Document{}, fmt.Errorf("stat document: %w", err)
+	}
+	document.Size = info.Size()
+	document.SizeLabel = util.FormatFileSize(info.Size())
 
 	document.Status = "processing"
 	document.IndexError = ""

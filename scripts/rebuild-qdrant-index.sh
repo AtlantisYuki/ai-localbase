@@ -12,6 +12,7 @@ usage() {
   --kb-id <id>            默认 kb-0
   --kb-name <name>        默认 初始知识库
   --include-archives      同时导入 uploads/md 下的归档文件；默认不导入
+  --discover-unregistered 状态文件丢失时，按 uploads 目录找回未登记的资料；默认只重建已登记资料
   --help                  显示帮助
 
 示例:
@@ -49,6 +50,7 @@ ACCESS_TOKEN=""
 KB_ID="${KB_ID:-kb-0}"
 KB_NAME="${KB_NAME:-初始知识库}"
 INCLUDE_ARCHIVES="${INCLUDE_ARCHIVES:-false}"
+DISCOVER_UNREGISTERED="${DISCOVER_UNREGISTERED:-false}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -70,6 +72,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --include-archives)
       INCLUDE_ARCHIVES="true"
+      shift
+      ;;
+    --discover-unregistered)
+      DISCOVER_UNREGISTERED="true"
       shift
       ;;
     --help|-h)
@@ -104,7 +110,8 @@ REQUEST_BODY=$(cat <<JSON
   "confirm": true,
   "knowledgeBaseId": "${KB_ID}",
   "knowledgeBaseName": "${KB_NAME}",
-  "includeArchives": ${INCLUDE_ARCHIVES}
+  "includeArchives": ${INCLUDE_ARCHIVES},
+  "discoverUnregistered": ${DISCOVER_UNREGISTERED}
 }
 JSON
 )
@@ -118,6 +125,7 @@ echo "== Qdrant 索引重建 ==" >&2
 echo "后端接口: ${REQUEST_URL}" >&2
 echo "目标知识库: ${KB_ID} (${KB_NAME})" >&2
 echo "导入归档文件: ${INCLUDE_ARCHIVES}" >&2
+echo "找回未登记资料: ${DISCOVER_UNREGISTERED}" >&2
 if [[ -n "${ACCESS_TOKEN}" ]]; then
   echo "访问令牌: 已提供" >&2
 else

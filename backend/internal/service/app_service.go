@@ -887,7 +887,127 @@ func (s *AppService) DeleteKnowledgeBase(id string) (int, error) {
 		return remaining, err
 	}
 
+	if err := s.removeKnowledgeBaseFiles(id, removedKnowledgeBase); err != nil {
+		return remaining, err
+	}
+
 	return remaining, nil
+}
+
+// isPathWithinDir 验证目标路径严格位于指定根目录之内，防止路径穿越或误删根目录外的文件。
+func isPathWithinDir(root, target string) bool {
+	trimmedRoot := strings.TrimSpace(root)
+	trimmedTarget := strings.TrimSpace(target)
+	if trimmedRoot == "" || trimmedTarget == "" {
+		return false
+	}
+	absRoot, err := filepath.Abs(filepath.Clean(trimmedRoot))
+	if err != nil {
+		return false
+	}
+	absTarget, err := filepath.Abs(filepath.Clean(trimmedTarget))
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(absRoot, absTarget)
+	if err != nil {
+		return false
+	}
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	return true
+}
+
+// isSafeKnowledgeBaseCleanupDir 确保仅删除知识库专属子目录，绝不误删 uploads 根或其共享的 md/wiki 顶层目录。
+func isSafeKnowledgeBaseCleanupDir(uploadRoot, target string) bool {
+	if !isPathWithinDir(uploadRoot, target) {
+		return false
+	}
+	absRoot, err := filepath.Abs(filepath.Clean(uploadRoot))
+	if err != nil {
+		return false
+	}
+	absTarget, err := filepath.Abs(filepath.Clean(target))
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(absRoot, absTarget)
+	if err != nil {
+		return false
+	}
+	switch filepath.ToSlash(rel) {
+	case ".", "md", "wiki":
+		return false
+	default:
+		return true
+	}
+}
+
+// removeKnowledgeBaseFiles 清理知识库对应的上传目录、Markdown 归档目录、Wiki 目录及已登记文档文件。
+func (s *AppService) removeKnowledgeBaseFiles(id string, kb model.KnowledgeBase) error {
+	uploadRoot := strings.TrimSpace(s.serverConfig.UploadDir)
+	if uploadRoot == "" {
+		return nil
+	}
+
+	dirCandidates := []string{
+		util.KnowledgeBaseUploadDir(uploadRoot, id),
+		filepath.Join(uploadRoot, id),
+		filepath.Join(uploadRoot, "md", id),
+		filepath.Join(uploadRoot, "md", util.SanitizeFilename(id)),
+		filepath.Join(uploadRoot, "wiki", id),
+		filepath.Join(uploadRoot, "wiki", util.SanitizeFilename(id)),
+	}
+	seenDirs := map[string]struct{}{}
+	var firstErr error
+	for _, dir := range dirCandidates {
+		cleaned := filepath.Clean(dir)
+		if _, exists := seenDirs[cleaned]; exists {
+			continue
+		}
+		seenDirs[cleaned] = struct{}{}
+		if !isSafeKnowledgeBaseCleanupDir(uploadRoot, cleaned) {
+			continue
+		}
+		if err := os.RemoveAll(cleaned); err != nil && !os.IsNotExist(err) && firstErr == nil {
+			firstErr = err
+		}
+	}
+
+	seenFiles := map[string]struct{}{}
+	removeTrackedFile := func(path string) {
+		trimmed := strings.TrimSpace(path)
+		if trimmed == "" {
+			return
+		}
+		cleaned := filepath.Clean(trimmed)
+		if _, exists := seenFiles[cleaned]; exists {
+			return
+		}
+		seenFiles[cleaned] = struct{}{}
+		if !isPathWithinDir(uploadRoot, cleaned) {
+			return
+		}
+		if err := os.Remove(cleaned); err != nil && !os.IsNotExist(err) && firstErr == nil {
+			firstErr = err
+		}
+	}
+
+	for _, doc := range kb.Documents {
+		removeTrackedFile(doc.Path)
+		removeTrackedFile(doc.MarkdownPath)
+		for _, version := range doc.SourceRevisions {
+			removeTrackedFile(version.SnapshotPath)
+		}
+		if doc.Wiki != nil {
+			for _, version := range doc.Wiki.History {
+				removeTrackedFile(version.Path)
+			}
+		}
+	}
+
+	return firstErr
 }
 
 func (s *AppService) GetKnowledgeBaseDocuments(id string) ([]model.Document, error) {
@@ -1034,10 +1154,6 @@ func (s *AppService) indexDocument(document model.Document, logContext operation
 		return model.Document{}, indexErr
 	}
 	document.ContentChecksum = hashDocumentContent(content)
-	document, err = s.snapshotWikiSource(document, content)
-	if err != nil {
-		return model.Document{}, fmt.Errorf("snapshot wiki source: %w", err)
-	}
 	if existing, duplicated := s.findDuplicateDocument(document.KnowledgeBaseID, document.ContentChecksum, document.ID); duplicated {
 		indexErr := &DuplicateDocumentError{Existing: existing}
 		document.IndexErrorCode = indexErrorDuplicate
@@ -1048,19 +1164,33 @@ func (s *AppService) indexDocument(document model.Document, logContext operation
 		return model.Document{}, indexErr
 	}
 
+	indexSucceeded := false
+	createdSnapshotPath := ""
+	markdownPath := ""
+	defer func() {
+		if !indexSucceeded {
+			if markdownPath != "" {
+				_ = os.Remove(markdownPath)
+			}
+			if createdSnapshotPath != "" {
+				_ = os.Remove(createdSnapshotPath)
+				_ = os.Remove(filepath.Dir(createdSnapshotPath))
+			}
+		}
+	}()
+
+	document, createdSnapshotPath, err = s.snapshotWikiSourceTracked(document, content)
+	if err != nil {
+		return model.Document{}, fmt.Errorf("snapshot wiki source: %w", err)
+	}
+
 	stage = "write_markdown_archive"
-	markdownPath, err := s.writeMarkdownArchive(document, content)
+	markdownPath, err = s.writeMarkdownArchive(document, content)
 	if err != nil {
 		s.recordIndexDocumentLog(document, logContext, model.OperationStatusFailed, stage, "", startedAt, err, nil)
 		return model.Document{}, err
 	}
 	document.MarkdownPath = markdownPath
-	indexSucceeded := false
-	defer func() {
-		if !indexSucceeded {
-			_ = os.Remove(markdownPath)
-		}
-	}()
 
 	chunks := s.rag.BuildDocumentChunks(document, content)
 	if len(chunks) == 0 {
@@ -1201,6 +1331,14 @@ func (s *AppService) RewriteDocumentContent(knowledgeBaseID, documentID, content
 	return s.rewriteDocumentContent(knowledgeBaseID, documentID, content)
 }
 
+func validateDocumentTextEditable(document model.Document) error {
+	target := strings.TrimSpace(document.Path)
+	if target == "" {
+		target = strings.TrimSpace(document.Name)
+	}
+	return util.ValidateTextEditableDocumentPath(target)
+}
+
 // rewriteDocumentContent 由持有文档锁的覆盖或追加入口调用，保证正文读取到发布处于同一操作中。
 func (s *AppService) rewriteDocumentContent(knowledgeBaseID, documentID, content string) (model.Document, error) {
 	document, err := s.GetDocument(knowledgeBaseID, documentID)
@@ -1209,6 +1347,18 @@ func (s *AppService) rewriteDocumentContent(knowledgeBaseID, documentID, content
 	}
 	if document.Wiki != nil {
 		return model.Document{}, &WikiError{409, "wiki_revision_required", "wiki pages must be changed through a versioned compilation"}
+	}
+	if err := validateDocumentTextEditable(document); err != nil {
+		return model.Document{}, err
+	}
+	// 先在内存中校验并提取规范正文、检查重复，再写入磁盘或记录 Wiki 来源变更。
+	extracted, err := util.ExtractTextEditableDocumentContent(document.Path, content)
+	if err != nil {
+		return model.Document{}, err
+	}
+	checksum := hashDocumentContent(extracted)
+	if existing, duplicated := s.findDuplicateDocument(document.KnowledgeBaseID, checksum, document.ID); duplicated {
+		return model.Document{}, &DuplicateDocumentError{Existing: existing}
 	}
 	// 覆盖前保留旧来源版本；新正文写入后立即使依赖页失效。
 	oldContent, err := util.ExtractDocumentText(document.Path)
@@ -1222,11 +1372,7 @@ func (s *AppService) rewriteDocumentContent(knowledgeBaseID, documentID, content
 	if err := os.WriteFile(document.Path, []byte(content), 0o644); err != nil {
 		return model.Document{}, fmt.Errorf("rewrite document file: %w", err)
 	}
-	extracted, err := util.ExtractDocumentText(document.Path)
-	if err != nil {
-		return model.Document{}, err
-	}
-	document.ContentChecksum = hashDocumentContent(extracted)
+	document.ContentChecksum = checksum
 	document, err = s.snapshotWikiSource(document, extracted)
 	if err != nil {
 		return model.Document{}, err
@@ -1237,9 +1383,9 @@ func (s *AppService) rewriteDocumentContent(knowledgeBaseID, documentID, content
 	// 正文已更新，后续失败必须标记新内容尚不可检索，并保留正文供用户重建。
 	document.Size = int64(len([]byte(content)))
 	document.SizeLabel = util.FormatFileSize(document.Size)
-	document.ContentPreview = util.BuildContentPreviewFromText(content)
+	document.ContentPreview = util.BuildContentPreviewFromText(extracted)
 
-	markdownPath, err := s.writeMarkdownArchive(document, content)
+	markdownPath, err := s.writeMarkdownArchive(document, extracted)
 	if err != nil {
 		if persistErr := s.persistReindexError(document, err, true); persistErr != nil {
 			return model.Document{}, fmt.Errorf("%w; persist rewrite error: %v", err, persistErr)
@@ -1251,7 +1397,7 @@ func (s *AppService) rewriteDocumentContent(knowledgeBaseID, documentID, content
 	document.Status = "processing"
 
 	// 与手动重建共用失败状态契约，避免 MCP 更新失败后仍显示旧的 indexed 元数据。
-	indexed, err := s.reindexExistingDocument(document, content)
+	indexed, err := s.reindexExistingDocument(document, extracted)
 	if err != nil {
 		if persistErr := s.persistReindexError(document, err, true); persistErr != nil {
 			return model.Document{}, fmt.Errorf("%w; persist rewrite error: %v", err, persistErr)
@@ -1303,49 +1449,38 @@ func (s *AppService) ReplaceDocument(knowledgeBaseID string, document model.Docu
 func (s *AppService) DeleteDocument(knowledgeBaseID, documentID string) (model.Document, error) {
 	unlock := s.lockDocument(knowledgeBaseID, documentID)
 	defer unlock()
+
+	var removedDocument model.Document
+	var invalidated []invalidatedVectorTarget
+
+	s.stateSaveMu.Lock()
 	s.state.Mu.Lock()
-	kb, ok := s.state.KnowledgeBases[knowledgeBaseID]
-	if !ok {
+	if _, ok := s.state.KnowledgeBases[knowledgeBaseID]; !ok {
 		s.state.Mu.Unlock()
+		s.stateSaveMu.Unlock()
 		return model.Document{}, fmt.Errorf("knowledge base not found")
 	}
 
-	// 先确认目标存在；外部向量删除期间不能持有应用状态锁。
+	candidate := cloneKnowledgeBases(s.state.KnowledgeBases)
+	kb := candidate[knowledgeBaseID]
+
 	removed := false
-	var removedDocument model.Document
+	filtered := make([]model.Document, 0, len(kb.Documents))
 	for _, document := range kb.Documents {
 		if document.ID == documentID {
 			removed = true
 			removedDocument = document
-			break
+			continue
 		}
+		filtered = append(filtered, document)
 	}
-
 	if !removed {
 		s.state.Mu.Unlock()
+		s.stateSaveMu.Unlock()
 		return model.Document{}, fmt.Errorf("document not found")
 	}
-	s.state.Mu.Unlock()
-
-	if err := s.deleteDocumentChunks(knowledgeBaseID, documentID); err != nil {
-		return model.Document{}, err
-	}
-
-	s.state.Mu.Lock()
-	// 网络返回后重新读取并过滤最新列表，保留期间发生的新增、更新和其他删除。
-	kb, ok = s.state.KnowledgeBases[knowledgeBaseID]
-	if !ok {
-		s.state.Mu.Unlock()
-		return removedDocument, nil
-	}
-	filtered := make([]model.Document, 0, len(kb.Documents))
-	for _, document := range kb.Documents {
-		if document.ID != documentID {
-			filtered = append(filtered, document)
-		}
-	}
 	kb.Documents = filtered
-	var invalidated []invalidatedVectorTarget
+
 	// 原始资料删除后，旧知识页和缓存不得继续被当作有效证据。
 	if kb.Wiki != nil {
 		delete(kb.Wiki.PendingSources, documentID)
@@ -1366,43 +1501,71 @@ func (s *AppService) DeleteDocument(knowledgeBaseID, documentID string) (model.D
 				}
 			}
 		}
+		survivingSources := make(map[string]bool, len(kb.Documents))
+		for _, doc := range kb.Documents {
+			if doc.Wiki == nil {
+				survivingSources[doc.ID] = true
+			}
+		}
+		now := util.NowRFC3339()
 		for i := range kb.Wiki.Facts {
+			referenced := false
+			hasSurvivingSource := false
 			for _, ref := range kb.Wiki.Facts[i].SourceRefs {
 				if ref.DocumentID == documentID {
-					kb.Wiki.Facts[i].Freshness = "missing-source"
-					invalidated = append(invalidated, invalidatedVectorTarget{
-						TargetKind: indexTargetFact,
-						DocumentID: kb.Wiki.Facts[i].ID,
-						Previous:   kb.Wiki.Facts[i].IndexGeneration,
-					})
-					kb.Wiki.Facts[i].IndexGeneration = ""
-					break
+					referenced = true
 				}
+				if survivingSources[ref.DocumentID] {
+					hasSurvivingSource = true
+				}
+			}
+			if !referenced {
+				continue
+			}
+			kb.Wiki.Facts[i].Freshness = "missing-source"
+			invalidated = append(invalidated, invalidatedVectorTarget{
+				TargetKind: indexTargetFact,
+				DocumentID: kb.Wiki.Facts[i].ID,
+				Previous:   kb.Wiki.Facts[i].IndexGeneration,
+			})
+			kb.Wiki.Facts[i].IndexGeneration = ""
+			if !hasSurvivingSource && kb.Wiki.Facts[i].Status != WikiFactStatusArchived {
+				kb.Wiki.Facts[i].Status = WikiFactStatusArchived
+				kb.Wiki.Facts[i].ResolutionNote = fmt.Sprintf("原始来源文档已全部删除（最后删除：%s），事实自动归档", documentID)
+				kb.Wiki.Facts[i].UpdatedAt = now
 			}
 		}
 		pruneOrphanWikiIssues(&kb)
 	}
-	s.state.KnowledgeBases[knowledgeBaseID] = kb
-	s.state.Mu.Unlock()
+	candidate[knowledgeBaseID] = kb
 
-	if err := s.saveState(); err != nil {
-		s.state.Mu.Lock()
-		// 保存失败只恢复本次目标，不用旧快照覆盖其他请求的文档，也不复活已删除的知识库。
-		if currentKB, exists := s.state.KnowledgeBases[knowledgeBaseID]; exists {
-			restored := false
-			for _, document := range currentKB.Documents {
-				if document.ID == documentID {
-					restored = true
-					break
-				}
-			}
-			if !restored {
-				currentKB.Documents = append(currentKB.Documents, removedDocument)
-				s.state.KnowledgeBases[knowledgeBaseID] = currentKB
-			}
+	if s.store != nil {
+		if err := s.store.Save(persistentAppState{
+			Config:         s.state.Config,
+			KnowledgeBases: candidate,
+		}); err != nil {
+			s.state.Mu.Unlock()
+			s.stateSaveMu.Unlock()
+			return model.Document{}, err
 		}
-		s.state.Mu.Unlock()
-		return model.Document{}, err
+	}
+	s.state.KnowledgeBases = candidate
+	s.retrievalRevision.Add(1)
+	s.state.Mu.Unlock()
+	s.stateSaveMu.Unlock()
+
+	deleteIntent := indexGenerationIntent{
+		KnowledgeBaseID: knowledgeBaseID,
+		DocumentID:      documentID,
+		TargetKind:      indexTargetDocument,
+		Previous:        removedDocument.IndexGeneration,
+		DeleteAll:       true,
+	}
+	if s.qdrant == nil || !s.qdrant.IsEnabled() {
+		s.persistDeleteIntent(deleteIntent)
+	} else if err := s.deleteDocumentChunks(knowledgeBaseID, documentID); err != nil {
+		log.Printf("delete document vectors pending for %s: %v", documentID, err)
+		s.persistDeleteIntent(deleteIntent)
 	}
 	s.cleanupInvalidatedVectors(knowledgeBaseID, invalidated)
 	return removedDocument, nil
@@ -2941,6 +3104,17 @@ func selectWithRetrievalPolicy(candidates []RetrievedChunk, finalTopK, perDocume
 	docSelected := make(map[string]int)
 	lineageSelected := make(map[string]int)
 	wikiLineageCovered := make(map[string]bool)
+	exceedsLineageLimit := func(chunk RetrievedChunk) bool {
+		if perDocumentLimit <= 0 {
+			return false
+		}
+		for _, key := range chunkLineageKeys(chunk) {
+			if lineageSelected[key] >= perDocumentLimit {
+				return true
+			}
+		}
+		return false
+	}
 
 	// 阶段 1a（存在 L2 原子事实时）：优先选入高相关活跃原子事实，并保证不挤占超过半数原文槽位。
 	distilledBudget := finalTopK
@@ -3038,6 +3212,7 @@ func selectWithRetrievalPolicy(candidates []RetrievedChunk, finalTopK, perDocume
 	}
 
 	// 阶段 2：用一手原文填满剩余槽位，并与阶段 1 选中的 Fact/Wiki 共享来源血缘配额。
+	// 尚无原文入选的文档不受血缘配额限制：同源事实不必减少，也不会挤掉该文档的首段原文。
 	for len(selected) < finalTopK && len(sourcePool) > 0 {
 		bestIndex := -1
 		bestScore := math.Inf(-1)
@@ -3046,14 +3221,35 @@ func selectWithRetrievalPolicy(candidates []RetrievedChunk, finalTopK, perDocume
 			if perDocumentLimit > 0 && docSelected[candidate.DocumentID] >= perDocumentLimit {
 				continue
 			}
-			blocked := false
-			for _, key := range chunkLineageKeys(candidate) {
-				if perDocumentLimit > 0 && lineageSelected[key] >= perDocumentLimit {
-					blocked = true
-					break
-				}
+			if docSelected[candidate.DocumentID] > 0 && exceedsLineageLimit(candidate) {
+				continue
 			}
-			if blocked {
+			noveltyPenalty := maxTextSimilarity(candidate.Text, selected)
+			mmrScore := mmrLambda*candidate.Score - (1-mmrLambda)*noveltyPenalty
+			if mmrScore > bestScore {
+				bestScore = mmrScore
+				bestIndex = i
+			}
+		}
+		if bestIndex < 0 {
+			break
+		}
+		picked := sourcePool[bestIndex]
+		selected = append(selected, picked)
+		docSelected[picked.DocumentID]++
+		for _, key := range chunkLineageKeys(picked) {
+			lineageSelected[key]++
+		}
+		sourcePool = append(sourcePool[:bestIndex], sourcePool[bestIndex+1:]...)
+	}
+
+	// 阶段 2b（有界回填）：血缘过滤后仍有空闲槽位时，按 MMR 补足剩余一手原文，单文档不超过 perDocumentLimit。
+	for len(selected) < finalTopK && len(sourcePool) > 0 {
+		bestIndex := -1
+		bestScore := math.Inf(-1)
+		for i := range sourcePool {
+			candidate := sourcePool[i]
+			if perDocumentLimit > 0 && docSelected[candidate.DocumentID] >= perDocumentLimit {
 				continue
 			}
 			noveltyPenalty := maxTextSimilarity(candidate.Text, selected)

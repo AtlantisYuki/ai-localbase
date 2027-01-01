@@ -474,3 +474,231 @@ func TestAssessCitationSupportKeepsStrictCompletenessCheck(t *testing.T) {
 		t.Fatalf("expected malformed sources to be rejected strictly, got %+v", report)
 	}
 }
+
+func TestAssessCitationSupportOrderedListsAndLeadingNumericFacts(t *testing.T) {
+	sources := []map[string]string{{
+		"knowledgeBaseId": "kb-1",
+		"documentId":      "doc-release",
+		"documentName":    "发布说明.md",
+		"chunkId":         "chunk-release",
+		"evidenceId":      "ev-release",
+		"snippet":         "系统支持离线导入。\n系统支持增量同步。\n系统支持权限隔离。\n2026 年发布新版本，核心可用性目标为 99.95%，圆周率示例值为 3.14。",
+	}}
+
+	orderedAnswer := "1. 系统支持离线导入。\n2) 系统支持增量同步。\n3、系统支持权限隔离。"
+	report := AssessCitationSupport(
+		"系统支持哪些能力？",
+		orderedAnswer,
+		sources,
+		"kb-1",
+		"",
+	)
+	if report.Status != "supported" || report.ClaimCount != 3 || report.SupportedClaimCount != 3 || report.Coverage != 1 {
+		t.Fatalf("expected ordered list claims to be fully supported, got %+v", report)
+	}
+	if len(report.SupportedSources) != 1 || report.SupportedSources[0]["documentId"] != "doc-release" {
+		t.Fatalf("expected supporting source to be retained, got %#v", report.SupportedSources)
+	}
+
+	// Genuine leading numeric facts must remain intact rather than being stripped as list markers.
+	leadingNumericAnswer := "2026 年发布新版本。\n99.95% 是核心可用性目标。\n3.14 是圆周率示例值。"
+	leadingReport := AssessCitationSupport(
+		"发布说明中的关键数字是什么？",
+		leadingNumericAnswer,
+		sources,
+		"kb-1",
+		"",
+	)
+	if leadingReport.Status != "supported" || leadingReport.ClaimCount != 3 || leadingReport.SupportedClaimCount != 3 {
+		t.Fatalf("expected leading numeric facts to remain supported, got %+v", leadingReport)
+	}
+
+	// Conflicting leading numeric facts must still be detected as numeric conflicts.
+	leadingConflict := AssessCitationSupport(
+		"发布说明中的关键数字是什么？",
+		"2027 年发布新版本。\n99.90% 是核心可用性目标。\n3.15 是圆周率示例值。",
+		sources,
+		"kb-1",
+		"",
+	)
+	if leadingConflict.Status != "unsupported" || leadingConflict.SupportedClaimCount != 0 || len(leadingConflict.SupportedSources) != 0 {
+		t.Fatalf("expected conflicting leading numeric facts to be rejected, got %+v", leadingConflict)
+	}
+}
+
+func TestCitationAnchorsTrimsTrailingPunctuationAndPreservesInternal(t *testing.T) {
+	got := citationAnchors("1. 2: 3- 4/ 发布于 2026. 完成率 100%: 可用性 99.95%，日期 2026-01-01，时间 12:30.")
+	want := []string{"2026", "100%", "99.95%", "2026-01-01", "12:30"}
+	if len(got) != len(want) {
+		t.Fatalf("citationAnchors() = %#v, want %#v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("citationAnchors()[%d] = %q, want %q (full=%#v)", i, got[i], want[i], got)
+		}
+	}
+
+	sources := []map[string]string{{
+		"knowledgeBaseId": "kb-1",
+		"documentId":      "doc-metrics",
+		"documentName":    "指标说明.md",
+		"chunkId":         "chunk-metrics",
+		"evidenceId":      "ev-metrics",
+		"snippet":         "年度报告发布于 2026 年，覆盖率 100%，SLA 目标 99.95%，上线日期 2026-01-01，维护窗口 12:30。",
+	}}
+
+	punctuatedReport := AssessCitationSupport(
+		"年度报告和指标情况是什么？",
+		"年度报告发布于 2026. 覆盖率 100%: SLA 目标 99.95%，上线日期 2026-01-01，维护窗口 12:30.",
+		sources,
+		"kb-1",
+		"",
+	)
+	if punctuatedReport.Status != "supported" || punctuatedReport.Coverage != 1 || len(punctuatedReport.SupportedSources) != 1 {
+		t.Fatalf("expected punctuated numeric anchors to be supported, got %+v", punctuatedReport)
+	}
+
+	conflictReport := AssessCitationSupport(
+		"年度报告发布年份是什么？",
+		"年度报告发布于 2025. 覆盖率 95%:",
+		sources,
+		"kb-1",
+		"",
+	)
+	if conflictReport.Status != "unsupported" || len(conflictReport.SupportedSources) != 0 {
+		t.Fatalf("expected genuine numeric conflict with trailing punctuation to be rejected, got %+v", conflictReport)
+	}
+}
+
+func TestAssessCitationSupportDirectWikiAndFactScopedPrimarySources(t *testing.T) {
+	rag := NewRagService()
+
+	t.Run("direct wiki page query retains kind=source via pageId", func(t *testing.T) {
+		_, sources := rag.BuildContext([]RetrievedChunk{
+			{
+				DocumentChunk: DocumentChunk{
+					ID:              "wiki-chunk-scoped",
+					KnowledgeBaseID: "kb-1",
+					DocumentID:      "wiki-refund",
+					DocumentName:    "退款政策页",
+					Kind:            "wiki",
+					WikiRevision:    3,
+					Text:            "本页整理了售后退款的基本流程。",
+					SourceRefs: []model.WikiSourceRef{
+						{
+							DocumentID: "doc-origin-1",
+							Checksum:   "chk-origin-1",
+							Anchor:     "clause-4",
+							Quote:      "退款审核通过后 7 个工作日内原路退回至支付账户。",
+						},
+					},
+				},
+				Score: 0.90,
+			},
+		})
+
+		report := AssessCitationSupport(
+			"退款多久原路退回？",
+			"退款审核通过后 7 个工作日内原路退回至支付账户。",
+			sources,
+			"kb-1",
+			"wiki-refund",
+		)
+		if report.Status != "supported" || report.Coverage != 1 {
+			t.Fatalf("expected direct wiki page query to be supported via primary source, got %+v", report)
+		}
+		if len(report.SupportedSources) != 1 || report.SupportedSources[0]["kind"] != "source" || report.SupportedSources[0]["pageId"] != "wiki-refund" {
+			t.Fatalf("expected kind=source entry with pageId=wiki-refund, got %#v", report.SupportedSources)
+		}
+
+		// Cross-KB source with the same pageId must still be blocked.
+		crossKB := AssessCitationSupport(
+			"退款多久原路退回？",
+			"退款审核通过后 7 个工作日内原路退回至支付账户。",
+			sources,
+			"kb-other",
+			"wiki-refund",
+		)
+		if crossKB.Status != "unsupported" || len(crossKB.SupportedSources) != 0 {
+			t.Fatalf("expected cross-KB primary source to remain blocked, got %+v", crossKB)
+		}
+
+		// Unrelated documentID must not match.
+		otherDoc := AssessCitationSupport(
+			"退款多久原路退回？",
+			"退款审核通过后 7 个工作日内原路退回至支付账户。",
+			sources,
+			"kb-1",
+			"wiki-other",
+		)
+		if otherDoc.Status != "unsupported" || len(otherDoc.SupportedSources) != 0 {
+			t.Fatalf("expected unrelated documentID to reject primary source, got %+v", otherDoc)
+		}
+	})
+
+	t.Run("direct fact query retains kind=source via factId", func(t *testing.T) {
+		_, sources := rag.BuildContext([]RetrievedChunk{
+			{
+				DocumentChunk: DocumentChunk{
+					ID:              "fact-chunk-scoped",
+					KnowledgeBaseID: "kb-1",
+					DocumentID:      "fact-port",
+					DocumentName:    "网关端口事实",
+					Kind:            "fact",
+					Text:            "网关配置说明。",
+					SourceRefs: []model.WikiSourceRef{
+						{
+							DocumentID: "doc-ops-1",
+							Checksum:   "chk-ops-1",
+							Anchor:     "port-table",
+							Quote:      "生产环境网关监听端口为 8443。",
+						},
+					},
+				},
+				Score: 0.85,
+			},
+		})
+
+		report := AssessCitationSupport(
+			"生产环境网关监听端口是多少？",
+			"生产环境网关监听端口为 8443。",
+			sources,
+			"kb-1",
+			"fact-port",
+		)
+		if report.Status != "supported" || report.Coverage != 1 {
+			t.Fatalf("expected direct fact query to be supported via primary source, got %+v", report)
+		}
+		if len(report.SupportedSources) != 1 || report.SupportedSources[0]["kind"] != "source" || report.SupportedSources[0]["factId"] != "fact-port" {
+			t.Fatalf("expected kind=source entry with factId=fact-port, got %#v", report.SupportedSources)
+		}
+	})
+}
+
+func TestAssessCitationSupportKeepsLeadingEnumeratedNumbers(t *testing.T) {
+	sources := []map[string]string{{
+		"knowledgeBaseId": "kb-1",
+		"documentId":      "doc-gateway",
+		"documentName":    "网关部署.md",
+		"chunkId":         "chunk-gateway",
+		"evidenceId":      "ev-gateway",
+		"snippet":         "10、20 号机房部署了网关服务。\n2026 年网关服务完成升级。",
+	}}
+	for _, tc := range []struct {
+		answer string
+		want   string
+	}{
+		{"10、20 号机房部署了网关服务。", "supported"},
+		{"30、20 号机房部署了网关服务。", "unsupported"},
+		{"- 30、 20 号机房部署了网关服务。", "unsupported"},
+		{"1. 30、20 号机房部署了网关服务。", "unsupported"},
+		{"1、10、20 号机房部署了网关服务。", "supported"},
+		{"1、2026 年网关服务完成升级。", "supported"},
+		{"12、网关服务完成升级。", "supported"},
+	} {
+		report := AssessCitationSupport("哪些机房部署网关服务？", tc.answer, sources, "kb-1", "")
+		if report.Status != tc.want {
+			t.Errorf("answer %q: status = %q, want %q (%+v)", tc.answer, report.Status, tc.want, report)
+		}
+	}
+}

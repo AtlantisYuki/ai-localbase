@@ -268,8 +268,10 @@ export default function WikiFactsTab({
     }
   }
 
+  // 现行列表同时展示待更新的要点，数量需与列表一致。
+  const activeCount = (summary.active ?? 0) + (summary.factsStale ?? 0)
   const allCount =
-    (summary.active ?? 0) +
+    activeCount +
     (summary.conflict ?? 0) +
     (summary.superseded ?? 0) +
     (summary.archived ?? 0)
@@ -309,7 +311,8 @@ export default function WikiFactsTab({
       <div className="v2-toolbar">
         <div className="v2-chip-row" role="tablist" aria-label="要点状态筛选">
           {FACT_STATUS_OPTIONS.map((option) => {
-            const count = option.value === 'all' ? allCount : (summary[option.value] ?? 0)
+            const count =
+              option.value === 'all' ? allCount : option.value === 'active' ? activeCount : (summary[option.value] ?? 0)
             return (
               <button
                 key={option.value}

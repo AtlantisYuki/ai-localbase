@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"ai-localbase/internal/model"
 )
@@ -174,5 +175,45 @@ func TestIndexGenerationVisibilityAndSaveFailure(t *testing.T) {
 	}
 	if _, err := s.GetDocument(kbID, "new"); err == nil {
 		t.Fatal("new document leaked before save")
+	}
+}
+
+// TestCleanupIndexGenerationUsesWriteClientPastReadTimeout 验证 cleanupIndexGeneration 使用 writeHTTPClient，
+// 即使 Qdrant 删除耗时超过 5 秒读超时也能正常完成。
+func TestCleanupIndexGenerationUsesWriteClientPastReadTimeout(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("wait") != "true" || !strings.HasSuffix(r.URL.Path, "/points/delete") {
+			t.Errorf("unexpected cleanup request: %s", r.URL.String())
+		}
+		time.Sleep(5200 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"result":{"status":"completed"},"status":"ok"}`))
+	}))
+	defer server.Close()
+
+	dir := t.TempDir()
+	s := NewAppService(nil, nil, nil, model.ServerConfig{UploadDir: dir, StagingDir: filepath.Join(dir, "staging")})
+	defer s.Close()
+	// 默认 QdrantTimeoutSeconds 为 5 秒，httpClient.Timeout == 5s，writeHTTPClient 无短超时限制。
+	s.qdrant = NewQdrantService(model.ServerConfig{QdrantURL: server.URL, QdrantVectorSize: 3})
+	if s.qdrant.httpClient.Timeout != 5*time.Second {
+		t.Fatalf("expected default read httpClient timeout 5s, got %v", s.qdrant.httpClient.Timeout)
+	}
+	if s.qdrant.writeHTTPClient.Timeout != 0 {
+		t.Fatalf("expected untimed writeHTTPClient, got %v", s.qdrant.writeHTTPClient.Timeout)
+	}
+
+	kbID := s.ListKnowledgeBases()[0].ID
+	s.AddDocument(kbID, model.Document{ID: "doc-slow-cleanup", KnowledgeBaseID: kbID, IndexGeneration: "new-gen"})
+
+	if err := s.cleanupIndexGeneration(indexGenerationIntent{
+		KnowledgeBaseID: kbID,
+		DocumentID:      "doc-slow-cleanup",
+		TargetKind:      indexTargetDocument,
+		Previous:        "old-gen",
+		Candidate:       "new-gen",
+		Existing:        true,
+	}); err != nil {
+		t.Fatalf("expected cleanupIndexGeneration to succeed past 5s via writeHTTPClient, got: %v", err)
 	}
 }

@@ -52,6 +52,8 @@ type citationClaim struct {
 
 var citationAnchorPattern = regexp.MustCompile(`[0-9][0-9A-Za-z_.:/+%#-]*`)
 
+var orderedListPrefixPattern = regexp.MustCompile(`^\d{1,3}(?:\.\s+|[)）]\s*|[、．]\s*)`)
+
 // AssessCitationSupport evaluates answer claims against source snippets. It
 // deliberately uses lexical anchors and exact numeric matching: this is a
 // conservative post-generation check, not another semantic answer generator.
@@ -205,6 +207,7 @@ func splitCitationClaims(answer string) []citationClaim {
 	for _, line := range lines {
 		line = strings.TrimSpace(strings.Trim(line, "|"))
 		line = strings.TrimSpace(strings.TrimLeft(line, "#> -*+"))
+		line = stripOrderedListPrefix(line)
 		if line == "" || isCitationSeparatorLine(line) || strings.HasPrefix(strings.ToLower(line), "```mermaid") {
 			continue
 		}
@@ -225,6 +228,20 @@ func splitCitationClaims(answer string) []citationClaim {
 		}
 	}
 	return claims
+}
+
+// stripOrderedListPrefix 去掉行首列表序号。“10、20 号”这类并列数字和“99．95%”
+// 这类全角小数与序号写法相同，后面紧跟数字时保留原文，避免漏检错误数字。
+func stripOrderedListPrefix(line string) string {
+	prefix := orderedListPrefixPattern.FindString(line)
+	if prefix == "" {
+		return line
+	}
+	rest := strings.TrimSpace(line[len(prefix):])
+	if strings.ContainsAny(prefix, "、．") && rest != "" && rest[0] >= '0' && rest[0] <= '9' {
+		return line
+	}
+	return rest
 }
 
 func splitCitationSentences(value string) []string {
@@ -533,7 +550,7 @@ func citationAnchors(text string) []string {
 	seen := make(map[string]struct{}, len(matches))
 	anchors := make([]string, 0, len(matches))
 	for _, match := range matches {
-		match = strings.TrimSpace(match)
+		match = strings.TrimRight(strings.TrimSpace(match), ".:-/")
 		if len([]rune(match)) < 2 {
 			continue
 		}
@@ -559,10 +576,17 @@ func citationSourceMatchesScope(source map[string]string, knowledgeBaseID, docum
 	if knowledgeBaseID = strings.TrimSpace(knowledgeBaseID); knowledgeBaseID != "" && strings.TrimSpace(source["knowledgeBaseId"]) != knowledgeBaseID {
 		return false
 	}
-	if strings.TrimSpace(source["kind"]) == "explicit_rule" {
+	kind := strings.TrimSpace(source["kind"])
+	if kind == "explicit_rule" {
 		return true
 	}
-	if documentID = strings.TrimSpace(documentID); documentID != "" && strings.TrimSpace(source["documentId"]) != documentID {
+	if documentID = strings.TrimSpace(documentID); documentID != "" {
+		if strings.TrimSpace(source["documentId"]) == documentID {
+			return true
+		}
+		if kind == "source" && (strings.TrimSpace(source["pageId"]) == documentID || strings.TrimSpace(source["factId"]) == documentID) {
+			return true
+		}
 		return false
 	}
 	return true

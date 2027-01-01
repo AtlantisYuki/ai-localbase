@@ -207,12 +207,30 @@ func TestSelectWithRetrievalPolicyEnforcesWikiQuotaAndLineageDedup(t *testing.T)
 		{DocumentChunk: DocumentChunk{DocumentID: "doc-88", Kind: "source", Text: "组织架构迁移 劳动关系公司限制", Index: 0}, Score: 0.76},
 	}
 
+	// 无空闲槽位（finalTopK=5）时，严格血缘配额仍将 doc-52 的 source+wiki 总数限制为 2。
+	strictSelected := selectWithRetrievalPolicy(candidates, 5, 2, RetrievalScopeAuto, false)
+	if len(strictSelected) != 5 {
+		t.Fatalf("expected 5 selected chunks in strict pass, got %d: %+v", len(strictSelected), strictSelected)
+	}
+	strictDoc52Lineage := 0
+	for _, item := range strictSelected {
+		for _, key := range chunkLineageKeys(item) {
+			if key == "doc-52" {
+				strictDoc52Lineage++
+			}
+		}
+	}
+	if strictDoc52Lineage != 2 {
+		t.Fatalf("expected strict pass doc-52 source+wiki lineage total capped at 2, got %d", strictDoc52Lineage)
+	}
+
+	// 存在空闲槽位（finalTopK=6）时，阶段 2b 有界回填使用剩余 doc-52 原文块填满第 6 个槽位（单文档原文数仍不超过 perDocumentLimit=2）。
 	selected := selectWithRetrievalPolicy(candidates, 6, 2, RetrievalScopeAuto, false)
-	if len(selected) != 5 {
-		t.Fatalf("expected 5 selected chunks after wiki cap & lineage dedup, got %d: %+v", len(selected), selected)
+	if len(selected) != 6 {
+		t.Fatalf("expected 6 selected chunks after strict pass & bounded backfill, got %d: %+v", len(selected), selected)
 	}
 	wikiCount := 0
-	doc52LineageCount := 0
+	doc52SourceCount := 0
 	doc52WikiCount := 0
 	hasDoc55 := false
 	hasDoc88 := false
@@ -222,9 +240,10 @@ func TestSelectWithRetrievalPolicyEnforcesWikiQuotaAndLineageDedup(t *testing.T)
 		}
 		for _, key := range chunkLineageKeys(item) {
 			if key == "doc-52" {
-				doc52LineageCount++
 				if item.Kind == "wiki" {
 					doc52WikiCount++
+				} else if item.Kind == "source" {
+					doc52SourceCount++
 				}
 			}
 		}
@@ -241,8 +260,8 @@ func TestSelectWithRetrievalPolicyEnforcesWikiQuotaAndLineageDedup(t *testing.T)
 	if doc52WikiCount != 1 {
 		t.Fatalf("expected only 1 wiki page covering doc-52, got %d", doc52WikiCount)
 	}
-	if doc52LineageCount != 2 {
-		t.Fatalf("expected doc-52 source+wiki lineage total capped at 2, got %d", doc52LineageCount)
+	if doc52SourceCount != 2 {
+		t.Fatalf("expected bounded backfill to admit up to 2 doc-52 source chunks, got %d", doc52SourceCount)
 	}
 	if !hasDoc55 || !hasDoc88 {
 		t.Fatalf("expected distinct source documents doc-55 and doc-88 to surface, got %+v", selected)
@@ -264,6 +283,17 @@ func TestSelectWithRetrievalPolicyEnforcesWikiQuotaAndLineageDedup(t *testing.T)
 		{DocumentChunk: DocumentChunk{DocumentID: "wiki-irrelevant", Kind: "wiki", SourceRefs: []model.WikiSourceRef{{DocumentID: "doc-999"}}, Text: "完全无关的食堂报销制度说明", Index: 0}, Score: 0.40},
 		{DocumentChunk: DocumentChunk{DocumentID: "doc-70", Kind: "source", Text: "开放目录查询接口新增编号字段 2026-11-06 变更说明", Index: 0}, Score: 0.75},
 	}
+	guardedStrict := selectWithRetrievalPolicy(guardedCandidates, 3, 2, RetrievalScopeAuto, false)
+	strictDoc55SourceCount := 0
+	for _, item := range guardedStrict {
+		if item.DocumentID == "doc-55" && item.Kind == "source" {
+			strictDoc55SourceCount++
+		}
+	}
+	if strictDoc55SourceCount != 1 {
+		t.Fatalf("expected strict pass doc-55 source chunks capped at 1 when wiki-174 consumes 1 lineage slot, got %d", strictDoc55SourceCount)
+	}
+
 	guardedSelected := selectWithRetrievalPolicy(guardedCandidates, 4, 2, RetrievalScopeAuto, false)
 	hasWiki174 := false
 	hasIrrelevant := false
@@ -285,9 +315,186 @@ func TestSelectWithRetrievalPolicyEnforcesWikiQuotaAndLineageDedup(t *testing.T)
 	if hasIrrelevant {
 		t.Fatalf("expected low-score irrelevant wiki (< 0.65 * topSourceScore) to be excluded, got %+v", guardedSelected)
 	}
-	if doc55SourceCount != 1 {
-		t.Fatalf("expected doc-55 source chunks capped at 1 when wiki-174 already consumes 1 lineage slot, got %d", doc55SourceCount)
+	if doc55SourceCount != 2 {
+		t.Fatalf("expected bounded backfill to fill 4th slot with second doc-55 source chunk (<= perDocumentLimit=2), got %d", doc55SourceCount)
 	}
+}
+
+func TestSelectWithRetrievalPolicyReservesPrimarySourceLineageQuota(t *testing.T) {
+	t.Run("multiple facts referencing top source document", func(t *testing.T) {
+		candidates := []RetrievedChunk{
+			{DocumentChunk: DocumentChunk{DocumentID: "fact-1", Kind: "fact", FactEntity: "员工查询接口", FactAttribute: "鉴权方式", SourceRefs: []model.WikiSourceRef{{DocumentID: "doc-top"}}, Text: "接口采用 app_id 与签名头鉴权。"}, Score: 0.95},
+			{DocumentChunk: DocumentChunk{DocumentID: "fact-2", Kind: "fact", FactEntity: "员工查询接口", FactAttribute: "限流阈值", SourceRefs: []model.WikiSourceRef{{DocumentID: "doc-top"}}, Text: "单调用方限流为每秒 200 次请求。"}, Score: 0.93},
+			{DocumentChunk: DocumentChunk{DocumentID: "fact-3", Kind: "fact", FactEntity: "组织架构同步", FactAttribute: "同步周期", SourceRefs: []model.WikiSourceRef{{DocumentID: "doc-other"}}, Text: "组织架构每 15 分钟增量同步一次。"}, Score: 0.88},
+			{DocumentChunk: DocumentChunk{DocumentID: "doc-top", Kind: "source", Text: "员工查询接口完整鉴权、限流与错误码原文规范第一段。", Index: 0}, Score: 0.92},
+			{DocumentChunk: DocumentChunk{DocumentID: "doc-top", Kind: "source", Text: "员工查询接口字段映射与脱敏规则原文第二段。", Index: 1}, Score: 0.86},
+			{DocumentChunk: DocumentChunk{DocumentID: "doc-other", Kind: "source", Text: "组织架构同步定时任务与重试策略原文。", Index: 0}, Score: 0.84},
+			{DocumentChunk: DocumentChunk{DocumentID: "doc-3", Kind: "source", Text: "网关灰度发布与回滚操作步骤。", Index: 0}, Score: 0.81},
+			{DocumentChunk: DocumentChunk{DocumentID: "doc-4", Kind: "source", Text: "审批流回调签名校验说明。", Index: 0}, Score: 0.79},
+		}
+
+		selected := selectWithRetrievalPolicy(candidates, 6, 2, RetrievalScopeAuto, false)
+		if len(selected) != 6 {
+			t.Fatalf("expected 6 selected chunks, got %d", len(selected))
+		}
+		topDistilledCount := 0
+		topSourceCount := 0
+		hasFact2 := false
+		for _, item := range selected {
+			if item.DocumentID == "fact-2" {
+				hasFact2 = true
+			}
+			for _, key := range chunkLineageKeys(item) {
+				if key == "doc-top" {
+					if item.Kind == "fact" || item.Kind == "wiki" {
+						topDistilledCount++
+					} else {
+						topSourceCount++
+					}
+				}
+			}
+		}
+		if topDistilledCount != 2 || !hasFact2 {
+			t.Fatalf("expected both distinct facts from doc-top to be kept, got %d: %+v", topDistilledCount, selected)
+		}
+		if topSourceCount != 1 {
+			t.Fatalf("expected at least 1 primary source chunk from doc-top in strict pass, got %d: %+v", topSourceCount, selected)
+		}
+	})
+
+	t.Run("fact plus wiki referencing top source document", func(t *testing.T) {
+		candidates := []RetrievedChunk{
+			{DocumentChunk: DocumentChunk{DocumentID: "fact-top", Kind: "fact", FactEntity: "员工查询接口", FactAttribute: "脱敏规则", SourceRefs: []model.WikiSourceRef{{DocumentID: "doc-top"}}, Text: "手机号与证件号仅返回脱敏摘要。"}, Score: 0.94},
+			{DocumentChunk: DocumentChunk{DocumentID: "wiki-top", Kind: "wiki", SourceRefs: []model.WikiSourceRef{{DocumentID: "doc-top"}}, Text: "员工查询接口专题 Wiki 总结页。"}, Score: 0.91},
+			{DocumentChunk: DocumentChunk{DocumentID: "wiki-other", Kind: "wiki", SourceRefs: []model.WikiSourceRef{{DocumentID: "doc-other"}}, Text: "组织架构与岗位挂载专题 Wiki 页。"}, Score: 0.87},
+			{DocumentChunk: DocumentChunk{DocumentID: "doc-top", Kind: "source", Text: "员工查询接口脱敏字段定义与示例原文。", Index: 0}, Score: 0.92},
+			{DocumentChunk: DocumentChunk{DocumentID: "doc-other", Kind: "source", Text: "组织架构迁移劳动关系限制原文。", Index: 0}, Score: 0.85},
+			{DocumentChunk: DocumentChunk{DocumentID: "doc-3", Kind: "source", Text: "接口监控告警阈值配置说明。", Index: 0}, Score: 0.82},
+			{DocumentChunk: DocumentChunk{DocumentID: "doc-4", Kind: "source", Text: "密钥轮换与生效窗口规范。", Index: 0}, Score: 0.80},
+		}
+
+		selected := selectWithRetrievalPolicy(candidates, 6, 2, RetrievalScopeAuto, false)
+		if len(selected) != 6 {
+			t.Fatalf("expected 6 selected chunks, got %d", len(selected))
+		}
+		topDistilledCount := 0
+		topSourceCount := 0
+		hasWikiTop := false
+		hasWikiOther := false
+		for _, item := range selected {
+			if item.DocumentID == "wiki-top" {
+				hasWikiTop = true
+			}
+			if item.DocumentID == "wiki-other" {
+				hasWikiOther = true
+			}
+			for _, key := range chunkLineageKeys(item) {
+				if key == "doc-top" {
+					if item.Kind == "fact" || item.Kind == "wiki" {
+						topDistilledCount++
+					} else {
+						topSourceCount++
+					}
+				}
+			}
+		}
+		if topDistilledCount != 2 || !hasWikiTop {
+			t.Fatalf("expected fact-top and wiki-top to both be kept, got %d: %+v", topDistilledCount, selected)
+		}
+		if !hasWikiOther {
+			t.Fatalf("expected wiki-other from distinct lineage to remain eligible, got %+v", selected)
+		}
+		if topSourceCount < 1 {
+			t.Fatalf("expected primary source chunk from doc-top to be retained, got %+v", selected)
+		}
+	})
+}
+
+func TestSelectWithRetrievalPolicyBackfillsUnusedSlotsBounded(t *testing.T) {
+	t.Run("fills unused slots up to perDocumentLimit without exceeding cap", func(t *testing.T) {
+		candidates := []RetrievedChunk{
+			{DocumentChunk: DocumentChunk{DocumentID: "fact-a", Kind: "fact", FactEntity: "限流策略", FactAttribute: "默认配额", SourceRefs: []model.WikiSourceRef{{DocumentID: "doc-a"}}, Text: "默认配额为每分钟 600 次。"}, Score: 0.94},
+			{DocumentChunk: DocumentChunk{DocumentID: "doc-a", Kind: "source", Text: "限流策略设计文档第一段：令牌桶初始化参数。", Index: 0}, Score: 0.92},
+			{DocumentChunk: DocumentChunk{DocumentID: "doc-a", Kind: "source", Text: "限流策略设计文档第二段：突发流量平滑与降级响应。", Index: 1}, Score: 0.88},
+			{DocumentChunk: DocumentChunk{DocumentID: "doc-a", Kind: "source", Text: "限流策略设计文档第三段：白名单豁免清单。", Index: 2}, Score: 0.85},
+			{DocumentChunk: DocumentChunk{DocumentID: "doc-b", Kind: "source", Text: "网关错误码说明文档：429 重试退避建议。", Index: 0}, Score: 0.82},
+		}
+
+		// finalTopK=6 > 可选上限 4（1 fact + 2 doc-a + 1 doc-b），验证回填补入 doc-a#1 但绝不放入 doc-a#2。
+		selected := selectWithRetrievalPolicy(candidates, 6, 2, RetrievalScopeAuto, false)
+		if len(selected) != 4 {
+			t.Fatalf("expected 4 bounded chunks (1 fact + 2 doc-a + 1 doc-b), got %d: %+v", len(selected), selected)
+		}
+		docASourceCount := 0
+		hasDocB := false
+		for _, item := range selected {
+			if item.DocumentID == "doc-a" && item.Kind == "source" {
+				docASourceCount++
+			}
+			if item.DocumentID == "doc-b" && item.Kind == "source" {
+				hasDocB = true
+			}
+		}
+		if docASourceCount != 2 {
+			t.Fatalf("expected doc-a primary source chunks bounded at perDocumentLimit=2, got %d", docASourceCount)
+		}
+		if !hasDocB {
+			t.Fatalf("expected doc-b primary source chunk to be included, got %+v", selected)
+		}
+	})
+
+	t.Run("prioritizes uncovered primary source documents during backfill", func(t *testing.T) {
+		// perDocumentLimit=1 时，fact-a 已占用 doc-a 的血缘配额，但 doc-a 尚无原文入选，仍应保留 doc-a#0。
+		candidates := []RetrievedChunk{
+			{DocumentChunk: DocumentChunk{DocumentID: "fact-a", Kind: "fact", FactEntity: "部署规范", FactAttribute: "端口", SourceRefs: []model.WikiSourceRef{{DocumentID: "doc-a"}}, Text: "后端服务默认监听 8080 端口。"}, Score: 0.95},
+			{DocumentChunk: DocumentChunk{DocumentID: "doc-a", Kind: "source", Text: "部署规范原文：端口配置与健康检查路径。", Index: 0}, Score: 0.90},
+			{DocumentChunk: DocumentChunk{DocumentID: "doc-a", Kind: "source", Text: "部署规范原文第二段：容器资源限额。", Index: 1}, Score: 0.88},
+			{DocumentChunk: DocumentChunk{DocumentID: "doc-b", Kind: "source", Text: "反向代理转发配置与超时设置。", Index: 0}, Score: 0.84},
+		}
+
+		selected := selectWithRetrievalPolicy(candidates, 3, 1, RetrievalScopeAuto, false)
+		if len(selected) != 3 {
+			t.Fatalf("expected 3 selected chunks after backfill, got %d: %+v", len(selected), selected)
+		}
+		docASourceCount := 0
+		for _, item := range selected {
+			if item.DocumentID == "doc-a" && item.Kind == "source" {
+				docASourceCount++
+			}
+		}
+		if docASourceCount != 1 {
+			t.Fatalf("expected uncovered doc-a to receive 1 primary source chunk during backfill, got %d: %+v", docASourceCount, selected)
+		}
+	})
+
+	t.Run("single document and explicit scopes remain unchanged", func(t *testing.T) {
+		candidates := []RetrievedChunk{
+			{DocumentChunk: DocumentChunk{DocumentID: "fact-1", Kind: "fact", FactEntity: "A", FactAttribute: "1", SourceRefs: []model.WikiSourceRef{{DocumentID: "doc-1"}}, Text: "事实条目一：鉴权签名规则。"}, Score: 0.95},
+			{DocumentChunk: DocumentChunk{DocumentID: "fact-2", Kind: "fact", FactEntity: "A", FactAttribute: "2", SourceRefs: []model.WikiSourceRef{{DocumentID: "doc-1"}}, Text: "事实条目二：超时重试规则。"}, Score: 0.93},
+			{DocumentChunk: DocumentChunk{DocumentID: "doc-1", Kind: "source", Text: "文档一第一段正文内容。", Index: 0}, Score: 0.91},
+			{DocumentChunk: DocumentChunk{DocumentID: "doc-1", Kind: "source", Text: "文档一第二段正文内容。", Index: 1}, Score: 0.89},
+		}
+
+		// singleDocument=true 直接走 selectWithMMR，不受 auto 血缘上限影响。
+		singleSelected := selectWithRetrievalPolicy(candidates, 4, 4, RetrievalScopeAuto, true)
+		if len(singleSelected) != 4 {
+			t.Fatalf("expected singleDocument query to return all 4 chunks via selectWithMMR, got %d", len(singleSelected))
+		}
+
+		// 显式 fact scope 直接走 selectWithMMR，两条同源事实均可返回。
+		factOnly := filterChunksByRetrievalScope(candidates, RetrievalScopeFact)
+		factSelected := selectWithRetrievalPolicy(factOnly, 2, 2, RetrievalScopeFact, false)
+		if len(factSelected) != 2 {
+			t.Fatalf("expected explicit fact scope to return both facts, got %d", len(factSelected))
+		}
+
+		// 显式 source scope 直接走 selectWithMMR。
+		sourceOnly := filterChunksByRetrievalScope(candidates, RetrievalScopeSource)
+		sourceSelected := selectWithRetrievalPolicy(sourceOnly, 2, 2, RetrievalScopeSource, false)
+		if len(sourceSelected) != 2 {
+			t.Fatalf("expected explicit source scope to return both source chunks, got %d", len(sourceSelected))
+		}
+	})
 }
 
 func TestNormalizeRetrievalScopeAndExtractDocumentDate(t *testing.T) {

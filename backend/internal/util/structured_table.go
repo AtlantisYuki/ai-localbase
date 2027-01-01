@@ -44,7 +44,11 @@ func extractStructuredCSV(path string) ([]StructuredTable, error) {
 	}
 	defer file.Close()
 
-	reader := csv.NewReader(stripLeadingUTF8BOMReader(file))
+	decodedReader, err := newDecodedUTF8Reader(file)
+	if err != nil {
+		return nil, fmt.Errorf("detect csv encoding: %w", err)
+	}
+	reader := csv.NewReader(decodedReader)
 	// 允许尾部缺列的实际业务 CSV，由表格构建阶段补齐空值。
 	reader.FieldsPerRecord = -1
 	records, err := reader.ReadAll()

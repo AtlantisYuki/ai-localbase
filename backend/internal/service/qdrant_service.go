@@ -476,6 +476,15 @@ func (s *QdrantService) DeletePointsByDocumentID(ctx context.Context, knowledgeB
 			},
 		}},
 	}
+	return s.DeletePointsByFilter(ctx, knowledgeBaseID, filter)
+}
+
+// DeletePointsByFilter 按过滤条件删除向量点，通过 writeHTTPClient 避免被短读超时截断。
+func (s *QdrantService) DeletePointsByFilter(ctx context.Context, knowledgeBaseID string, filter map[string]any) error {
+	if !s.IsEnabled() || len(filter) == 0 {
+		return nil
+	}
+
 	// 等待删除真正完成；耗时由调用方 context 控制，集合不存在即视为已清理。
 	_, err := s.doJSONWithClient(
 		ctx,

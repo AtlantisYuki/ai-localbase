@@ -672,14 +672,18 @@ func buildWikiFactChunk(kbID string, fact model.WikiFact, indexGeneration string
 	}
 }
 
-// WikiFacts 分页浏览本库 L2 原子事实；status 缺省返回 active，支持查看 superseded/conflict/archived/all。
-func (s *AppService) WikiFacts(kbID, status, entity, query string, offset, limit int) (map[string]any, error) {
+// WikiFacts 分页浏览本库 L2 原子事实；status 缺省返回 active，支持查看 superseded/conflict/archived/all 以及按 freshness 筛选。
+func (s *AppService) WikiFacts(kbID, status, freshness, entity, query string, offset, limit int) (map[string]any, error) {
 	status = strings.ToLower(strings.TrimSpace(status))
 	if status == "" {
 		status = WikiFactStatusActive
 	}
 	if !slices.Contains([]string{WikiFactStatusActive, WikiFactStatusSuperseded, WikiFactStatusConflict, WikiFactStatusArchived, "all"}, status) {
 		return nil, &WikiError{400, "invalid_status", "invalid fact status"}
+	}
+	freshness = strings.ToLower(strings.TrimSpace(freshness))
+	if freshness != "" && !slices.Contains([]string{"fresh", "stale", "missing-source"}, freshness) {
+		return nil, &WikiError{400, "invalid_filter", "invalid fact freshness"}
 	}
 	if offset < 0 || limit < 0 || limit > 100 {
 		return nil, &WikiError{400, "invalid_page", "invalid cursor or limit"}
@@ -696,6 +700,7 @@ func (s *AppService) WikiFacts(kbID, status, entity, query string, offset, limit
 
 	summary := map[string]int{
 		WikiFactStatusActive:     0,
+		"factsStale":             0,
 		WikiFactStatusSuperseded: 0,
 		WikiFactStatusConflict:   0,
 		WikiFactStatusArchived:   0,
@@ -703,8 +708,19 @@ func (s *AppService) WikiFacts(kbID, status, entity, query string, offset, limit
 	items := []model.WikiFact{}
 	if kb.Wiki != nil {
 		for _, fact := range kb.Wiki.Facts {
-			summary[fact.Status]++
+			if fact.Status == WikiFactStatusActive {
+				if fact.Freshness == "fresh" {
+					summary[WikiFactStatusActive]++
+				} else {
+					summary["factsStale"]++
+				}
+			} else {
+				summary[fact.Status]++
+			}
 			if status != "all" && fact.Status != status {
+				continue
+			}
+			if freshness != "" && fact.Freshness != freshness {
 				continue
 			}
 			if entityFilter != "" && !strings.Contains(strings.ToLower(fact.Entity), entityFilter) {
