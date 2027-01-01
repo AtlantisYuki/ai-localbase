@@ -110,7 +110,8 @@ func TestNonGenericWikiSourceNameAndBatchRecallQueries(t *testing.T) {
 
 func TestSelectWikiActiveFactsSparseTokenLexicalOverlap(t *testing.T) {
 	kb := model.KnowledgeBase{
-		ID: "kb-lexical",
+		ID:        "kb-lexical",
+		Documents: []model.Document{{ID: "doc-src", ContentChecksum: "sum-src"}},
 		Wiki: &model.WikiState{
 			Enabled: true,
 			Facts: []model.WikiFact{
@@ -120,6 +121,8 @@ func TestSelectWikiActiveFactsSparseTokenLexicalOverlap(t *testing.T) {
 					Attribute:     "入库检验",
 					Statement:     "货品到达后需完成条码扫描与重量复核。",
 					Status:        WikiFactStatusActive,
+					Freshness:     "fresh",
+					SourceRefs:    []model.WikiSourceRef{{DocumentID: "doc-src", Checksum: "sum-src"}},
 					EffectiveDate: "2026-12-01",
 					UpdatedAt:     "2026-12-01T00:00:00Z",
 				},
@@ -129,6 +132,8 @@ func TestSelectWikiActiveFactsSparseTokenLexicalOverlap(t *testing.T) {
 					Attribute:     "每页条数限制",
 					Statement:     "接口列表查询单次最多返回 500 条记录。",
 					Status:        WikiFactStatusActive,
+					Freshness:     "fresh",
+					SourceRefs:    []model.WikiSourceRef{{DocumentID: "doc-src", Checksum: "sum-src"}},
 					EffectiveDate: "2025-05-01",
 					UpdatedAt:     "2025-05-01T00:00:00Z",
 				},
@@ -138,6 +143,8 @@ func TestSelectWikiActiveFactsSparseTokenLexicalOverlap(t *testing.T) {
 					Attribute:     "Response Page Size",
 					Statement:     "External pagination requests are capped at 500 records.",
 					Status:        WikiFactStatusActive,
+					Freshness:     "fresh",
+					SourceRefs:    []model.WikiSourceRef{{DocumentID: "doc-src", Checksum: "sum-src"}},
 					EffectiveDate: "2025-06-01",
 					UpdatedAt:     "2025-06-01T00:00:00Z",
 				},
@@ -780,6 +787,7 @@ func TestWikiCompileDegradesGracefullyWhenFactRetrievalFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := s.commitWikiChange(kbID, func(kb *model.KnowledgeBase) error {
+		kb.Documents = append(kb.Documents, model.Document{ID: "doc-src", Name: "src.md", ContentChecksum: "sum-src"})
 		kb.Wiki.Facts = []model.WikiFact{
 			{
 				ID:              "fact-unrelated-newer",
@@ -788,6 +796,7 @@ func TestWikiCompileDegradesGracefullyWhenFactRetrievalFails(t *testing.T) {
 				Statement:       "Packages ship on weekdays.",
 				Status:          WikiFactStatusActive,
 				Freshness:       "fresh",
+				SourceRefs:      []model.WikiSourceRef{{DocumentID: "doc-src", Checksum: "sum-src"}},
 				EffectiveDate:   "2026-10-01",
 				IndexGeneration: "gen-1",
 				CreatedAt:       "2026-10-01T00:00:00Z",
@@ -800,6 +809,7 @@ func TestWikiCompileDegradesGracefullyWhenFactRetrievalFails(t *testing.T) {
 				Statement:       "列表接口单次查询最多返回 500 条记录。",
 				Status:          WikiFactStatusActive,
 				Freshness:       "fresh",
+				SourceRefs:      []model.WikiSourceRef{{DocumentID: "doc-src", Checksum: "sum-src"}},
 				EffectiveDate:   "2025-01-01",
 				IndexGeneration: "gen-2",
 				CreatedAt:       "2025-01-01T00:00:00Z",
