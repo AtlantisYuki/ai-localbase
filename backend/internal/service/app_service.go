@@ -193,6 +193,33 @@ func (c *LLMContextCompressor) Compress(ctx context.Context, query string, chunk
 	return strings.TrimSpace(resp.Choices[0].Message.Content), nil
 }
 
+type rerankChatConfigContextKey struct{}
+
+func withRerankChatConfig(ctx context.Context, cfg model.ChatModelConfig) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, rerankChatConfigContextKey{}, cfg)
+}
+
+func rerankChatConfigFromContext(ctx context.Context) (model.ChatModelConfig, bool) {
+	if ctx == nil {
+		return model.ChatModelConfig{}, false
+	}
+	cfg, ok := ctx.Value(rerankChatConfigContextKey{}).(model.ChatModelConfig)
+	return cfg, ok
+}
+
+func clampUnitScore(score float64) float64 {
+	if math.IsNaN(score) || math.IsInf(score, -1) || score < 0 {
+		return 0
+	}
+	if math.IsInf(score, 1) || score > 1 {
+		return 1
+	}
+	return score
+}
+
 // EmbeddingReranker 基于 embedding cosine similarity 的重排器
 // 这是一个轻量级实现：计算 query embedding 与每个 chunk embedding 的 cosine similarity
 // 不依赖外部模型服务，直接复用现有 EmbedTexts 能力
@@ -254,7 +281,7 @@ func (r *EmbeddingReranker) Rerank(ctx context.Context, query string, chunks []R
 
 	texts := make([]string, 0, len(chunks))
 	for _, chunk := range chunks {
-		texts = append(texts, chunk.Text)
+		texts = append(texts, chunk.EmbeddingText())
 	}
 	chunkVectors, err := embed(ctx, cfg, texts, vectorSize)
 	if err != nil {
@@ -270,7 +297,7 @@ func (r *EmbeddingReranker) Rerank(ctx context.Context, query string, chunks []R
 	for i := range ranked {
 		chunkVec := float64ToFloat32(chunkVectors[i])
 		similarity := cosineSimilarity(queryVec, chunkVec)
-		ranked[i].Score = float64(similarity)
+		ranked[i].Score = clampUnitScore(float64(similarity))
 	}
 
 	sort.Slice(ranked, func(i, j int) bool {
@@ -286,16 +313,26 @@ func (r *EmbeddingReranker) Rerank(ctx context.Context, query string, chunks []R
 }
 
 // LLMReranker 基于 LLM 打分的重排器
-// 对每个 (query, chunk) 对，让 LLM 打 0-10 的相关度分数
+// 对每个 (query, chunk) 对，让 LLM 打 0-10 的相关度分数并归一化到 [0, 1]
 // 精度更高但延迟更大，适合 topK 较小的场景（≤5个候选）
 type LLMReranker struct {
 	llmSvc     *LLMService
 	chatConfig func() model.ChatModelConfig
 }
 
+// NewLLMReranker 创建基于 LLM 的重排器
+func NewLLMReranker(llmSvc *LLMService) *LLMReranker {
+	return &LLMReranker{llmSvc: llmSvc}
+}
+
 // SetChatConfigProvider 注入 Chat 配置提供函数
 func (r *LLMReranker) SetChatConfigProvider(provider func() model.ChatModelConfig) {
 	r.chatConfig = provider
+}
+
+// RerankWithChatConfig 使用显式传入的请求级聊天配置执行 LLM 重排。
+func (r *LLMReranker) RerankWithChatConfig(ctx context.Context, query string, chunks []RetrievedChunk, chatConfig model.ChatModelConfig) ([]RetrievedChunk, error) {
+	return r.Rerank(withRerankChatConfig(ctx, chatConfig), query, chunks)
 }
 
 // Rerank 使用 LLM 对每个候选打分
@@ -306,9 +343,17 @@ func (r *LLMReranker) Rerank(ctx context.Context, query string, chunks []Retriev
 	if r == nil || r.llmSvc == nil {
 		return nil, fmt.Errorf("llm service is nil")
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	config := model.ChatModelConfig{}
-	if r.chatConfig != nil {
+	if reqCfg, ok := rerankChatConfigFromContext(ctx); ok && strings.TrimSpace(reqCfg.Model) != "" {
+		config = reqCfg
+	} else if r.chatConfig != nil {
 		config = r.chatConfig()
 	}
 	if strings.TrimSpace(config.Model) == "" {
@@ -316,9 +361,12 @@ func (r *LLMReranker) Rerank(ctx context.Context, query string, chunks []Retriev
 	}
 
 	scores := make([]float64, len(chunks))
+	for i, chunk := range chunks {
+		scores[i] = clampUnitScore(chunk.Score)
+	}
+	errs := make([]error, len(chunks))
 	sem := make(chan struct{}, 3)
 	var wg sync.WaitGroup
-	errChan := make(chan error, len(chunks))
 
 	for i, chunk := range chunks {
 		wg.Add(1)
@@ -328,38 +376,54 @@ func (r *LLMReranker) Rerank(ctx context.Context, query string, chunks []Retriev
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
 			case <-ctx.Done():
-				errChan <- ctx.Err()
+				errs[idx] = ctx.Err()
+				return
+			}
+			if err := ctx.Err(); err != nil {
+				errs[idx] = err
 				return
 			}
 
 			prompt := fmt.Sprintf("请评估以下文档与问题的相关度，返回0-10的整数分数。\n问题：%s\n文档：%s\n分数：", query, text)
-			resp, err := r.llmSvc.Chat(model.ChatCompletionRequest{
+			resp, err := r.llmSvc.ChatStrict(ctx, model.ChatCompletionRequest{
 				Messages: []model.ChatMessage{{Role: "user", Content: prompt}},
 				Config:   config,
 			})
 			if err != nil {
-				errChan <- err
+				errs[idx] = err
 				return
 			}
 			if len(resp.Choices) == 0 {
-				errChan <- fmt.Errorf("empty llm response")
+				errs[idx] = fmt.Errorf("empty llm response")
 				return
 			}
-			score, err := parseLLMScore(resp.Choices[0].Message.Content)
+			rawScore, err := parseLLMScore(resp.Choices[0].Message.Content)
 			if err != nil {
-				errChan <- err
+				errs[idx] = err
 				return
 			}
-			scores[idx] = score
+			scores[idx] = clampUnitScore(rawScore / 10.0)
 		}(i, chunk.Text)
 	}
 
 	wg.Wait()
-	close(errChan)
-	for err := range errChan {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	failedCount := 0
+	var firstErr error
+	for i, err := range errs {
 		if err != nil {
-			return nil, err
+			failedCount++
+			if firstErr == nil {
+				firstErr = err
+			}
+			log.Printf("llm rerank chunk %d (%s) failed, retaining pre-rerank score %.4f: %v", i, chunks[i].DocumentID, scores[i], err)
 		}
+	}
+	if failedCount == len(chunks) {
+		return nil, fmt.Errorf("all llm rerank candidates failed: %w", firstErr)
 	}
 
 	ranked := make([]RetrievedChunk, len(chunks))
@@ -2403,14 +2467,15 @@ func (s *AppService) retrieveRelevantChunks(req model.ChatCompletionRequest, que
 	if err != nil {
 		return nil, err
 	}
-	candidates = s.rerankCandidates(ctx, candidates, query)
+	rerankCtx := withRerankChatConfig(ctx, s.resolveChatConfig(req))
+	candidates = s.rerankCandidates(rerankCtx, candidates, query)
 	selected := selectWithRetrievalPolicy(candidates, params.finalTopK, params.perDocumentLimit, retrievalScope, singleDocument)
 
 	if !singleDocument && isLowConfidenceSelection(query, selected) {
 		expandedCandidateTopK := params.candidateTopK * 2
 		expandedCandidates, err := s.collectCandidatesForQueries(ctx, knowledgeBaseIDs, req, queries, vectors, expandedCandidateTopK, useHybrid)
 		if err == nil {
-			expandedCandidates = s.rerankCandidates(ctx, expandedCandidates, query)
+			expandedCandidates = s.rerankCandidates(rerankCtx, expandedCandidates, query)
 			expandedSelected := selectWithRetrievalPolicy(expandedCandidates, params.finalTopK, params.perDocumentLimit+1, retrievalScope, singleDocument)
 			if selectionQuality(expandedSelected) > selectionQuality(selected) {
 				selected = expandedSelected
@@ -2954,23 +3019,18 @@ func (s *AppService) rerankCandidates(ctx context.Context, candidates []Retrieve
 		return nil
 	}
 
-	if s != nil && s.serverConfig.EnableSemanticReranker && s.reranker != nil {
-		ranked, err := s.reranker.Rerank(ctx, query, candidates)
-		if err == nil {
-			filtered := make([]RetrievedChunk, 0, len(ranked))
-			for _, item := range ranked {
-				if !math.IsNaN(item.Score) && !math.IsInf(item.Score, 0) && item.Score >= lowConfidenceTopScoreThreshold {
-					filtered = append(filtered, item)
-				}
-			}
-			return filtered
-		}
-	}
-
 	ranked := make([]RetrievedChunk, len(candidates))
 	copy(ranked, candidates)
 
-	filtered := ranked[:0]
+	if s != nil && s.serverConfig.EnableSemanticReranker && s.reranker != nil {
+		if semanticRanked, err := s.reranker.Rerank(ctx, query, candidates); err == nil {
+			ranked = semanticRanked
+		} else {
+			log.Printf("semantic rerank failed, fallback to hybrid rerank: %v", err)
+		}
+	}
+
+	filtered := make([]RetrievedChunk, 0, len(ranked))
 	for _, item := range ranked {
 		keywordScore := keywordCoverage(query, item.Text)
 		if math.IsNaN(item.Score) || math.IsInf(item.Score, 0) {
@@ -2984,8 +3044,8 @@ func (s *AppService) rerankCandidates(ctx context.Context, candidates []Retrieve
 				continue
 			}
 		}
-		vectorScore := math.Max(0, math.Min(1, item.Score))
-		item.Score = rerankVectorWeight*vectorScore + rerankKeywordWeight*keywordScore + scoreBoost(item.Text)
+		vectorScore := clampUnitScore(item.Score)
+		item.Score = clampUnitScore(rerankVectorWeight*vectorScore + rerankKeywordWeight*keywordScore + scoreBoost(item.Text))
 		filtered = append(filtered, item)
 	}
 	ranked = filtered

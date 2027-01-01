@@ -106,32 +106,61 @@ func (s *LLMService) Chat(req model.ChatCompletionRequest) (model.ChatCompletion
 		return model.ChatCompletionResponse{}, err
 	}
 
-	requestTimeout := s.client.Timeout
-	if requestTimeout <= 0 {
-		requestTimeout = defaultChatRequestTimeout
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
-	defer cancel()
-
-	if cfg.Provider == "ollama" {
-		var result model.ChatCompletionResponse
-		err = sharedModelRuntimeScheduler.run(ctx, modelRuntimePriorityHigh, func(runCtx context.Context) error {
-			var callErr error
-			result, callErr = s.ollamaChat(runCtx, cfg, req)
-			return callErr
-		})
-		if err != nil {
-			return degradedChatResponse(cfg, req, err), nil
-		}
-		return result, nil
-	}
-
-	result, err := s.openAIChat(ctx, cfg, req)
+	result, err := s.chatStrictWithConfig(context.Background(), cfg, req)
 	if err != nil {
 		return degradedChatResponse(cfg, req, err), nil
 	}
 
 	return result, nil
+}
+
+// ChatStrict 使用调用方上下文执行聊天请求，直接返回上游或上下文错误，不降级为兜底回复文本。
+func (s *LLMService) ChatStrict(ctx context.Context, req model.ChatCompletionRequest) (model.ChatCompletionResponse, error) {
+	if s == nil {
+		return model.ChatCompletionResponse{}, fmt.Errorf("llm service is nil")
+	}
+	cfg, err := normalizeChatConfig(req)
+	if err != nil {
+		return model.ChatCompletionResponse{}, err
+	}
+	return s.chatStrictWithConfig(ctx, cfg, req)
+}
+
+func (s *LLMService) chatStrictWithConfig(ctx context.Context, cfg model.ChatModelConfig, req model.ChatCompletionRequest) (model.ChatCompletionResponse, error) {
+	if s == nil {
+		return model.ChatCompletionResponse{}, fmt.Errorf("llm service is nil")
+	}
+	if s.client == nil {
+		return model.ChatCompletionResponse{}, fmt.Errorf("llm http client is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return model.ChatCompletionResponse{}, err
+	}
+
+	requestTimeout := s.client.Timeout
+	if requestTimeout <= 0 {
+		requestTimeout = defaultChatRequestTimeout
+	}
+	callCtx, cancel := context.WithTimeout(ctx, requestTimeout)
+	defer cancel()
+
+	if cfg.Provider == "ollama" {
+		var result model.ChatCompletionResponse
+		err := sharedModelRuntimeScheduler.run(callCtx, modelRuntimePriorityHigh, func(runCtx context.Context) error {
+			var callErr error
+			result, callErr = s.ollamaChat(runCtx, cfg, req)
+			return callErr
+		})
+		if err != nil {
+			return model.ChatCompletionResponse{}, err
+		}
+		return result, nil
+	}
+
+	return s.openAIChat(callCtx, cfg, req)
 }
 
 func (s *LLMService) StreamChat(req model.ChatCompletionRequest, onChunk func(string) error) error {
