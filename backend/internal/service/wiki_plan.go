@@ -7,11 +7,9 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"ai-localbase/internal/model"
-	"ai-localbase/internal/util"
 )
 
 const (
@@ -366,16 +364,21 @@ func (s *AppService) compileWikiBatches(job *model.WikiJob, config model.ChatMod
 					}
 				}
 			}
+			var projectedKB model.KnowledgeBase
 			if validationErr == nil && len(candidate.Facts) > 0 {
+				reservedFactKeys := collectWikiFactReservedKeys(workingKB, frozen.Facts)
+				normalizeWikiFactOperationKeys(candidate.Facts, batchIndex+1, reservedFactKeys)
 				cumulativeFacts := make([]model.WikiFactOperation, 0, len(frozen.Facts)+len(candidate.Facts))
 				cumulativeFacts = append(cumulativeFacts, frozen.Facts...)
 				cumulativeFacts = append(cumulativeFacts, candidate.Facts...)
-				validationErr = validateWikiFactOperations(cumulativeFacts, kb, candidatePageKeys, candidateSeenPages)
+				projectedKB, _, _, validationErr = runWikiFactEngine(kb, cumulativeFacts, candidatePageKeys, candidateSeenPages, wikiFactModeDryRun)
 			}
 			if validationErr == nil && len(candidate.Issues) > 0 {
 				issueCheckKB := cloneKnowledgeBaseForWorking(workingKB)
 				upsertWorkingDraftPages(&issueCheckKB, candidate.Pages)
-				projectWikiFactOperations(&issueCheckKB, candidate.Facts, candidatePageKeys)
+				if len(candidate.Facts) > 0 {
+					issueCheckKB.Wiki.Facts = projectedKB.Wiki.Facts
+				}
 				for _, issue := range candidate.Issues {
 					resolved := issue
 					if len(issue.PageIDs) > 0 {
@@ -433,7 +436,9 @@ func (s *AppService) compileWikiBatches(job *model.WikiJob, config model.ChatMod
 				// 本批通过校验的页面元数据与原子事实投影到内存 workingKB，供后续批次感知；
 				// 原子事实与问题直接转入服务端 frozen 累加池，不塞回 previousPlan，避免后续批次重复抄写膨胀上下文。
 				upsertWorkingDraftPages(&workingKB, candidate.Pages)
-				projectWikiFactOperations(&workingKB, candidate.Facts, candidatePageKeys)
+				if len(candidate.Facts) > 0 {
+					workingKB.Wiki.Facts = projectedKB.Wiki.Facts
+				}
 				frozen.Facts = append(frozen.Facts, candidate.Facts...)
 				frozen.Issues = append(frozen.Issues, candidate.Issues...)
 				candidate.Facts = nil
@@ -770,156 +775,6 @@ func upsertWorkingDraftPages(kb *model.KnowledgeBase, pages []model.WikiPageChan
 					Links:      append([]string(nil), page.Links...),
 					Freshness:  "fresh",
 				},
-			})
-		}
-	}
-}
-
-// projectWikiFactOperations 以 dry-run 方式将已校验的原子事实迁移投影到内存 workingKB，
-// 与 applyWikiFactOperations 保持一致的状态机转换，使用 op.Key 作为批次新增事实的稳定标识，绝不修改持久化状态。
-func projectWikiFactOperations(kb *model.KnowledgeBase, ops []model.WikiFactOperation, pageKeys map[string]string) {
-	if kb == nil || len(ops) == 0 {
-		return
-	}
-	if kb.Wiki == nil {
-		kb.Wiki = &model.WikiState{
-			Enabled:        true,
-			RulesVersion:   defaultWikiRulesVersion,
-			PendingSources: map[string]string{},
-		}
-	}
-	docs := make(map[string]model.Document, len(kb.Documents))
-	for _, doc := range kb.Documents {
-		docs[doc.ID] = doc
-	}
-	findFactIndex := func(id string) int {
-		if id == "" {
-			return -1
-		}
-		for i := range kb.Wiki.Facts {
-			if kb.Wiki.Facts[i].ID == id {
-				return i
-			}
-		}
-		return -1
-	}
-	inferEffectiveDate := func(explicit string, refs []model.WikiSourceRef) string {
-		if date := strings.TrimSpace(explicit); date != "" {
-			return date
-		}
-		latest := ""
-		for _, ref := range refs {
-			if doc, ok := docs[ref.DocumentID]; ok {
-				if candidate := extractDocumentDate(doc.Name, doc.UploadedAt); candidate > latest {
-					latest = candidate
-				}
-			}
-		}
-		if latest != "" {
-			return latest
-		}
-		return time.Now().UTC().Format("2006-01-02")
-	}
-
-	now := util.NowRFC3339()
-	for _, op := range ops {
-		kind := strings.ToLower(strings.TrimSpace(op.Op))
-		refs := dedupeWikiSourceRefs(append([]model.WikiSourceRef(nil), op.SourceRefs...))
-		pageID := strings.TrimSpace(op.PageID)
-		if mapped := pageKeys[pageID]; mapped != "" {
-			pageID = mapped
-		}
-		targetID := strings.TrimSpace(op.TargetFactID)
-		key := strings.TrimSpace(op.Key)
-		effectiveDate := inferEffectiveDate(op.EffectiveDate, refs)
-
-		switch kind {
-		case WikiFactOpAdd:
-			kb.Wiki.Facts = append(kb.Wiki.Facts, model.WikiFact{
-				ID:            key,
-				Entity:        strings.TrimSpace(op.Entity),
-				Attribute:     strings.TrimSpace(op.Attribute),
-				Statement:     strings.TrimSpace(op.Statement),
-				Status:        WikiFactStatusActive,
-				Freshness:     "fresh",
-				EffectiveDate: effectiveDate,
-				SourceRefs:    refs,
-				PageID:        pageID,
-				CreatedAt:     now,
-				UpdatedAt:     now,
-			})
-
-		case WikiFactOpConfirm:
-			idx := findFactIndex(targetID)
-			if idx < 0 {
-				continue
-			}
-			fact := kb.Wiki.Facts[idx]
-			// 与 applyWikiFactOperations 一致，清掉原文已删除或已改版的旧引文，保留仍与当前原文一致的引文。
-			retained := make([]model.WikiSourceRef, 0, len(fact.SourceRefs)+len(refs))
-			for _, existing := range fact.SourceRefs {
-				doc, exists := docs[existing.DocumentID]
-				if !exists || doc.Wiki != nil || existing.Checksum != doc.ContentChecksum {
-					continue
-				}
-				retained = append(retained, existing)
-			}
-			fact.SourceRefs = dedupeWikiSourceRefs(append(retained, refs...))
-			fact.Freshness = "fresh"
-			if pageID != "" && fact.PageID == "" {
-				fact.PageID = pageID
-			}
-			if effectiveDate > fact.EffectiveDate {
-				fact.EffectiveDate = effectiveDate
-			}
-			fact.UpdatedAt = now
-			kb.Wiki.Facts[idx] = fact
-
-		case WikiFactOpSupersede:
-			idx := findFactIndex(targetID)
-			if idx < 0 {
-				continue
-			}
-			newFact := model.WikiFact{
-				ID:            key,
-				Entity:        strings.TrimSpace(op.Entity),
-				Attribute:     strings.TrimSpace(op.Attribute),
-				Statement:     strings.TrimSpace(op.Statement),
-				Status:        WikiFactStatusActive,
-				Freshness:     "fresh",
-				EffectiveDate: effectiveDate,
-				SupersedesID:  targetID,
-				SourceRefs:    refs,
-				PageID:        pageID,
-				CreatedAt:     now,
-				UpdatedAt:     now,
-			}
-			if newFact.PageID == "" {
-				newFact.PageID = kb.Wiki.Facts[idx].PageID
-			}
-			kb.Wiki.Facts[idx].Status = WikiFactStatusSuperseded
-			kb.Wiki.Facts[idx].SupersededBy = newFact.ID
-			kb.Wiki.Facts[idx].SupersededAt = effectiveDate
-			kb.Wiki.Facts[idx].UpdatedAt = now
-			kb.Wiki.Facts = append(kb.Wiki.Facts, newFact)
-
-		case WikiFactOpConflict:
-			ruleID := strings.TrimSpace(op.ConflictRuleID)
-			reason := strings.TrimSpace(op.Reason)
-			kb.Wiki.Facts = append(kb.Wiki.Facts, model.WikiFact{
-				ID:             key,
-				Entity:         strings.TrimSpace(op.Entity),
-				Attribute:      strings.TrimSpace(op.Attribute),
-				Statement:      strings.TrimSpace(op.Statement),
-				Status:         WikiFactStatusConflict,
-				Freshness:      "fresh",
-				EffectiveDate:  effectiveDate,
-				ConflictRuleID: ruleID,
-				ResolutionNote: reason,
-				SourceRefs:     refs,
-				PageID:         pageID,
-				CreatedAt:      now,
-				UpdatedAt:      now,
 			})
 		}
 	}
